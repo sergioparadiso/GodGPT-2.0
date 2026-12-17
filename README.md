@@ -86,9 +86,15 @@ we actually ran the full suite on, with results:
 | gemma4:12b | Ollama, local | 10/14 shared tasks — the *same weights* score 5/14 in Hermes |
 | gpt-oss:20b | Ollama, local | 9/14 shared tasks |
 | Claude opus | your Claude subscription, `--provider claude-cli` | 20/20 |
+| Claude sonnet | your Claude subscription, `--provider claude-cli` | 9/10 on the earlier 10-task suite |
+| Qwen4 30B | any OpenAI-compatible server | daily-driver during development; no published bench row yet |
+| Nemotron | OpenAI-compatible endpoint | used in development; no published bench row yet |
 
-Chat/instruct builds only: base-completion models (e.g. `qwen3.8:latest`)
-answer HTTP 400 and will fail fast.
+Anything with chat + tool-calling works (Ollama, LM Studio, vLLM,
+OpenAI-compatible clouds); base-completion models (e.g.
+`qwen3.8:latest`) answer HTTP 400 and will fail fast. Rows without a
+bench number are models we ran day-to-day work on — run
+`python -m godgpt --bench` on yours and add the row.
 
 **This is not bug-free.** It is a fast-moving personal project, not a
 polished product: the self-test is green (286/286), but your model,
