@@ -37,6 +37,31 @@ screenshots out of the repo — anything durable belongs in `godgpt/` or
 3. If you changed agent behavior: paste a short before/after transcript or
    bench numbers into the PR. Evidence beats vibes.
 
+## Pull request policy
+
+Anyone can contribute; one person merges. Concretely:
+
+- **Open a PR any time** — fork and push, no prior approval needed.
+  Bug fixes, bench rows for new models, docs and small features are the
+  most welcome.
+- **`main` is protected:** every change goes through a PR with at least
+  one approving review. The maintainer (@sergioparadiso) is the only
+  person who approves and merges; direct pushes by non-admins are
+  rejected by GitHub, not by politeness.
+- **Evidence or it didn't happen:** the PR template asks for the
+  `selftest: N/N passed` line (and bench numbers for perf-relevant
+  changes). A PR that can't show green gets asked for it, not merged.
+- **Small PRs merge faster.** A 30-line fix lands in days; a 2 000-line
+  refactor probably becomes a discussion about splitting it.
+- **Big or architectural ideas:** open an issue first and discuss before
+  writing the code — the design rules above (stdlib-only, local-first,
+  no guardrails) are not up for silent change.
+- **Licensing:** submitting a PR means you agree your contribution is
+  offered under the MIT license of this repo, and that you have the
+  right to contribute it (no scraped or licensed-in code).
+- **No obligation:** the maintainer reviews when time allows and may
+  close anything that fights the ground rules; that's not personal.
+
 ## What we won't merge
 
 - Content guardrails or topic filters (the safety model is the approval gate +
