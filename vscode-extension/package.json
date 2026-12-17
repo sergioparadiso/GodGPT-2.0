@@ -1,0 +1,116 @@
+{
+  "name": "godgpt2",
+  "displayName": "GodGPT2",
+  "description": "Chat with the GodGPT2 local coding agent (Ollama / vLLM / any OpenAI-compatible server) inside VS Code",
+  "version": "1.0.55",
+  "publisher": "godgpt2",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sergioparadiso/GodGPT-2.0.git"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other",
+    "AI"
+  ],
+  "main": "./out/src/extension.js",
+  "activationEvents": [
+    "onCommand:godgpt2.open",
+    "onCommand:godgpt2.openChatWindow",
+    "onView:godgpt2.chatView"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "godgpt2.open",
+        "title": "GodGPT2: Open Chat"
+      },
+      {
+        "command": "godgpt2.restart",
+        "title": "GodGPT2: Restart Server"
+      },
+      {
+        "command": "godgpt2.reloadUi",
+        "title": "GodGPT2: Reload Chat UI"
+      },
+      {
+        "command": "godgpt2.openChatWindow",
+        "title": "GodGPT2: Open Chat in New Window"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "godgpt2",
+          "title": "GodGPT2",
+          "icon": "resources/godgpt.svg"
+        }
+      ]
+    },
+    "views": {
+      "godgpt2": [
+        {
+          "type": "webview",
+          "id": "godgpt2.chatView",
+          "name": "Chat"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "godgpt2.open",
+        "key": "ctrl+alt+g",
+        "mac": "cmd+alt+g"
+      }
+    ],
+    "configuration": {
+      "title": "GodGPT2",
+      "properties": {
+        "godgpt2.port": {
+          "type": "number",
+          "default": 8712,
+          "description": "Port of the local GodGPT2 HTTP server (python -m godgpt --serve --port)."
+        },
+        "godgpt2.pythonPath": {
+          "type": "string",
+          "default": "",
+          "description": "Python 3.10+ executable used to start the server. Empty = try 'python', then 'py -3', then the Microsoft Store build."
+        },
+        "godgpt2.repoPath": {
+          "type": "string",
+          "default": "",
+          "description": "Folder that contains the godgpt package (used as PYTHONPATH). Empty = first workspace folder that has it, then the dev-tree layout."
+        },
+        "godgpt2.extraArgs": {
+          "type": "string",
+          "default": "",
+          "description": "Extra arguments appended to 'python -m godgpt --serve' (space-separated), e.g. '--root C:\\\\my\\\\project --safety auto'."
+        },
+        "godgpt2.autoStart": {
+          "type": "boolean",
+          "default": true,
+          "description": "Start the server automatically when it is not already running."
+        },
+        "godgpt2.liveWebview": {
+          "type": "boolean",
+          "default": true,
+          "description": "Load the chat UI from the repo's vscode-extension/webview (found like repoPath) instead of the installed copy, so UI edits show up after a restart or 'Reload Chat UI' without repackaging."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -w -p .",
+    "prepackage": "node scripts/bundle.js",
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.4.0"
+  }
+}

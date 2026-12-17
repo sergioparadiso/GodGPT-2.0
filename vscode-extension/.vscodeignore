@@ -1,0 +1,15 @@
+# Packaging hygiene: the vsix carries compiled JS, the webview and a BUNDLED
+# copy of the godgpt Python package (see scripts/bundle.js) so the extension
+# works on machines without a repo checkout.
+.vscode/**
+src/**
+node_modules/**
+out/**/*.map
+**/*.ts
+*.vsix
+package-lock.json
+tsconfig.json
+scripts/**
+bundled/**/__pycache__/**
+bundled/**/*.pyc
+.git/**

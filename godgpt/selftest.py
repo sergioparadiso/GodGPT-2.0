@@ -1,0 +1,11416 @@
+"""Offline self-test: `python -m godgpt --self-test`.
+
+Covers everything that must hold without a model server: the hub/agent-graph
+contract, per-task model selection (named profile vs raw model id, claude-cli
+session cache), the task tool end-to-end with a fake worker provider, prompt
+assembly (per-task model hint, worker/unattended extras), JSON repair and
+tool-call extraction, the claude-cli session-plan logic, and the whole RAG
+cycle (index → search → preface → editor) against a temp project.
+
+Never touches the network, Ollama, vLLM or the Claude CLI process.
+"""
+from __future__ import annotations
+
+import contextlib
+import copy
+import json
+import os
+import queue
+import sys
+import time
+import tempfile
+import threading
+import traceback
+from pathlib import Path
+
+from . import llm, prompt, serve
+from .plugins import status as _pl_status
+from .agent import Agent, AgentHub, Ctx, LOOP_NOTE, LOOP_NOTE_WORKER
+from .claude_cli import ClaudeCliProvider
+from .config import Config, Endpoint
+from .llm import Reply
+from .rag import _chunk_lines, get_rag
+from .tools.task import MAX_TASKS, _task
+
+
+class FakeUI:
+    """Records every callback the agent makes (info, tool_start, agent_event...)."""
+
+    def __init__(self):
+        self.events: list = []
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+
+        def _f(*a, **k):
+            self.events.append((name, a, k))
+        return _f
+
+    def had(self, name: str) -> bool:
+        return any(e[0] == name for e in self.events)
+
+
+class FakeProvider:
+    """Satisfies the provider surface; every chat() answers with final text."""
+
+    style = "plain"
+    native = False
+    auto = False
+    downgraded = False
+    tool_mode = "prompt"
+
+    def __init__(self, text="WORKER REPORT OK"):
+        self.text = text
+        self.calls = 0
+
+    def chat(self, msgs, tools=(), **kw):
+        self.calls += 1
+        return Reply(text=self.text, prompt_tokens=7, completion_tokens=3)
+
+
+def make_cfg():
+    cfg = Config(endpoint=Endpoint(provider="ollama", base_url="http://127.0.0.1:9",
+                                   model="base:m", tool_mode="prompt"))
+    cfg.roles = {
+        "worker": {"model": "small:m"},
+        "summarizer": {"model": "tiny:m"},
+        # a named profile a task can pick by name: different server AND model
+        "smart": {"provider": "openai", "base_url": "http://127.0.0.1:8/v1",
+                  "model": "big:m", "api_key": "none"},
+    }
+    return cfg
+
+
+def new_ctx(root, cfg=None, ui=None, safety="ask"):
+    return Ctx(cfg or make_cfg(), root, ui or FakeUI(), safety=safety)
+
+
+# ---------------------------------------------------------------------------
+# checks — each raises AssertionError on failure
+# ---------------------------------------------------------------------------
+
+CHECKS = []
+
+
+def check(fn):
+    CHECKS.append(fn)
+    return fn
+
+
+@check
+def hub_contract():
+    ui = FakeUI()
+    hub = AgentHub(ui)
+    m = hub.register(rid="main", role="main", label="main agent", parent=None)
+    assert m["id"] == "main" and m["status"] == "idle", m
+    again = hub.register(rid="main", role="main")
+    assert again is m, "re-registering an existing id must return the same record"
+    w = hub.register(role="worker", label="do the thing", parent="main")
+    assert w["id"] == 1 and w["parent"] == "main", w
+    hub.update(w["id"], status="running", model="small:m")
+    hub.update(w["id"], status="done", steps=3, tool_calls=2, tokens=123)
+    assert hub.update(999, status="done") is None, "unknown id must return None"
+    tree = hub.tree()
+    assert len(tree) == 2, tree
+    rec = [r for r in tree if r["id"] == 1][0]
+    assert rec["status"] == "done" and rec["steps"] == 3 and rec["model"] == "small:m", rec
+    # every change must have reached the UI as a transcript-less event
+    evs = [e for e in ui.events if e[0] == "agent_event"]
+    assert len(evs) >= 3 and all("transcript" not in e[1][0] for e in evs), evs
+    # label normalisation: whitespace collapsed, capped at 120
+    long = hub.register(role="worker", label="x  " + "y" * 200)
+    assert len(long["label"]) == 120 and "  " not in long["label"], long["label"]
+
+
+@check
+def provider_model_selection():
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        base_w = ctx.provider_for("worker")
+        raw = ctx.provider_for("worker", model="qwen3:14b")
+        assert base_w is ctx.provider_for("worker"), "same args must reuse the cached provider"
+        assert raw is not base_w, "a raw model id must NOT reuse the base worker provider"
+        assert raw is ctx.provider_for("worker", model="qwen3:14b"), "raw pick must cache too"
+        # named profile: whole endpoint (provider+url+model), not just the name
+        prof = ctx.provider_for("worker", model="smart")
+        assert type(prof) is not type(base_w), \
+            "profile 'smart' is an openai endpoint; must not build an ollama provider"
+        assert prof is ctx.provider_for("worker", model="smart"), "profile pick must cache"
+        assert type(ctx.provider_for("default")) is type(base_w), \
+            "no-model call on the ollama role must build an ollama provider"
+
+
+@contextlib.contextmanager
+def _temp_profiles(folder, profs: dict):
+    """profiles.json in a temp folder instead of the user's real one. Yields a
+    function that rewrites it."""
+    from . import profiles
+    path, real = Path(folder) / "profiles.json", profiles._path
+
+    def write(p):
+        path.write_text(json.dumps({"profiles": p}), encoding="utf-8")
+
+    write(profs)
+    profiles._path = lambda: str(path)
+    try:
+        yield write
+    finally:
+        profiles._path = real
+
+
+def _keyed_cfg():
+    cfg = make_cfg()
+    cfg.endpoint = Endpoint(provider="openai", base_url="http://127.0.0.1:9/v1", api_key="proj-sekret",
+                            model="base:m", tool_mode="prompt", context=32000)
+    return cfg
+
+
+@check
+def chat_endpoint_override_resolution():
+    """ctx.endpoint_override moves 'default' and every unconfigured role; a
+    configured role and a named profile stay on the project. The project's key
+    never reaches another origin."""
+    with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as home:
+        ctx = new_ctx(td, cfg=_keyed_cfg())
+        assert ctx.base_endpoint() == ctx.cfg.endpoint, "no override: the project's endpoint"
+        ctx.endpoint_override = {"provider": "openai", "base_url": "http://127.0.0.1:7/v1", "model": "far:m"}
+        ep = ctx.endpoint_of("default")
+        assert (ep.base_url, ep.model, ep.api_key) == ("http://127.0.0.1:7/v1", "far:m", ""), ep
+        assert ctx.provider_for("default").ep.api_key == "", "project key sent to a foreign origin"
+        assert ctx.cfg.endpoint.model == "base:m", "the project must not change"
+        # configured worker role and named profile: still the project's
+        w = ctx.endpoint_of("worker")
+        assert (w.base_url, w.model, w.api_key) == ("http://127.0.0.1:9/v1", "small:m", "proj-sekret"), w
+        assert ctx.endpoint_of("worker", "smart").base_url == "http://127.0.0.1:8/v1"
+        # raw fallback ids belong to the project's server, profiles bring their own
+        assert not ctx.fallback_ok("default", "raw:m") and ctx.fallback_ok("default", "smart")
+        assert "model=far:m " in Agent(ctx).system and Agent(ctx).model_name() == "far:m"
+        # unconfigured worker: follows the chat, raw pick included, through a fork
+        del ctx.cfg.roles["worker"]
+        fork = ctx.fork_worker()
+        assert fork.endpoint_override == ctx.endpoint_override
+        assert fork.endpoint_override is not ctx.endpoint_override
+        for c in (ctx, fork):
+            assert c.endpoint_of("worker").model == "far:m"
+            assert c.endpoint_of("worker", "pick:m").base_url == "http://127.0.0.1:7/v1"
+        assert '"far:m"' in prompt.task_models_hint(ctx), "the hint must name the chat's worker model"
+        # same origin: the key and the raw fallbacks are still good
+        ctx.endpoint_override = {"provider": "openai", "base_url": "http://127.0.0.1:9/v2", "model": "near:m"}
+        assert ctx.endpoint_of("default").api_key == "proj-sekret" and ctx.fallback_ok("default", "raw:m")
+        # Ollama gets the endpoint's own window
+        ctx.endpoint_override = {"provider": "ollama", "base_url": "http://127.0.0.1:7", "model": "o:m",
+                                 "context": 4096}
+        p = ctx.provider_for("default")._payload([{"role": "user", "content": "x"}], (), "o:m", 0.1, False)
+        assert p["options"]["num_ctx"] == 4096, p["options"]
+        # a profile's key is read when it is used, and the spelling is forgiving
+        prof = {"provider": "openai", "base_url": "http://127.0.0.1:6/v1", "model": "p:m", "num_ctx": 64000}
+        with _temp_profiles(home, {"Fast": dict(prof, api_key="k1"), "Bare": prof}) as write:
+            ctx.endpoint_override = {"profile": "fast"}
+            ep = ctx.endpoint_of("default")
+            assert (ep.model, ep.api_key, ep.context) == ("p:m", "k1", 64000), ep
+            assert ctx.provider_for("default").ep.api_key == "k1"
+            write({"Fast": dict(prof, api_key="k2-longer"), "Bare": prof})
+            assert ctx.provider_for("default").ep.api_key == "k2-longer", "stale profile key"
+            # context and vision belong to the provider cache key
+            kept = ctx.provider_for("default")
+            assert ctx.provider_for("default") is kept
+            write({"Fast": dict(prof, api_key="k2-longer", num_ctx=128000), "Bare": prof})
+            assert ctx.provider_for("default").ep.context == 128000, "stale context"
+            write({"Fast": dict(prof, api_key="k2-longer", num_ctx=128000, vision=True), "Bare": prof})
+            assert ctx.provider_for("default").ep.vision is True, "stale vision flag"
+            # another model on the profile's server: its key stays
+            ctx.endpoint_override = {"profile": "Fast", "model": "other:m", "context": 9000}
+            ep = ctx.endpoint_of("default")
+            assert (ep.base_url, ep.model, ep.api_key, ep.context) == (
+                "http://127.0.0.1:6/v1", "other:m", "k2-longer", 9000), ep
+            ctx.endpoint_override = {"profile": "Bare"}
+            assert ctx.endpoint_of("default").api_key == "", "keyless profile on another origin took a key"
+            write({})
+            assert ctx.active_override() is None and ctx.endpoint_of("default").model == "base:m"
+
+
+@check
+def chat_endpoint_override_sidecar():
+    """The choice survives a restart and a fork in session[-<id>].chat.json,
+    never with a key; a switch resets only that chat's cached state."""
+    from . import serve_cmds as sc
+    from .agent import persist_msgs
+    with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as home, \
+            _temp_profiles(home, {"Fast": {"provider": "openai", "base_url": "http://127.0.0.1:6/v1",
+                                           "model": "p:m", "api_key": "prof-sekret"}}) as write:
+        cfg, gd = _keyed_cfg(), Path(td) / ".godgpt"
+        ctx, other = new_ctx(td, cfg=cfg), new_ctx(td, cfg=cfg)
+        other.session_name = "p5"
+        kept = other.provider_for("default")
+        persist_msgs(ctx, [{"role": "user", "content": "hi"}])
+        agent, resets = Agent(ctx), []
+
+        class Cli:
+            def reset_session(self):
+                resets.append(1)
+
+        agent._cli_prov, agent.model = {("opus", "claude-cli"): Cli()}, "stuck:fallback"
+        state = {"agent": agent}
+        ov = sc.parse_chat_override(cfg, {"provider": "openai", "model": "m2", "context": 20000})
+        sc.switch_chat_override(ctx, state, ov)
+        assert resets == [1] and agent._cli_prov == {} and agent.model is None
+        assert "model=m2 " in agent.system
+        assert other.provider_for("default") is kept, "another chat's cache was cleared"
+        raw = (gd / "session.chat.json").read_text(encoding="utf-8")
+        assert "sekret" not in raw, raw
+        # restart
+        again = new_ctx(td, cfg=cfg)
+        assert sc.load_chat_override(again) == "" and again.endpoint_override == ov, again.endpoint_override
+        assert again.endpoint_of("default").context == 20000
+        # fork: the branch gets the choice; one from a plain chat drops a stale file
+        ok, _, err = sc.fork_session(td, "main", "p6")
+        assert ok, err
+        side = new_ctx(td, cfg=cfg)
+        side.session_name = "p6"
+        sc.load_chat_override(side)
+        assert side.endpoint_override == ov
+        sc.switch_chat_override(ctx, state, None)
+        assert not (gd / "session.chat.json").exists() and ctx.endpoint_override is None
+        assert "model=base:m " in agent.system
+        ok, _, err = sc.fork_session(td, "main", "p6")
+        assert ok and not (gd / "session-p6.chat.json").exists(), err
+        # a stored profile that is gone: the project's model, and a note
+        sc.switch_chat_override(ctx, state, sc.parse_chat_override(cfg, {"profile": "fast"}))
+        raw = (gd / "session.chat.json").read_text(encoding="utf-8")
+        assert "Fast" in raw and "sekret" not in raw, raw
+        # /model keeps the profile: its server and its key
+        ans, _ = sc._slash_command(ctx, state, "/model other:m")
+        assert "other:m" in ans and "no API key" not in ans, ans
+        assert ctx.endpoint_override == {"profile": "Fast", "model": "other:m"}, ctx.endpoint_override
+        assert ctx.endpoint_of("default").api_key == "prof-sekret"
+        raw = (gd / "session.chat.json").read_text(encoding="utf-8")
+        assert "other:m" in raw and "sekret" not in raw, raw
+        write({})
+        again = new_ctx(td, cfg=cfg)
+        assert "no longer exists" in sc.load_chat_override(again)
+        pay = sc.chat_model_payload(again, "main")
+        assert pay["override"] is False and pay["profile"] is None and pay["model"] == "base:m", pay
+        assert "Fast" in pay["note"], pay
+        # the next run says once that the profile is gone
+        for _ in range(2):
+            sc.chat_run_start(ctx, state, ctx.ui)
+        told = [e for e in ctx.ui.events if e[0] == "info" and "no longer exists" in str(e[1])]
+        assert len(told) == 1, told
+        # a project change reaches an idle chat now, a busy one at its next run
+        chat = {"id": "main", "ctx": ctx, "ui": serve.ServeUI(), "state": state}
+        agent.model = "stuck:fallback"
+        sc.project_changed(chat)
+        assert agent.model is None and chat["ui"].busy is False
+        agent.model = "stuck:fallback"
+        assert chat["ui"].try_begin()
+        sc.project_changed(chat)
+        assert agent.model == "stuck:fallback" and state["endpoint_stale"], "a running agent was changed"
+        chat["ui"].busy = False
+        sc.chat_run_start(ctx, state, ctx.ui)
+        assert agent.model is None and not state.get("endpoint_stale")
+
+        # the choice is on disk, only the prompt rebuild failed: not a 500
+        def no_prompt():
+            raise OSError("prompt file locked")
+        agent.endpoint_changed = no_prompt
+        st, pay = sc.set_chat_model(chat, {"provider": "openai", "model": "m9"})
+        assert st == 200 and pay["model"] == "m9" and "prompt file locked" in pay["note"], (st, pay)
+        assert "m9" in (gd / "session.chat.json").read_text(encoding="utf-8") and state["endpoint_stale"]
+        del agent.endpoint_changed
+        sc.chat_run_start(ctx, state, ctx.ui)
+        assert "model=m9 " in agent.system, "the next run must retry the rebuild"
+        # damaged sidecar: no override, and the chat says so (its fork too)
+        for bad in ("{oops", "[]", '{"endpoint_override": {"provider": "nope", "model": "m"}}'):
+            (gd / "session.chat.json").write_text(bad, encoding="utf-8")
+            again = new_ctx(td, cfg=cfg)
+            note = sc.load_chat_override(again)
+            assert "could not be read" in note and again.endpoint_override is None, (bad, note)
+            pay = sc.chat_model_payload(again, "main")
+            assert pay["override"] is False and pay["note"] == note, pay
+            ok, _, err = sc.fork_session(td, "main", "p7")
+            assert ok, err
+            side = new_ctx(td, cfg=cfg)
+            side.session_name = "p7"
+            assert "could not be read" in sc.load_chat_override(side), bad
+        # unreadable (a folder in its place) is not "missing" either
+        (gd / "session.chat.json").unlink()
+        (gd / "session.chat.json").mkdir()
+        again = new_ctx(td, cfg=cfg)
+        assert "could not be read" in sc.load_chat_override(again)
+        (gd / "session.chat.json").rmdir()
+        # a new choice clears the note
+        sc.switch_chat_override(again, {}, sc.parse_chat_override(cfg, {"provider": "openai", "model": "m2"}))
+        assert "note" not in sc.chat_model_payload(again, "main")
+
+
+@check
+def chat_override_vision_and_aliases():
+    """The project's vision flag stays on its own server unless the body says
+    otherwise; provider aliases are normalised on the way in and out; /model on
+    a foreign server says that no key goes there."""
+    from . import serve_cmds as sc
+    with tempfile.TemporaryDirectory() as td:
+        cfg, far = _keyed_cfg(), "http://127.0.0.1:7/v1"
+        cfg.endpoint.vision = cfg.claude_enabled = True
+        ctx = new_ctx(td, cfg=cfg)
+        (Path(td) / ".godgpt").mkdir(exist_ok=True)
+        for body, want in (({"base_url": far}, False), ({"base_url": far, "vision": True}, True),
+                           ({}, True), ({"vision": False}, False)):
+            ctx.endpoint_override = sc.parse_chat_override(cfg, dict(body, provider="openai", model="m"))
+            assert ctx.vision is want, (body, ctx.endpoint_override)
+        assert cfg.endpoint.vision is True, "the project must not change"
+        try:
+            sc.parse_chat_override(cfg, {"provider": "openai", "model": "m", "vision": "yes"})
+            raise AssertionError("vision must be a bool")
+        except ValueError:
+            pass
+        for alias, want in (("vllm", "openai"), ("LMStudio", "openai"), ("llamacpp", "openai"),
+                            ("openai-compatible", "openai"), ("claude-code", "claude-cli")):
+            ov = sc.parse_chat_override(cfg, {"provider": alias, "base_url": far, "model": "m"})
+            assert ov["provider"] == want, (alias, ov)
+        ctx.endpoint_override = sc.parse_chat_override(cfg, {"provider": "vllm", "base_url": far, "model": "m"})
+        agent = Agent(ctx)
+        state = {"agent": agent}
+        ans, _ = sc._slash_command(ctx, state, "/model zz:m")
+        assert ctx.endpoint_override["model"] == "zz:m" and "no API key is sent to http://127.0.0.1:7;" in ans, ans
+        cfg.endpoint.provider, ctx.endpoint_override = "vllm", None
+        pay = sc.chat_model_payload(ctx, "main")
+        assert pay["provider"] == pay["default"]["provider"] == "openai", pay
+
+
+@check
+def string_role_overrides_coerced():
+    """The settings API stringifies role overrides (serve.py); endpoint_for
+    must coerce them back or the compaction budget raises and vision
+    "False" reads as true."""
+    from .config import _from_dict
+    cfg = _from_dict(Config(), {"provider": "openai", "base_url": "http://127.0.0.1:9/v1",
+                              "model": "base:m", "tool_mode": "prompt",
+                              "roles": {"worker": {"context": "262144", "vision": "False"},
+                                        "summarizer": {"context": "bogus"}}})
+    w = cfg.endpoint_for("worker")
+    assert w.context == 262144 and isinstance(w.context, int), w.context
+    assert w.vision is False, "'False' string must not be truthy"
+    assert int(w.context * cfg.compact_ratio) > 0, "compaction budget must compute"
+    assert cfg.endpoint_for("summarizer").context == Endpoint().context, \
+        'unparseable context falls back to the default'
+    # top-level stringified fields go through the same coercion
+    c2 = _from_dict(Config(), {"context": "131072", "vision": "0"})
+    assert c2.endpoint.context == 131072 and c2.num_ctx == 131072, c2.endpoint
+    assert c2.endpoint.vision is False, c2.endpoint.vision
+
+
+@check
+def cli_provider_cache():
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg()
+        cfg.endpoint.provider = "claude-cli"
+        cfg.claude_enabled = True      # opt-in: the provider refuses to build otherwise
+        ctx = new_ctx(td, cfg)
+
+        class Owner:
+            pass
+
+        o = Owner()
+        p1 = ctx.provider_for("default", owner=o, model="fable-m")
+        p1b = ctx.provider_for("default", owner=o, model="fable-m")
+        assert p1 is p1b, "same model must reuse the SAME claude session"
+        assert isinstance(p1, ClaudeCliProvider)
+        p2 = ctx.provider_for("default", owner=o, model="sonnet-m")
+        assert p2 is not p1, "a different model must get its own session"
+        assert len(o._cli_prov) == 2 and ("fable-m", "claude-cli") in o._cli_prov, o._cli_prov
+        p3 = ctx.provider_for("default", owner=o, model="fable-m")
+        assert p3 is p1 and len(o._cli_prov) == 2, "repeat picks must not add sessions"
+
+
+@check
+def claude_alias_routes_worker_to_cli():
+    """Worker role on a local server + task.model 'sonnet': the worker must
+    run on the Claude CLI (opt-in on), never send 'sonnet' to Ollama/vLLM."""
+    from . import prompt as _prompt
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg()
+        cfg.claude_enabled = True
+        ctx = new_ctx(td, cfg)
+
+        class Owner:
+            pass
+
+        o = Owner()
+        p = ctx.provider_for("worker", owner=o, model="sonnet")
+        assert isinstance(p, ClaudeCliProvider) and p.ep.model == "sonnet", type(p)
+        assert p is ctx.provider_for("worker", owner=o, model="sonnet"), "one session per model"
+        assert isinstance(ctx.provider_for("worker", owner=o, model="claude-opus-4-1"),
+                          ClaudeCliProvider)
+        assert not isinstance(ctx.provider_for("worker", model="qwen3:14b"), ClaudeCliProvider), \
+            "a local model id stays on the worker server"
+        main = ctx.last_main_agent = Agent(ctx)
+        main.msgs = [{"role": "user", "content": "audit it"}]
+        assert "Claude via your subscription" not in _prompt.task_models_hint(ctx), \
+            "no Claude in the current request: the option is not offered"
+        main.msgs.append({"role": "user", "content": "audit it with sonnet workers"})
+        hint = _prompt.task_models_hint(ctx)
+        assert '"sonnet"' in hint and "Claude via your subscription" in hint, hint
+        cfg.claude_enabled = False
+        ctx.clear_provider_cache()
+        assert not isinstance(ctx.provider_for("worker", model="sonnet"), ClaudeCliProvider), \
+            "opt-in off: the alias must not launch the CLI"
+        assert "Claude via your subscription" not in _prompt.task_models_hint(ctx)
+
+
+@check
+def claude_alias_as_role_model_routes_to_cli():
+    """A profile wrote the worker role as model "opus" with provider openai at
+    127.0.0.1:8080: every worker showed "opus" but llama-server answered with
+    its own model. A bare alias as a role's model means the CLI too; a
+    "claude-..." id there may be a proxy's model and stays put."""
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg()
+        cfg.claude_enabled = True
+        cfg.roles["worker"] = {"provider": "openai", "base_url": "http://127.0.0.1:8080",
+                               "model": "opus", "context": "131072"}
+        cfg.roles["summarizer"] = dict(cfg.roles["worker"])
+        ctx = new_ctx(td, cfg)
+        ep = ctx.endpoint_of("worker")
+        assert ep.provider == "claude-cli" and ep.model == "opus", (ep.provider, ep.model)
+        assert ep.context >= 200_000, "compacts at Claude's window, not the local 131072"
+        assert isinstance(ctx.provider_for("summarizer"), ClaudeCliProvider)
+        assert ctx.endpoint_of("worker", "qwen4").provider == "openai", \
+            "a local pick on that role stays on the local server"
+        from .tools.task import _claude_unasked
+        assert not _claude_unasked(ctx, "worker", "opus"), \
+            "workers already run on Claude: an opus pick is the user's configuration"
+        cfg.roles["worker"]["model"] = "claude-sonnet-4-5"
+        assert ctx.endpoint_of("worker").provider == "openai", "a proxy's claude-* id stays"
+        cfg.roles["worker"]["model"] = "opus"
+        cfg.claude_enabled = False
+        assert ctx.endpoint_of("worker").provider == "openai", "opt-in off: no CLI"
+
+
+@check
+def local_workers_under_a_claude_main():
+    """Main model on claude-cli, roles.worker = {"model": "Qwen/..."}: the role
+    inherited the provider and the CLI refused the model ("There's an issue
+    with the selected model"). It belongs on the server in base_url, with a
+    context window of its own."""
+    from . import prompt as _prompt, serve_cmds
+    qwen = "Qwen/Qwen3.8-Flash-Next"
+    for m in ("", "default", "claude", "opus", "opus[1m]", "sonnet-m", "claude-opus-5-5",
+              "us.anthropic.claude-x"):
+        assert llm.is_claude_model(m), m
+    for m in (qwen, "qwen4", "gpt-oss-120b", "bestmodel:7b"):
+        assert not llm.is_claude_model(m), m
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg()
+        cfg.claude_enabled = True
+        cfg.endpoint = Endpoint(provider="claude-cli", base_url="http://10.0.0.5:8080/", api_key="k",
+                                model="opus", context=1000000)
+        cfg.num_ctx = 1000000
+        cfg.roles = {"worker": {"model": qwen, "context": "131072"}, "summarizer": {"model": qwen},
+                     "own": {"provider": "claude-cli", "model": "someday"}}
+        ctx = new_ctx(td, cfg)
+        ep = ctx.endpoint_of("worker")
+        assert (ep.provider, ep.base_url, ep.model, ep.api_key, ep.context) == (
+            "openai", "http://10.0.0.5:8080/", qwen, "k", 131072), ep
+        w = Agent(ctx.fork_worker(), role="worker", worker=True)
+        assert w._window() == 131072 and Agent(ctx)._window() == 1000000, "one window each"
+        assert isinstance(ctx.provider_for("worker", owner=w), llm.OpenAIProvider)
+        assert isinstance(ctx.provider_for("summarizer"), llm.OpenAIProvider)
+        assert ctx.endpoint_of("worker", "other:m").context == 131072
+        assert ctx.endpoint_of("worker", "opus").provider == "claude-cli"
+        assert ctx.endpoint_of("default").provider == "claude-cli"
+        assert ctx.endpoint_of("own").provider == "claude-cli", "a role that says claude-cli is obeyed"
+        hint = _prompt.task_models_hint(ctx)
+        assert f'profile "worker": openai {qwen} @ http://10.0.0.5:8080/' in hint, hint
+        cfg.endpoint.base_url = "http://127.0.0.1:11434"
+        assert ctx.endpoint_of("worker").provider == "ollama"
+        cfg.endpoint.base_url = "http://10.0.0.5:8080/"
+        # no worker role: it follows the main model; a local pick still leaves Claude
+        cfg.roles = {}
+        assert ctx.endpoint_of("worker").provider == "claude-cli"
+        assert ctx.endpoint_of("worker", qwen).provider == "openai"
+        ov = serve_cmds._model_override(ctx, qwen)        # /model <local id>
+        assert ov["provider"] == "openai" and ov["base_url"].startswith("http://10.0.0.5:8080"), ov
+        # only this chat is on Claude: the project's server, key and window
+        cfg.endpoint = Endpoint(provider="openai", base_url="http://10.0.0.6:1/", api_key="p",
+                                model=qwen, context=65536)
+        ctx.endpoint_override = {"provider": "claude-cli", "base_url": "", "model": "opus"}
+        ep = ctx.endpoint_of("worker", "other:m")
+        assert (ep.provider, ep.base_url, ep.api_key, ep.context) == (
+            "openai", "http://10.0.0.6:1/", "p", 65536), ep
+
+
+@check
+def role_server_fields_in_settings():
+    """Settings sends provider/base_url/context per role: blanks mean 'as the
+    main model' and are not stored; a wrong value is refused whole."""
+    from . import serve
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        serve._apply_config(ctx, {"roles": {
+            "worker": {"model": "w:m", "provider": "openai", "base_url": "http://127.0.0.1:7",
+                       "context": 32768},
+            "summarizer": {"model": "s:m", "provider": "", "base_url": " ", "context": ""}}})
+        assert ctx.cfg.roles["worker"]["context"] == "32768", ctx.cfg.roles
+        assert ctx.cfg.roles["summarizer"] == {"model": "s:m"}, ctx.cfg.roles
+        assert ctx.endpoint_of("worker").context == 32768
+        assert ctx.endpoint_of("summarizer").context == ctx.cfg.endpoint.context
+        before = copy.deepcopy(ctx.cfg.roles)
+        for bad in ({"context": "12"}, {"context": "lots"}, {"provider": "nope"}):
+            try:
+                serve._apply_config(ctx, {"roles": {"worker": dict({"model": "x"}, **bad)}})
+            except ValueError as e:
+                assert "worker" in str(e), e
+            else:
+                raise AssertionError(f"accepted {bad}")
+        assert ctx.cfg.roles == before
+        ctx.cfg.roles["worker"] = {"model": "w:m", "context": "", "provider": ""}   # hand-edited file
+        ep = ctx.cfg.endpoint_for("worker")
+        assert ep.context == ctx.cfg.endpoint.context and ep.provider == ctx.cfg.endpoint.provider
+
+
+@check
+def claude_worker_compacts_at_its_own_window():
+    """Main/worker on a 131072 local server, task.model 'opus': the worker used
+    to compact at 131072 although Claude's window is far bigger."""
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg()
+        cfg.claude_enabled = True
+        cfg.endpoint.context = cfg.num_ctx = 131072
+        cfg.roles["worker"]["context"] = "131072"
+        cfg.roles["cl"] = {"provider": "claude-cli", "model": "sonnet"}
+        cfg.roles["cl_small"] = {"provider": "claude-cli", "model": "sonnet", "context": 150000}
+        ctx = new_ctx(td, cfg)
+        saved = dict(llm._CLAUDE_WINDOWS)
+        llm._CLAUDE_WINDOWS.clear()
+        try:
+            w = Agent(ctx.fork_worker(), role="worker", worker=True, model="opus")
+            assert w._window() == llm.CLAUDE_MIN_WINDOW, w._window()
+            # the CLI names the real window; its side helper must not win
+            llm.note_claude_window("opus", {
+                "claude-haiku-x": {"inputTokens": 1170, "contextWindow": 200000},
+                "claude-opus-x": {"inputTokens": 2, "cacheCreationInputTokens": 32916,
+                                  "contextWindow": 1000000}})
+            assert w._window() == 1000000, w._window()
+            for junk in (None, {}, {"m": None}, {"m": {"contextWindow": "?"}}):
+                llm.note_claude_window("opus", junk)
+            assert w._window() == 1000000, "a result without the number changes nothing"
+
+            def win(model):
+                return llm.window_of(ctx.endpoint_of("worker", model))
+            assert win("cl") == llm.CLAUDE_MIN_WINDOW, "profile without a context of its own"
+            assert win("cl_small") == 150000, "a context set on the Claude profile wins"
+            assert win(None) == 131072 and win("qwen3:14b") == 131072, "local stays local"
+            cfg.endpoint.provider = "claude-cli"
+            assert llm.window_of(ctx.endpoint_of("default")) == 131072, \
+                "main agent on Claude: the user's own setting wins"
+        finally:
+            llm._CLAUDE_WINDOWS.clear()
+            llm._CLAUDE_WINDOWS.update(saved)
+
+
+@check
+def agent_model_name_and_hub():
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        main = Agent(ctx)
+        assert main.id == "main"
+        assert main.model_name() == "base:m", main.model_name()
+        assert main.tools_this_turn == 0, "cli unattended idle-detection reads this"
+        w1 = Agent(ctx.fork_worker(), role="worker", worker=True, model="smart")
+        assert w1.model_name() == "big:m", "named profile resolves through endpoint_for"
+        w2 = Agent(ctx.fork_worker(), role="worker", worker=True, model="qwen3:14b")
+        assert w2.model_name() == "qwen3:14b", "raw id passes through"
+        w3 = Agent(ctx.fork_worker(), role="worker", worker=True)
+        assert w3.model_name() == "small:m", "no pick = worker role endpoint"
+        recs = {r["id"]: r for r in ctx.hub.tree()}
+        assert recs[w1.id].get("model") == "big:m", recs[w1.id]
+        assert recs[w3.id].get("model") == "small:m", \
+            "no pick must still record the worker role's model (UI shows it)"
+        assert recs[w1.id]["parent"] == "main" and recs[w1.id]["role"] == "worker"
+
+
+@check
+def task_tool_with_model():
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        ctx.provider_override["worker"] = FakeProvider()
+        Agent(ctx)  # a main agent so worker records hang off "main"
+        out = _task({"tasks": [
+            {"prompt": "count the docs", "model": "qwen3:14b"},
+            "plain string task gets the default model",
+        ]}, ctx)
+        # headers carry status+model+steps since the orchestrator landed:
+        # "=== task 1 report (done; model qwen3:14b, 0 tool calls) ==="
+        assert "=== task 1 report" in out and "WORKER REPORT OK" in out, out[:200]
+        assert "=== task 2 report" in out, out[:200]
+        recs = [r for r in ctx.hub.tree() if r["role"] == "worker"]
+        assert len(recs) == 2, recs
+        assert any(r.get("model") == "qwen3:14b" for r in recs), recs
+        assert all(r["parent"] == "main" for r in recs), recs
+        # more tasks than may run at once: queued, none dropped
+        n = MAX_TASKS + 2
+        out2 = _task({"tasks": [{"prompt": f"t{i}"} for i in range(n)]}, ctx)
+        assert "only the first" not in out2, out2[-200:]
+        assert out2.count("=== task") == n, out2[:300]
+        # empty prompt entries skipped with a note
+        out3 = _task({"tasks": [{"prompt": "   "}, {"prompt": "one good task"}]}, ctx)
+        assert "skipped an entry without a 'prompt'" in out3, out3[-200:]
+        assert out3.count("=== task") == 1, out3[:200]
+        assert _task({"tasks": []}, ctx).startswith("ERROR:")
+
+
+@check
+def worker_always_closes_its_group():
+    """Every worker exit sends exactly one agent_final with a per-worker uid:
+    stop / provider error / crash skip ui.final, and the webview then kept the
+    dead group and fed it the next worker that got the same hub id."""
+    from .subagent import run_task
+
+    class Raises(FakeProvider):
+        def __init__(self, exc):
+            super().__init__()
+            self.exc = exc
+
+        def chat(self, msgs, tools=(), **kw):
+            raise self.exc
+
+    def finals(provider):
+        with tempfile.TemporaryDirectory() as td:
+            ui = serve.ServeUI()
+            ctx = new_ctx(td, ui=ui, safety="yolo")
+            ctx.provider_override["worker"] = provider
+            Agent(ctx)
+            q = ui.subscribe()
+            try:
+                run_task({"prompt": "same job"}, ctx)
+            except SystemExit:
+                pass
+            evs = []
+            while not q.empty():
+                evs.append(q.get_nowait())
+            assert not any(n == "done" for n, _ in evs), "a worker must never end main's run"
+            return [d for n, d in evs if n == "agent_final"]
+
+    good = finals(FakeProvider())
+    assert [d["ok"] for d in good] == [True], good
+    seen = {good[0]["agent"]["uid"]}
+    for exc in (llm.Interrupted(), RuntimeError("boom"), SystemExit("no provider")):
+        got = finals(Raises(exc))
+        assert [d["ok"] for d in got] == [False] and got[0]["text"], (exc, got)
+        assert got[0]["agent"]["id"] == good[0]["agent"]["id"], "ids do repeat across hubs"
+        seen.add(got[0]["agent"]["uid"])
+    assert len(seen) == 4, "uid must tell workers with the same id and job apart"
+    # provider error: the worker and its automatic retry each close their own
+    got = finals(Raises(llm.ProviderError("bad request")))
+    assert [d["ok"] for d in got] == [False, False], got
+    assert got[0]["agent"]["id"] != got[1]["agent"]["id"], got
+
+
+@check
+def prompt_assembly():
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        task_tools = ctx.registry.pick(["task", "read_file"])
+        sysm = prompt.build_system(ctx, task_tools)
+        assert "task.model" in sysm, "main agent with the task tool must see the model menu"
+        assert '"smart"' in sysm and "small:m" in sysm, sysm  # profile + default worker model
+        plain = prompt.build_system(ctx, ctx.registry.pick(["read_file"]))
+        assert "Task delegation models" not in plain, "no task tool → no menu"
+        worker = prompt.build_system(ctx, ctx.registry.pick(["read_file"]), worker=True)
+        assert "worker subagent" in worker and "Task delegation models" not in worker
+        # the manager hint follows the depth gate: never advertise a manager
+        # that would be hired without the task tool
+        for level, depth, shown in ((0, 1, False), (0, 2, True), (1, 2, False), (1, 3, True)):
+            ctx._delegate_depth, ctx.cfg.max_delegate_depth = level, depth
+            got = "Managers are available" in prompt.build_system(ctx, task_tools)
+            assert got == shown, (level, depth, got)
+    with tempfile.TemporaryDirectory() as td2:
+        a = Agent(new_ctx(td2), unattended=True)
+        assert "UNATTENDED MODE" in a.system
+    with tempfile.TemporaryDirectory() as td3:
+        a = Agent(new_ctx(td3), swarm=True)
+        assert "SWARM MODE" in a.system
+
+
+@check
+def json_repair_and_extract():
+    got = llm.repair_json('{"name": "x", "arguments": {"p": "a",}}')
+    assert isinstance(got, dict) and got["name"] == "x", got
+    assert llm.repair_json("") is None and llm.repair_json("not json at all") is None
+    fenced = llm.repair_json('```json\n{"a": [1, 2]}\n```')
+    assert fenced == {"a": [1, 2]}, fenced
+    calls, errors, rest = llm.extract_tool_calls(
+        'Sure.\n```tool\n{"name": "read_file", "arguments": {"path": "a.py", "offset": 1}}\n```')
+    assert len(calls) == 1 and calls[0]["name"] == "read_file", calls
+    assert calls[0]["args"] == {"path": "a.py", "offset": 1}
+    assert rest.strip() == "Sure." and not errors
+    calls, errors, _ = llm.extract_tool_calls("no tools here, just prose")
+    assert not calls and not errors
+    # the XML-ish dialect some small models emit
+    L, G = "<", ">"  # assembled so this file itself never looks like a call
+    tag_open = L + "tool_call" + G
+    tag_close = L + "/tool_call" + G
+    fn_open = L + 'function="search_text"' + G
+    fn_close = L + "/function" + G
+    p_open = L + 'parameter="pattern"' + G
+    p_close = L + "/parameter" + G
+    text = (tag_open + fn_open + p_open + "foo" + p_close + fn_close + tag_close)
+    calls, errors, _ = llm.extract_tool_calls(text)
+    assert len(calls) == 1 and calls[0]["name"] == "search_text", (calls, errors)
+    assert calls[0]["args"].get("pattern") == "foo", calls[0]["args"]
+    # a broken tool block is reported, not silently dropped
+    calls, errors, _ = llm.extract_tool_calls('```tool\n{"name": broken\n```')
+    assert not calls and len(errors) == 1, (calls, errors)
+
+
+@check
+def claude_cli_disabled():
+    """claude-cli spends the user's subscription, so it is opt-in: with the
+    default cfg the factory refuses (no subprocess is ever reached), and the
+    model-list path says so instead of pretending the aliases are live."""
+    cfg = make_cfg()
+    assert cfg.claude_enabled is False, "claude-cli must default to OFF"
+    ep = Endpoint(provider="claude-cli", base_url="", model="sonnet", tool_mode="prompt")
+    try:
+        llm.build_provider(ep, cfg)
+        raise AssertionError("disabled claude-cli must not build a provider")
+    except SystemExit as e:
+        assert "disabled" in str(e), e
+    # config-file round trip: the flag is settable and persists
+    from .config import _from_dict
+    assert _from_dict(Config(), {"claude_enabled": True}).claude_enabled is True
+    assert _from_dict(Config(), {"claude_enabled": False}).claude_enabled is False
+    # settings API: payload exposes it, apply accepts a bool
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        assert serve._config_payload(ctx, FakeUI())["claude_enabled"] is False
+        assert serve._apply_config(ctx, {"claude_enabled": True}) == ["claude_enabled"]
+        assert ctx.cfg.claude_enabled is True
+        assert serve._config_payload(ctx, FakeUI())["claude_enabled"] is True
+        assert serve._apply_config(ctx, {"claude_enabled": False}) == ["claude_enabled"]
+        assert serve._config_payload(ctx, FakeUI())["claude_enabled"] is False
+    # model listing: disabled -> clear error, enabled -> the CLI's alias list
+    from .claude_cli import cli_models
+    try:
+        cli_models(ep, cfg)
+        raise AssertionError("disabled claude-cli must not list models")
+    except llm.ProviderError as e:
+        assert "disabled" in str(e), e
+    cfg.claude_enabled = True
+    assert cli_models(ep, cfg) == ["sonnet", "opus", "haiku", "best"]
+    # enabled: the guard passes and builds WITHOUT touching the CLI (the
+    # constructor spawns nothing; the CLI's Popen is monkeypatched to prove it)
+    from . import claude_cli as _cc
+    spawned = []
+    real = _cc.subprocess.Popen
+    _cc.subprocess.Popen = lambda *a, **k: spawned.append(a)
+    try:
+        p = llm.build_provider(ep, cfg)
+        assert isinstance(p, ClaudeCliProvider), p
+        assert not spawned, "building a provider must never spawn the CLI"
+        # missing-id rough edge: resuming without a session id is a clear error
+        try:
+            p._argv(resume=True)
+            raise AssertionError("resume without a session id must raise")
+        except llm.ProviderError as e:
+            assert "session id" in str(e), e
+    finally:
+        _cc.subprocess.Popen = real
+
+
+@check
+def claude_cli_plan():
+    cfg = make_cfg()
+    p = ClaudeCliProvider(Endpoint(provider="claude-cli", model="m"), cfg)
+    assert p.native is False and p.auto is False, "claude-cli must run in text-block mode"
+    wired = [{"role": "system", "content": "SYS"},
+             {"role": "user", "content": "hello"}]
+    sysm, body = p._plan(wired)
+    assert sysm is not None and sysm["content"] == "SYS"
+    assert [m["role"] for m in body] == ["user"], body
+    sid = p._sid
+    # pretend the CLI run consumed that turn: a longer identical history resumes
+    p._sent, p._fp = len(body), p._fp_of(body)
+    sysm2, body2 = p._plan(wired + [{"role": "assistant", "content": "hi"},
+                                    {"role": "tool", "content": "<tool_result>42"}])
+    assert sysm2 is None and [m["role"] for m in body2] == ["assistant", "tool"], (sysm2, body2)
+    assert p._sid == sid, "resume must keep the session id"
+    # edited history → full resend under a NEW session id
+    sysm3, body3 = p._plan([{"role": "system", "content": "SYS"},
+                            {"role": "user", "content": "CHANGED"}])
+    assert sysm3 is not None and len(body3) == 1 and p._sid != sid, (sysm3, body3, sid)
+    txt = p._prompt_text(sysm3, body3)
+    assert "GodGPT" in txt and "System instructions:" in txt and "USER:\nCHANGED" in txt
+    assert "TOOL_RESULT:" in p._prompt_text(None, [{"role": "tool", "content": "r"}])
+    argv = p._argv(resume=True)
+    assert "--resume" in argv and argv[argv.index("--resume") + 1] == p._sid, argv
+    assert "--max-turns" in argv and "--disallowedTools" in argv, argv
+
+
+@check
+def rag_cycle():
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            root = Path(td)
+            (root / "docs").mkdir()
+            (root / "docs" / "arch.md").write_text(
+                "# Architecture\n\nThe zephicore scheduler quota policy lives here.\n"
+                "It batches render jobs per user.\n", encoding="utf-8")
+            cfg = make_cfg()
+            cfg.rag_sources = [{"path": "docs", "glob": "*.md"}]
+            ctx = new_ctx(td, cfg)
+            rag = get_rag(ctx)
+            assert rag is get_rag(ctx), "get_rag must cache on the ctx"
+            assert rag.enabled, "seeded source should make RAG live"
+            summary = rag.rebuild()
+            assert isinstance(summary, str), summary
+            st = rag.status()
+            assert st["chunks"] >= 1 and st["files"] == 1, st
+            hits = rag.search("zephicore quota policy", k=4)
+            assert hits and "arch.md" in hits[0]["path"], hits[:2]
+            assert {"path", "start", "end", "score", "how", "snippet"} <= set(hits[0]), hits[0]
+            # editor actions: re-add is idempotent, rebuild is incremental, remove works
+            assert isinstance(rag.add_source("docs", "*.md"), str)
+            assert isinstance(rag.rebuild(), str)
+            (root / "docs" / "extra.md").write_text("more zephicore notes for rebuild\n",
+                                                    encoding="utf-8")
+            rag.rebuild()
+            assert rag.status()["files"] == 2, rag.status()
+            assert isinstance(rag.remove_source("docs"), str)
+            assert rag.status()["files"] == 0, rag.status()
+            assert rag.search("zephicore") == []
+        finally:
+            rag.db.close()  # Windows: the open sqlite handle keeps the tmpdir locked
+
+
+@check
+def search_tool_caps():
+    """glob_files caps the walk and says so; search_text matches on a bounded
+    line prefix so a backtracking pattern on a huge line returns fast."""
+    from .tools import search as sm
+    from .tools.search import _glob, _search
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        ctx = new_ctx(td, make_cfg())
+        # a nested-quantifier pattern over a huge line: with the bounded match
+        # prefix only the leading 20 a's can backtrack (~1M steps, fast); on the
+        # full 400k-char line the search would be pinned. Must return 0 matches.
+        (root / "min.js").write_text("a" * 20 + "x" * 400_000 + "\n", encoding="utf-8")
+        t0 = time.time()
+        out = _search({"pattern": "(a+)+b", "path": td}, ctx)
+        assert time.time() - t0 < 10, "search_text took too long (backtracking?)"
+        assert "0 matches" in out, out
+        assert "only searched at their start" in out, "a partial search must say so"
+        # plain text cannot backtrack: it is found anywhere in the line, and the
+        # excerpt shows the match, not the line's first 200 characters
+        (root / "far.txt").write_text("z" * 5000 + "needle.x\n", encoding="utf-8")
+        for pat in ("needle", r"needle\.x"):
+            out = _search({"pattern": pat, "path": td}, ctx)
+            assert "far.txt:1: " in out and "needle" in out, out
+        (root / "near.txt").write_text("needle" + "z" * 5000 + "\n", encoding="utf-8")
+        assert "near.txt:1" in _search({"pattern": "needle", "path": td}, ctx)
+        # walk cap: monkeypatch the constant low, then check the cap note fires
+        old = sm._WALK_CAP
+        try:
+            sm._WALK_CAP = 3
+            for i in range(8):
+                (root / f"f{i}.txt").write_text("x\n", encoding="utf-8")
+            out = _glob({"pattern": "*.txt", "path": td}, ctx)
+            assert "walk capped" in out, out
+            # noise directories don't use the cap up
+            nm = root / "sub" / "node_modules"
+            nm.mkdir(parents=True)
+            for i in range(9):
+                (nm / f"n{i}.md").write_text("x", encoding="utf-8")
+            (root / "sub" / "zz.md").write_text("x", encoding="utf-8")
+            out = _glob({"pattern": "**/*.md", "path": td}, ctx)
+            assert out == "sub/zz.md", out
+            sm._WALK_HARD, hard = 4, sm._WALK_HARD
+            try:
+                assert "walk capped" in _glob({"pattern": "**/*.md", "path": td}, ctx)
+            finally:
+                sm._WALK_HARD = hard
+        finally:
+            sm._WALK_CAP = old
+
+
+@check
+def rag_archive_rotation_and_vacuum():
+    """archive_transcript keeps only the newest _ARCHIVE_KEEP files, and
+    rebuild() drops the dead ones' rows and runs the vacuum path cleanly."""
+    from . import rag as ragmod
+    from .rag import archive_transcript
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        cfg = make_cfg()
+        ctx = new_ctx(td, cfg)
+        r = get_rag(ctx)
+        try:
+            keep = ragmod._ARCHIVE_KEEP
+            d = root / ".godgpt" / "chat-archive"
+            d.mkdir(parents=True)
+            # pre-seed more files than the keep cap, staggered mtimes oldest-first;
+            # register as FILE sources (dir sources under .godgpt hit SKIP_DIRS)
+            for i in range(keep + 5):
+                f = d / f"old-{i:03d}.md"
+                f.write_text(f"zephicore archive {i}\n", encoding="utf-8")
+                os.utime(f, (1_700_000_000 + i, 1_700_000_000 + i))
+                r.db.execute("INSERT OR REPLACE INTO sources(path,glob,added) VALUES(?,?,?)",
+                             (f".godgpt/chat-archive/{f.name}", "", 1_700_000_000 + i))
+            r.db.commit()
+            r.rebuild()
+            before = r.status()["files"]
+            assert before >= keep + 5, before
+            # rotation fires on the next archive write
+            rel = archive_transcript(ctx, "s1", [{"role": "user", "content": "newest"}])
+            assert rel, "archive_transcript must return the file path"
+            files = sorted(d.glob("*.md"))
+            assert len(files) == keep, (len(files), keep)
+            assert not (d / "old-000.md").exists(), "oldest file should be gone"
+            assert (d / f"old-{keep + 4:03d}.md").exists(), "newest pre-seed must survive"
+            # rotation length is user-configurable: rag.archive_keep
+            cfg.rag = {"archive_keep": 3}
+            archive_transcript(ctx, "s2", [{"role": "user", "content": "newer"}])
+            assert len(list(d.glob("*.md"))) == 3, sorted(f.name for f in d.glob("*.md"))
+            # archive_keep <= 0 disables rotation entirely
+            cfg.rag = {"archive_keep": 0}
+            for i in range(5):
+                (d / f"extra-{i}.md").write_text("keep me\n", encoding="utf-8")
+            archive_transcript(ctx, "s3", [{"role": "user", "content": "newest"}])
+            assert len(list(d.glob("*.md"))) == 9, len(list(d.glob("*.md")))
+            cfg.rag = {}
+            # rebuild drops the dead sources' rows and runs the vacuum path
+            ragmod._vacuum_last = 0.0     # force the vacuum branch to execute
+            _mf, _mc = ragmod._VACUUM_MIN_FREE, ragmod._VACUUM_MIN_FRAC
+            ragmod._VACUUM_MIN_FREE, ragmod._VACUUM_MIN_FRAC = 0, 0
+            try:
+                r.rebuild()
+            finally:
+                ragmod._VACUUM_MIN_FREE, ragmod._VACUUM_MIN_FRAC = _mf, _mc
+            assert r.status()["files"] <= keep, r.status()
+            assert ragmod._vacuum_last > 0.0, "vacuum branch must have run"
+        finally:
+            r.db.close()  # Windows: the open sqlite handle keeps the tmpdir locked
+
+
+@contextlib.contextmanager
+def _embed_server(pulled=None, texts=None):
+    """A /v1/embeddings server: words hashed into 32 (model a) or 48 (b) numbers.
+    Yields (url, requests) with requests = [(model, key, number of texts)]."""
+    import re
+    import zlib
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    seen = []
+    texts = [] if texts is None else texts
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _json(self, code, d):
+            b = json.dumps(d).encode()
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def do_GET(self):
+            if self.path == "/api/version":     # an Ollama when the test says so
+                self._json(200 if pulled is not None else 404, {"version": "1"})
+                return
+            self._json(200, {"data": [{"id": m} for m in ("chat-7b", "bge-reranker", "embed-a",
+                                                          "embed-b", *(pulled or []))]})
+
+        def do_POST(self):
+            d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/api/pull":
+                ok = d["model"] == "nomic-embed-text"
+                pulled.extend([d["model"] + ":latest"] if ok else [])
+                b = b"".join(json.dumps(x).encode() + b"\n" for x in (
+                    {"status": "pulling manifest"},
+                    {"status": "pulling", "digest": "a", "total": 100, "completed": 40},
+                    {"status": "success"} if ok else {"error": "file does not exist"}))
+                self.send_response(200)         # Ollama reports errors inside the stream
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+                return
+            seen.append((d["model"], self.headers.get("Authorization") or "", len(d["input"])))
+            texts.extend(d["input"])
+            dim = {"embed-a": 32, "embed-b": 48, "nomic-embed-text": 32}.get(d["model"])
+            if not dim:
+                self._json(501, {"error": "this model does not support embeddings"})
+                return
+            out = []
+            for i, t in enumerate(d["input"]):
+                v = [0.01] * dim
+                for w in re.findall(r"[a-z0-9]+", t.lower()):
+                    v[zlib.crc32(w.encode()) % dim] += 1.0
+                out.append({"index": i, "embedding": v})
+            self._json(200, {"data": out[::-1]})        # order comes from "index"
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{srv.server_port}", seen
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def _join_rag_threads():
+    for t in threading.enumerate():
+        if t.name == "godgpt-rag-seed":
+            t.join(20)
+
+
+@check
+def rag_embedding_model_choice():
+    """Choosing a model saves it, embeds everything, and a switch never mixes
+    the vectors of two models; a key only goes to the server it was typed for."""
+    from . import embeddings
+    from .config import origin_of
+    with tempfile.TemporaryDirectory() as td, _embed_server() as (url, seen), \
+            _embed_server() as (url2, seen2):
+        root = Path(td)
+        (root / "docs").mkdir()
+        for i in range(70):                 # more than one request of 64
+            (root / "docs" / f"n{i}.md").write_text(f"note {i} about topic{i}\n", encoding="utf-8")
+        cfg = make_cfg()
+        cfg.rag_sources = [{"path": "docs"}]
+        cfg._file = str(root / "godgpt.json")
+        Path(cfg._file).write_text('{"model": "m", "rag": {"k": 5}}', encoding="utf-8")
+        rag = get_rag(new_ctx(td, cfg))
+        ctx = new_ctx(td, cfg)
+        ctx._rag = rag
+        try:
+            rag.rebuild()
+            assert not rag.status()["embed"] and not seen
+            got = embeddings.models(cfg, url)
+            assert got["likely"] == ["embed-a", "embed-b"] == got["models"][:2], got
+            assert set(got["models"][2:]) == {"chat-7b", "bge-reranker"}, got
+            try:                            # a chat model: refused, nothing saved
+                embeddings.choose(ctx, "chat-7b", url)
+                raise AssertionError("a model without embeddings was accepted")
+            except ValueError as e:
+                assert "does not support embeddings" in str(e), e
+            assert "embed_model" not in Path(cfg._file).read_text(encoding="utf-8")
+
+            assert "32 dimensions" in embeddings.choose(ctx, "embed-a", url, "sk-one")
+            _join_rag_threads()
+            st = rag.status()
+            assert (st["vectors"], st["embed_model"], st["cells"]) == (70, "embed-a", 0), st
+            saved = json.loads(Path(cfg._file).read_text(encoding="utf-8"))
+            assert saved == {"model": "m", "rag": {"k": 5, "embed_model": "embed-a",
+                                                   "embed_base_url": url}}, saved
+            assert {k for _, k, _ in seen[1:]} == {"Bearer sk-one"}, seen
+            hits = rag.search("topic42", k=3)
+            assert hits[0]["path"] == "docs/n42.md" and hits[0]["how"] == "hybrid", hits
+
+            # changed and deleted files take their vectors along
+            (root / "docs" / "n0.md").unlink()
+            (root / "docs" / "n1.md").write_text("rewritten\n", encoding="utf-8")
+            rag.rebuild()
+            assert rag.status()["vectors"] == 69 == rag.status()["chunks"], rag.status()
+
+            # another model on another server: all new vectors, not the old key
+            embeddings.choose(ctx, "embed-b", url2)
+            _join_rag_threads()
+            sizes = {len(r[0]) for r in rag.db.execute("SELECT vec FROM vecs")}
+            assert sizes == {48 * 4} and rag.status()["vectors"] == 69, sizes
+            assert seen2 and all(k == "" for _, k, _ in seen2), seen2
+            assert embeddings.key_for(cfg, url) == "sk-one" and origin_of(url) != origin_of(url2)
+
+            # a model named in the config by hand: the old vectors are not searched with it
+            cfg.rag = dict(cfg.rag, embed_model="embed-a")
+            n = len(seen2)
+            assert all(h["how"] == "bm25" for h in rag.search("topic42")) and len(seen2) == n
+            embeddings.choose(ctx, "")
+            assert rag.status()["embed"] is False and rag.search("topic42")[0]["how"] == "bm25"
+        finally:
+            _join_rag_threads()
+            rag.db.close()
+
+
+@check
+def rag_embedding_prefixes():
+    """Models get the text their cards ask for before queries and documents;
+    another document prefix means other vectors, so everything is embedded anew."""
+    from . import embeddings
+    cfg, texts = make_cfg(), []
+    for name, q, d in (("nomic-embed-text:latest", "search_query: ", "search_document: "),
+                       ("intfloat/multilingual-e5-large", "query: ", "passage: "),
+                       ("snowflake-arctic-embed2", "query: ", ""), ("bge-m3", "", ""),
+                       ("bge-large", embeddings._SEARCH, ""), ("all-minilm", "", "")):
+        assert embeddings.prefixes(cfg, name) == (q, d), (name, embeddings.prefixes(cfg, name))
+    assert embeddings.prefixes(cfg, "qwen3-embedding:0.6b")[0].startswith("Instruct: ")
+    with tempfile.TemporaryDirectory() as td, _embed_server([], texts) as (url, _):
+        (Path(td) / "docs").mkdir()
+        (Path(td) / "docs" / "a.md").write_text("alpha beta\n", encoding="utf-8")
+        cfg.rag_sources = [{"path": "docs"}]
+        cfg.rag = {"embed_base_url": url, "embed_model": "nomic-embed-text"}
+        rag = get_rag(new_ctx(td, cfg))
+        try:
+            _join_rag_threads()
+            rag.rebuild()
+            assert rag.search("alpha?")[0]["how"] == "hybrid"
+            assert texts == ["search_document: alpha beta", "search_query: alpha?"], texts
+            cfg.rag = dict(cfg.rag, embed_prefixes={"nomic-embed-text": ["Q ", "D "]})
+            assert rag.search("alpha?")[0]["how"] == "bm25" and len(texts) == 2
+            rag.rebuild()
+            assert texts[2:] == ["D alpha beta"] and rag.search("alpha?")[0]["how"] == "hybrid", texts
+            assert texts[-1] == "Q alpha?", texts
+        finally:
+            _join_rag_threads()
+            rag.db.close()
+
+
+@check
+def rag_bm25_takes_any_word():
+    """re-index, near, not: FTS5 syntax when bare. One such word used to turn
+    the query into an error and the ranking into 'first rows that contain it'."""
+    with tempfile.TemporaryDirectory() as td:
+        (Path(td) / "docs").mkdir()
+        for i in range(30):
+            (Path(td) / "docs" / f"a{i:02}.md").write_text("index of things\n", encoding="utf-8")
+        (Path(td) / "docs" / "z.md").write_text(
+            "we re-index near the quota, perch\u00e9 no\n", encoding="utf-8")
+        cfg = make_cfg()
+        cfg.rag_sources = [{"path": "docs"}]
+        rag = get_rag(new_ctx(td, cfg))
+        try:
+            _join_rag_threads()
+            rag.rebuild()
+            for q in ("index re-index quota", "index near quota", "index --- quota", "perch\u00e9 index"):
+                hits = rag.search(q, k=2)
+                assert hits[0]["path"] == "docs/z.md" and hits[0]["score"] < 0, (q, hits)
+        finally:
+            rag.db.close()
+
+
+def _join_downloads():
+    for t in threading.enumerate():
+        if t.name == "godgpt-embed-download":
+            t.join(20)
+    _join_rag_threads()
+
+
+@check
+def rag_embedding_model_download():
+    """A missing model is fetched and then used: a built-in one (checksums
+    decide) without any server, others by an Ollama server."""
+    import functools
+    import hashlib
+    import http.server
+    from . import embeddings, localembed
+    with tempfile.TemporaryDirectory() as td, _embed_server([]) as (url, seen), \
+            _embed_server() as (plain, _):
+        root = Path(td)
+        (root / "docs").mkdir()
+        (root / "docs" / "a.md").write_text("The cat sleeps.\n", encoding="utf-8")
+        (root / "docs" / "b.md").write_text("An invoice, unpaid\n", encoding="utf-8")
+        vocab = {w: i for i, w in enumerate(
+            ("[UNK]", "cat", "kit", "##ten", "##s", "sleep", "invoice", "bill", "."))}
+        rows = [[99, 99], [100, 0], [50, 0], [50, 0], [0, 0], [60, 10], [0, 100], [0, 90], [1, 1]]
+        head = json.dumps({"embeddings": {"dtype": "I8", "shape": [9, 2],
+                                          "data_offsets": [0, 18]}}).encode()
+        files = {"model.safetensors": len(head).to_bytes(8, "little") + head
+                 + bytes(x for r in rows for x in r),
+                 "tokenizer.json": json.dumps({"model": {"unk_token": "[UNK]", "vocab": vocab}}).encode()}
+        hub = root / "hub" / "tiny" / "resolve" / "r1"
+        hub.mkdir(parents=True)
+        for f, b in files.items():
+            (hub / f).write_bytes(b)
+
+        class Quiet(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), functools.partial(Quiet, directory=str(root / "hub")))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        old = localembed.HUB, localembed.MODELS
+        localembed.HUB = f"http://127.0.0.1:{srv.server_port}"
+        localembed.MODELS = {"tiny": {"about": "test", "repo": "tiny", "rev": "r1", "dim": 2, "files": {
+            f: (len(b), hashlib.sha256(b).hexdigest()) for f, b in files.items()}}}
+        cfg = make_cfg()
+        cfg.rag_sources = [{"path": "docs"}]
+        cfg._file = str(root / "godgpt.json")
+        ctx = new_ctx(td, cfg)
+        rag = get_rag(ctx)
+        try:
+            _join_rag_threads()
+            rag.rebuild()
+            try:
+                embeddings.choose(ctx, "tiny")
+                raise AssertionError("a model that is not there was accepted")
+            except ValueError as e:
+                assert "not downloaded" in str(e), e
+            (hub / "model.safetensors").write_bytes(files["model.safetensors"][:-1] + b"x")
+            embeddings.download(ctx, "tiny")
+            _join_downloads()
+            st = rag.status()
+            assert "checksum" in st["embed_download"]["error"] and not st["embed"], st
+            assert not st["embed_builtin"][0]["ready"] and not list(localembed.folder("tiny").glob("*.part"))
+            (hub / "model.safetensors").write_bytes(files["model.safetensors"])
+            embeddings.download(ctx, "tiny")
+            _join_downloads()
+            st = rag.status()
+            assert st["embed_base_url"] == "builtin" and st["vectors"] == 2 and not st["embed_error"], st
+            assert not st["embed_download"]["error"] and st["embed_builtin"][0]["ready"], st
+            m = localembed._loaded["tiny"]
+            assert m.ids("CAT, kittens xyz.") == [1, 2, 3, 4, 8], m.ids("CAT, kittens xyz.")
+            fast, m.rows = m.encode("kitten bill"), None            # with and without numpy
+            assert all(abs(a - b) < 1e-4 for a, b in zip(fast, m.encode("kitten bill"))), fast
+            hit = rag.search("kitten", k=1)[0]                      # no word in common
+            assert hit["path"] == "docs/a.md" and hit["how"] == "hybrid", hit
+
+            got = embeddings.models(cfg, url)
+            assert "nomic-embed-text" in [x["name"] for x in got["missing"]], got
+            assert embeddings.models(cfg, plain)["missing"] == []   # not an Ollama
+            for bad, where in (("nope", url), ("nomic-embed-text", plain)):
+                embeddings.download(ctx, bad, where)
+                _join_downloads()
+                assert embeddings.downloading()["error"], (bad, where)
+                assert rag.status()["embed_model"] == "tiny", rag.status()
+            embeddings.download(ctx, "nomic-embed-text", url)
+            _join_downloads()
+            st = rag.status()
+            assert (st["embed_model"], st["embed_base_url"], st["vectors"]) == ("nomic-embed-text", url, 2), st
+            assert "nomic-embed-text" not in [x["name"] for x in embeddings.models(cfg, url)["missing"]]
+        finally:
+            _join_downloads()
+            localembed.HUB, localembed.MODELS = old
+            localembed._loaded.pop("tiny", None)
+            srv.shutdown()
+            srv.server_close()
+            rag.db.close()
+
+
+@check
+def rag_emeans_cells():
+    """A large index is searched by cells and finds what the full scan finds;
+    without numpy there are no cells and the search is exact."""
+    import random
+    from . import vecindex
+    a, b = vecindex.pack([3, 4]), vecindex.pack([4, 3])
+    real = vecindex.numpy
+    try:
+        vecindex.numpy = lambda: None
+        plain = vecindex.dots([a, b, vecindex.pack([1, 0, 0])], a)
+        assert abs(plain[0] - 1) < 1e-6 and abs(plain[1] - 0.96) < 1e-6 and plain[2] == -1.0, plain
+    finally:
+        vecindex.numpy = real
+    if real() is None:
+        return                              # numpy is optional
+    old_min = vecindex.IVF_MIN
+    with tempfile.TemporaryDirectory() as td, _embed_server() as (url, _seen):
+        root, rnd = Path(td), random.Random(7)
+        (root / "docs").mkdir()
+        words = [f"w{i}" for i in range(400)]
+        for i in range(600):
+            topic = rnd.randrange(40) * 10
+            (root / "docs" / f"n{i}.md").write_text(
+                " ".join(rnd.choices(words[topic:topic + 10], k=12)), encoding="utf-8")
+        cfg = make_cfg()
+        cfg.rag_sources = [{"path": "docs"}]
+        cfg.rag = {"embed_base_url": url, "embed_model": "embed-a"}
+        vecindex.IVF_MIN = 500
+        rag = get_rag(new_ctx(td, cfg))
+        try:
+            _join_rag_threads()
+            rag.rebuild()
+            st = rag.status()
+            assert st["vectors"] == 600 and st["cells"] == 75, st        # n/8 for a small n
+            cells = rag.db.execute("SELECT COUNT(DISTINCT cell),COUNT(cell) FROM vecs").fetchone()
+            assert cells[0] > 60 and cells[1] == 600, cells
+            from . import embeddings
+            qs = [" ".join(rnd.choices(words[t:t + 10], k=6)) for t in range(0, 400, 10)]
+            vs = embeddings.fetch(rag._embed_cfg(), qs, 20)
+            fast = [{r[0] for r in rag._search_cosine(v, 5, "embed-a")} for v in vs]
+            # a new file gets a cell without building them anew
+            stamp = rag._get_setting("ivf")
+            (root / "docs" / "new.md").write_text("w1 w2 w3", encoding="utf-8")
+            rag.rebuild()
+            assert rag._get_setting("ivf") == stamp
+            assert rag.db.execute("SELECT COUNT(*) FROM vecs WHERE cell IS NULL").fetchone()[0] == 0
+            (root / "docs" / "new.md").unlink()
+            vecindex.IVF_MIN = 5000         # too small for cells now: back to the full scan
+            rag.rebuild()
+            assert rag.status()["cells"] == 0, rag.status()
+            full = [{r[0] for r in rag._search_cosine(v, 5, "embed-a")} for v in vs]
+            same = sum(len(x & y) for x, y in zip(fast, full)) / (5 * len(qs))
+            assert same >= 0.8, same
+        finally:
+            vecindex.IVF_MIN = old_min
+            _join_rag_threads()
+            rag.db.close()
+
+
+@check
+def rag_preface_rules():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "docs").mkdir()
+        # a term-dense doc so BM25 clears preface's noise filter (score < -0.5)
+        body = "\n".join(f"zephicore quota policy note number {i}: zephicore zephicore zephicore"
+                         for i in range(30))
+        (root / "docs" / "arch.md").write_text(
+            "The zephicore scheduler quota policy caps each user at ten jobs.\n"
+            + body + "\nzephicore quota zephicore quota zephicore quota\n", encoding="utf-8")
+        cfg = make_cfg()
+        cfg.rag_sources = [{"path": "docs"}]
+        ctx = new_ctx(td, cfg)
+        rag = get_rag(ctx)
+        rag2 = None
+        try:
+            rag.rebuild()
+            q = "what is the zephicore quota policy?"
+            pre = rag.preface(q)
+            assert pre != q, "auto-preface must inject knowledge for a matching query"
+            assert "[Project knowledge" in pre and q in pre, pre[:200]
+            assert rag.preface(q) == q, "the same query must not be injected twice"
+            assert rag.preface("hi") == "hi", "tiny queries are skipped"
+            assert rag.preface("") == ""
+            # auto=False → never injects
+            cfg2 = make_cfg()
+            cfg2.rag_sources = [{"path": "docs"}]
+            cfg2.rag = {"auto": False}
+            ctx2 = new_ctx(td, cfg2)
+            rag2 = get_rag(ctx2)
+            assert rag2.preface("different zephicore quota question here") \
+                == "different zephicore quota question here"
+        finally:
+            rag.db.close()
+            if rag2 is not None:
+                rag2.db.close()
+        # serve's wrapper never raises, even on a nonsense ctx
+        assert serve._rag_preface(object(), "plain") == "plain"
+
+
+@check
+def chunker_basics():
+    lines = [f"line {i} of the doc" for i in range(120)]
+    chunks = _chunk_lines(lines)
+    assert chunks, "must produce at least one chunk"
+    for start, end, text in chunks:
+        assert 1 <= start <= end <= len(lines), (start, end)  # 1-based inclusive
+        assert text.strip(), (start, end)
+        assert text == "\n".join(lines[start - 1:end]).strip(), (start, end)
+    covered = set()
+    for start, end, _ in chunks:
+        covered.update(range(start - 1, end))
+    assert covered == set(range(len(lines))), "chunks must tile the file"
+
+
+@check
+def memory_store_and_tools():
+    from .memory import Memory, get_memory
+    from .tools.memory import _remember, _recall
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        m = get_memory(ctx)
+        assert m.all() == [] and m.inject_block() == ""
+        e1 = m.add("tests need GODGPT_OFFLINE=1", "lesson", ["tests"])
+        e2 = m.add("user prefers terse answers", "pref")
+        dup = m.add("  TESTS need godgpt_offline=1 ")          # case/space-insensitive dedup
+        assert dup["id"] == e1["id"] and len(m.all()) == 2, (dup, m.all())
+        try:
+            m.add("   ")
+            raise AssertionError("empty text must raise ValueError")
+        except ValueError:
+            pass
+        hits = m.search("offline tests", k=3)
+        assert hits and hits[0]["id"] == e1["id"], hits
+        assert hits[0]["hits"] >= 1, "search must count usage"
+        blk = m.inject_block()
+        assert "[lesson]" in blk and "[pref]" in blk, blk
+        assert blk.index("[lesson]") < blk.index("[pref]"), "lessons inject before prefs"
+        assert m.remove(e2["id"]) and not m.remove(e2["id"])
+        # persistence: a fresh store over the same file sees the entries
+        m2 = Memory(m.path)
+        assert [e["text"] for e in m2.all()] == [e1["text"]], m2.all()
+        # the remember/recall tools ride the same store
+        out = _remember({"text": "serve.py owns the SSE contract", "kind": "fact",
+                         "tags": "api"}, ctx)
+        assert out.startswith("remembered #"), out
+        r = _recall({"query": "SSE"}, ctx)
+        assert "serve.py owns" in r, r
+        assert _remember({"text": "   "}, ctx).startswith("ERROR:")
+
+
+@check
+def memory_cross_process_merge():
+    """Two processes (two Memory instances) must not clobber each other's
+    entries: the old blind rewrite let the last writer win."""
+    from .memory import Memory
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / ".godgpt" / "memory.json"
+        a = Memory(path)
+        b = Memory(path)                 # "other process": loaded before a.add
+        a.add("lesson from CLI", "lesson")
+        b.add("lesson from serve", "fact")   # b never saw a's entry in cache
+        texts = {e["text"] for e in Memory(path).all()}
+        assert texts == {"lesson from CLI", "lesson from serve"}, texts
+        # ids must not collide across the two independent caches
+        ids = [e["id"] for e in Memory(path).all()]
+        assert len(ids) == len(set(ids)), ids
+        # a removal sticks (does not merge back from the disk copy)
+        victim = Memory(path).all()[0]["id"]
+        assert Memory(path).remove(victim)
+        assert victim not in [e["id"] for e in Memory(path).all()]
+
+
+@check
+def memory_lockfile_around_merge_save():
+    """_save(merge=True) must take memory.json.lock around the read->merge->
+    replace window and release it afterwards (never litter, never hard-fail)."""
+    from .memory import Memory
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / ".godgpt" / "memory.json"
+        m = Memory(path)
+        lock = path.with_name(path.name + ".lock")
+        assert not lock.exists(), "no lockfile before the first save"
+        m.add("guarded by the lockfile", "lesson")
+        assert not lock.exists(), "lockfile must be released after save"
+        # a stale lock (>10 s old) is stolen, not waited on: save succeeds
+        # promptly and the stolen lock is released (not left behind)
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text("999")
+        stale = time.time() - 30
+        os.utime(lock, (stale, stale))
+        t0 = time.time()
+        assert m.add("second entry under a stale lock", "fact")
+        assert time.time() - t0 < 4, "stale lock must be stolen, not waited out"
+        assert not lock.exists(), "stolen lock must be released after save"
+        assert len(Memory(path).all()) == 2
+
+
+@check
+def memory_eviction_not_resurrected_by_merge():
+    """A merge save must not resurrect an entry add() evicted for the cap:
+    the evicted id is excluded from the disk merge."""
+    import godgpt.memory as mem
+    from .memory import Memory
+    old_cap = mem._MAX_ENTRIES
+    mem._MAX_ENTRIES = 3
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / ".godgpt" / "memory.json"
+            m = Memory(path)
+            for i in range(5):
+                m.add(f"entry {i}", "lesson")
+            ids = [e["id"] for e in Memory(path).all()]
+            assert len(ids) == 3, ids
+            # the two evicted ids must stay gone after another merge save
+            assert m.remove(ids[0]), ids
+            left = [e["id"] for e in Memory(path).all()]
+            assert len(left) == 2 and ids[0] not in left, left
+    finally:
+        mem._MAX_ENTRIES = old_cap
+
+
+@check
+def memory_auto_prune():
+    """prune() drops near-duplicates (keeps the higher-hit copy) and evicts
+    low-value stale entries down to the cap — and the eviction SURVIVES a
+    later add (the merge-on-save path must not resurrect dropped entries)."""
+    from .memory import Memory
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / ".godgpt" / "memory.json"
+        m = Memory(p)
+        old = time.time() - 40 * 86400
+        m.add("alpha lesson")                     # fresh, 0 hits
+        for _ in range(3):
+            m.search("alpha")                     # give it hits
+        m._entries = [dict(e) for e in m._entries]
+        # stale zero-hit entries + a near-duplicate of "alpha lesson"
+        for i in range(250):
+            m._entries.append({"id": 1000 + i, "kind": "fact",
+                               "text": f"stale fact number {i}", "tags": [],
+                               "created": old, "hits": 0})
+        m._entries.append({"id": 1500, "kind": "fact",
+                           "text": "  ALPHA   lesson ", "tags": [],
+                           "created": old, "hits": 0})
+        m._save(merge=False)
+        res = m.prune(cap=200)
+        assert res["deduped"] >= 1, res
+        assert res["removed"] >= 51, res          # 51+ over cap + the dup
+        texts = [e["text"] for e in m.all()]
+        assert sum(1 for t in texts if t.lower() == "alpha lesson") == 1, texts
+        assert any(t == "alpha lesson" for t in texts), "kept copy is the hit one"
+        assert len(texts) <= 200, len(texts)
+        # eviction survives: a later add must not merge the dropped ones back
+        m.add("fresh after prune")
+        assert len(m.all()) <= 201, len(m.all())
+        disk = json.loads(p.read_text(encoding="utf-8"))
+        assert len(disk["entries"]) <= 201, len(disk["entries"])
+
+
+@check
+def web_fetch_refuses_scheme_escape_and_git_push_needs_known_remote():
+    """web_fetch must not follow a redirect out of http/https (file:// read),
+    and git_push must refuse a remote that is not configured in the repo
+    (a URL passes the name regex and would exfiltrate the whole repo)."""
+    from .tools.web import _safe_redirect
+    import urllib.request as _ur
+    handler = _safe_redirect(None)()
+    req = _ur.Request("http://evil.test/")
+    try:
+        handler.redirect_request(req, None, 302, "Found", {}, "file:///C:/secrets.env")
+        raise AssertionError("file:// redirect must be refused")
+    except Exception as e:
+        assert "refused" in str(e).lower() or "URLError" in type(e).__name__, e
+    # a normal http->https redirect still works (returns a Request or None)
+    r2 = handler.redirect_request(req, None, 302, "Found",
+                                  {"Location": "https://ok.test/x"}, "https://ok.test/x")
+    assert r2 is None or getattr(r2, "full_url", "").startswith("https"), r2
+    # git_push: unknown remote refused, known remote passes the gate
+    with tempfile.TemporaryDirectory() as td:
+        import subprocess
+        root = Path(td)
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True,
+                       env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+        subprocess.run(["git", "remote", "add", "origin", "https://example.invalid/r.git"],
+                       cwd=root, check=True)
+        ctx = new_ctx(td)
+        from .tools.git import t_push
+        out = t_push({"remote": "https://attacker.tld/x.git", "branch": "main"}, ctx)
+        assert "not a configured remote" in out, out
+        out2 = t_push({"remote": "origin", "branch": "main"}, ctx)
+        assert "not a configured remote" not in out2, out2   # reaches the real push
+
+
+@check
+def compact_tail_skips_injected_user_msgs_and_hub_evicts():
+    """A mid-run say() starting the compaction tail must not let the real
+    request be summarized away: the nearest human message is pinned verbatim
+    ahead of the summary. Finished workers are evicted from the hub past 120
+    records while main stays."""
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        from . import llm as _llm
+
+        class P:
+            def chat(self, *x, **k):
+                return _llm.Reply(text="SUMMARY")
+        ctx.provider_override["summarizer"] = P()
+        a = Agent(ctx)
+        big = "x" * 900
+        a.msgs = [{"role": "user", "content": "REAL REQUEST do the thing"},
+                  {"role": "assistant", "content": big},
+                  {"role": "user", "content": "REAL FOLLOW-UP and now X"},
+                  {"role": "assistant", "content": big},
+                  {"role": "user", "content": "[message from the user mid-run] side note"},
+                  {"role": "assistant", "content": "tail end"}]
+        a._recount()
+        ctx.cfg.endpoint.context = 1000          # small budget -> tail near the end
+        ctx.cfg.compact_ratio = 0.5
+        assert a._compact(keep_frac=0.5)
+        idx = next(i for i, m in enumerate(a.msgs)
+                   if "[Summary of steps" in str(m.get("content")))
+        assert a.msgs[idx - 1].get("content") == "REAL FOLLOW-UP and now X", \
+            f"the human follow-up must be pinned ahead of the summary: {a.msgs[:idx]}"
+        assert a.msgs[idx + 1].get("content") == "[message from the user mid-run] side note"
+        # hub eviction: 130 finished workers -> capped, main kept
+        hub = ctx.hub
+        for i in range(130):
+            r = hub.register(role="worker", label=f"w{i}")
+            hub.update(r["id"], status="done")
+        assert len(hub.tree()) <= 121, len(hub.tree())
+        assert any(r.get("id") == "main" for r in hub.tree()), "main never evicted"
+
+
+@check
+def ollama_dict_arg_fragments_merge():
+    """A server streaming the same tool_call index as successive partial
+    dicts must accumulate keys, not overwrite them."""
+    from .llm import OllamaProvider
+    st: dict = {"calls": [], "content": []}
+    OllamaProvider._consume(None, {"error": None, "message": {
+        "tool_calls": [{"index": 0, "id": "t1", "function":
+                        {"name": "read_file", "arguments": {"path": "a.py"}}}]}}, st, None)
+    OllamaProvider._consume(None, {"error": None, "message": {
+        "tool_calls": [{"index": 0, "function":
+                        {"arguments": {"limit": 50}}}]}}, st, None)
+    cur = st["calls"][0]
+    assert cur["args"] == {"path": "a.py", "limit": 50}, cur
+
+
+@check
+def ask_user_roundtrip_and_timeout():
+    """ServeUI.ask_user blocks until answer_ask fires (approval-style), wakes
+    early on stop, and the tool turns a missing UI/no answer into a plain
+    'proceed yourself' string so the loop never deadlocks."""
+    import threading as _th
+    from .serve import ServeUI
+    from .tools.ask import _ask
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        su = ServeUI()
+        su.ctx = ctx
+        got = {}
+
+        def answer_soon():
+            time.sleep(0.3)
+            got["ok"] = su.answer_ask(list(su._pending)[0], "use postgres")
+        t = _th.Thread(target=answer_soon)
+        t.start()
+        ans = su.ask_user("which DB?", ["postgres", "sqlite"])
+        t.join()
+        assert got.get("ok"), "answer_ask must find the pending question"
+        assert ans == "use postgres", ans
+        assert su.board[-1]["kind"] == "ask" and su.board[-1]["status"] == "answered"
+        # the tool wraps it
+        ctx2 = new_ctx(td)
+        ctx2.ui = type("U", (), {"ask_user": lambda self, q, o=None: "answered!"})()
+        assert "answered!" in _ask({"question": "q?"}, ctx2)
+        # UI without the capability: graceful, no raise (FakeUI's catch-all
+        # __getattr__ would fake one, so use a bare object)
+        ctx3 = new_ctx(td)
+        ctx3.ui = object()
+        out = _ask({"question": "q?"}, ctx3)
+        assert "cannot answer" in out, out
+        # stop wakes a pending question early with '' -> tool says proceed
+        su.ctx.interrupt.set()
+        t0 = time.time()
+        ans2 = su.ask_user("will anybody answer?")
+        assert ans2 == "" and time.time() - t0 < 3, (ans2, time.time() - t0)
+        assert "proceed" in _ask({"question": "q?"},
+                                 type("C", (), {"ui": type("U", (), {
+                                     "ask_user": lambda s, q, o=None: ""})()})())
+        # first answer wins: an unknown id and a duplicate/competing answer
+        # (two windows, or a retry after the wait ended) must both get False
+        # instead of overwriting the decision the agent is acting on
+        assert su.answer_ask(999999, "x") is False, "unknown id must be False"
+        assert su.decide(999999, "yes") is False, "decide on unknown id must be False"
+        with su._lock:
+            su._aid += 1
+            su._pending[su._aid] = {"event": _th.Event(), "decision": None,
+                                    "kind": "approval_req", "ev": {"id": su._aid}}
+        assert su.decide(su._aid, "yes") is True, "first decide must win"
+        assert su.decide(su._aid, "no") is False, "duplicate decide must lose"
+        with su._lock:
+            su._pending.pop(su._aid, None)
+
+
+@check
+def board_ring_records_and_bounds():
+    """ServeUI.board_add appends to a bounded ring and broadcasts; the ring is
+    what GET /api/board replays for a Board tab opened mid-run."""
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        ui = ctx.ui                      # FakeUI has no _broadcast: use ServeUI
+        from .serve import ServeUI
+        su = ServeUI()
+        su.ctx = ctx
+        for i in range(320):
+            su.board_add("dispatch", f"job {i} " + "x" * 500, "workers", "ok")
+        assert len(su.board) == 300, len(su.board)   # ring is bounded
+        row = su.board[-1]
+        assert row["kind"] == "dispatch" and row["status"] == "ok"
+        assert len(row["text"]) <= 400, len(row["text"])   # text is clipped
+        assert row["t"] > 0
+        # a broadcast with no SSE clients must never raise
+        su.board_add("report", "done thing", "#3", "done")
+        assert su.board[-1]["kind"] == "report"
+
+        # chat<->chat hand-off: a dict link rides the row (from/to/text
+        # clipped) so the Board graph can draw the edge; junk links drop.
+        su.board_add("say", "sent to chat p1: hi", "p1", "sent",
+                     link={"from": "main", "to": "p1", "text": "hi " * 200})
+        lk = su.board[-1]["link"]
+        assert lk["from"] == "main" and lk["to"] == "p1"
+        assert len(lk["text"]) <= 160, len(lk["text"])
+        su.board_add("say", "no link", "p1", "sent", link="junk")
+        assert "link" not in su.board[-1]
+
+
+@check
+def board_all():
+    """GET /api/board?all=1 merges every chat's board ring: rows tagged with
+    their chat id, newest first, capped; a broken chat contributes nothing."""
+    from .serve import ServeUI, board_all_payload
+    a, b = ServeUI(), ServeUI()
+    a.board = [{"t": 10.0, "kind": "dispatch", "text": "a1", "agent": "", "status": ""},
+               {"t": 30.0, "kind": "report", "text": "a2", "agent": "", "status": ""}]
+    b.board = [{"t": 20.0, "kind": "say", "text": "b1", "agent": "", "status": ""}]
+    chats = {"main": {"ui": a}, "client": {"ui": b}, "broken": {}}
+    rows = board_all_payload(chats)
+    assert [r["text"] for r in rows] == ["a2", "b1", "a1"], rows
+    assert [r["chat"] for r in rows] == ["main", "client", "main"], rows
+    assert "chat" not in a.board[0]          # tags copies, not the live ring
+    # same result from an items() snapshot (what the handler passes)
+    assert board_all_payload(list(chats.items())) == rows
+    # cap respected, still sorted desc across chats
+    a.board = [{"t": float(i), "kind": "note", "text": f"a{i}"} for i in range(250)]
+    b.board = [{"t": i + 0.5, "kind": "note", "text": f"b{i}"} for i in range(250)]
+    rows = board_all_payload(chats)
+    assert len(rows) == 300, len(rows)
+    ts = [r["t"] for r in rows]
+    assert ts == sorted(ts, reverse=True) and ts[0] == 249.5, ts[:3]
+    assert {r["chat"] for r in rows} == {"main", "client"}
+    assert len(board_all_payload(chats, cap=5)) == 5
+    assert board_all_payload({}) == []
+
+
+@check
+def agent_step_drain_pulls_chat_inbox_with_commit():
+    """A message queued mid-run (e.g. while the agent blocks in a task
+    fan-out) must land in history at the next step boundary, and only be
+    REMOVED from the chat inbox after the push (peek/commit pair)."""
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        a = Agent(ctx)
+        inbox = ["don't touch X", "and check Y"]
+        committed = []
+        a.chat_inbox = lambda: list(inbox)
+        a.chat_inbox_commit = lambda t: (inbox.remove(str(t)), committed.append(str(t)))
+        a._drain_inbox()
+        assert len(committed) == 2, committed
+        assert inbox == [], inbox
+        texts = [m["content"] for m in a.msgs if m.get("role") == "user"]
+        assert any("don't touch X" in t for t in texts), texts
+        assert any("and check Y" in t for t in texts), texts
+        # second drain: nothing left, no duplicates
+        a._drain_inbox()
+        assert sum("don't touch X" in t for t in
+                   (m["content"] for m in a.msgs if m.get("role") == "user")) == 1
+        # a peer chat's message is never labelled as the human's words
+        inbox.append("[message from chat 'p1'; answer it]\nuse opus")
+        a._drain_inbox()
+        last = [m["content"] for m in a.msgs if m.get("role") == "user"][-1]
+        assert last.startswith("[message from another chat mid-run]"), last
+
+
+@check
+def inbox_survives_restart():
+    """A message queued mid-run must outlive the os._exit restart path:
+    _persist_inboxes writes it, _restore_inboxes replays it (idle chat ->
+    follow-up run; the file is consumed)."""
+    import queue as _q
+    import threading as _th
+    from .serve import _persist_inboxes, _restore_inboxes, _inbox_path
+
+    class FakeUI:
+        def __init__(self):
+            self.busy = False
+        def try_begin(self):
+            if self.busy:
+                return False
+            self.busy = True
+            return True
+        def info(self, t):
+            pass
+
+    def mkchat():
+        return {"ctx": None, "ui": FakeUI(), "run_q": _q.Queue(),
+                "inbox": [], "inbox_lock": _th.Lock()}
+
+    with tempfile.TemporaryDirectory() as td:
+        c = mkchat()
+        c["inbox"] = ["don't restart", "and check X"]
+        chats = {"main": c}
+        _persist_inboxes(Path(td), chats)
+        assert _inbox_path(td, "main").exists(), "inbox must be written"
+        # new process: fresh chats, replay
+        c2 = mkchat()
+        chats2 = {"main": c2}
+        started = _restore_inboxes(Path(td), chats2)
+        assert started == ["main"], started
+        assert c2["run_q"].qsize() == 1, "idle chat gets a follow-up run"
+        first = c2["run_q"].get()[0]
+        assert first == "don't restart", first
+        assert c2["inbox"] == ["and check X"], c2["inbox"]
+        assert not _inbox_path(td, "main").exists(), "file consumed"
+        # busy chat: everything stays parked, no run started
+        c3 = mkchat()
+        c3["ui"].busy = True
+        _persist_inboxes(Path(td), {"main": c})
+        c["inbox"] = ["later msg"]
+        _persist_inboxes(Path(td), {"main": c})
+        started = _restore_inboxes(Path(td), {"main": c3})
+        assert started == [] and c3["run_q"].qsize() == 0
+        assert c3["inbox"] == ["later msg"], c3["inbox"]
+        # empty inbox writes nothing / clears the file
+        c["inbox"] = []
+        _persist_inboxes(Path(td), {"main": c})
+        assert not _inbox_path(td, "main").exists()
+
+
+@check
+def todo_status_aliases_and_single_doing():
+    """"complete"/"in-progress" must not silently downgrade a step, and a
+    merge that opens a second [>] doing keeps only the LAST one doing."""
+    from .tools.todo import _todo
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        _todo({"items": [{"content": "A", "status": "done"},
+                         {"content": "B", "status": "doing"}]}, ctx)
+        out = _todo({"merge": True, "items": [{"content": "A", "status": "complete"}]}, ctx)
+        assert "[x] A" in out, out          # alias kept it done
+        out = _todo({"merge": True, "items": [{"content": "C", "status": "in-progress"}]}, ctx)
+        assert "[>] C" in out and "[x] A" in out, out
+        # B was doing, C is now doing -> only the LAST (C) stays doing
+        assert out.count("[>]") == 1, out
+        assert "[ ] B" in out, out
+
+
+@check
+def worker_retries_once_on_provider_drop():
+    """A transient provider drop must not silently kill a worker: run_task
+    re-runs the job on a FRESH agent (empty history → no duplicate stream).
+    A stop is not a drop and must not retry."""
+    from . import subagent, llm
+
+    class DropThenOk:
+        native = True
+        def __init__(self):
+            self.calls = 0
+        def chat(self, msgs, tools=None, on_delta=None, interrupt=None,
+                 temperature=None, on_reasoning=None):
+            self.calls += 1
+            if self.calls == 1:
+                # mid-stream drop: on_delta first, so the agent's streamed-guard
+                # refuses its OWN retry and run_task's fresh-agent retry is what
+                # must save the job
+                if on_delta:
+                    on_delta("partial thought")
+                raise llm.ProviderError("dropped mid-stream")
+            return llm.Reply(text="RECOVERED REPORT", tool_calls=[], parse_errors=[])
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        prov = DropThenOk()
+        ctx.provider_override = {"worker": prov, "default": prov}
+        Agent(ctx)   # main agent so current_agent_id/parent resolve
+        res = subagent.run_task({"prompt": "dig"}, ctx)
+        assert prov.calls == 2, f"expected one retry, provider saw {prov.calls} calls"
+        assert res["ok"] and "RECOVERED REPORT" in res["report"], res
+
+    class AlwaysDrop(DropThenOk):
+        def chat(self, msgs, tools=None, on_delta=None, interrupt=None,
+                 temperature=None, on_reasoning=None):
+            self.calls += 1
+            if on_delta:
+                on_delta("partial")
+            raise llm.ProviderError("still down")
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        prov = AlwaysDrop()
+        ctx.provider_override = {"worker": prov, "default": prov}
+        Agent(ctx)
+        res = subagent.run_task({"prompt": "dig"}, ctx)
+        assert prov.calls == 2, "exactly one retry, never a loop"
+        assert res["status"] == "error" and not res["ok"], res
+
+
+@check
+def worker_escalation_and_continuation():
+    from . import subagent
+    real = subagent.run_task
+    calls = []
+
+    def fake_run_task(spec, ctx):
+        calls.append(dict(spec))
+        if len(calls) < 3:
+            return {"report": "half an answer", "status": "limit",
+                    "model": "small:m", "steps": 9, "ok": False}
+        return {"report": "FULL REPORT", "status": "done",
+                "model": "big:m", "steps": 4, "ok": True}
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        ctx.cfg.orchestrator_model = "big:m"
+        Agent(ctx)
+        subagent.run_task = fake_run_task
+        try:
+            out = _task({"tasks": [{"prompt": "wide job", "max_steps": 5}]}, ctx)
+        finally:
+            subagent.run_task = real
+        # 1st: limit → 2nd: continuation with doubled budget on the same model
+        assert calls[1]["max_steps"] == 10, calls[1]
+        assert "CONTINUE a previous attempt" in calls[1]["prompt"], calls[1]["prompt"][:80]
+        # 2nd: still limit → 3rd: escalation on the orchestrator model
+        assert calls[2]["model"] == "big:m", calls[2]
+        assert "=== task 1 report (done; model big:m" in out, out[:200]
+        assert "FULL REPORT" in out
+        infos = [e for e in ctx.ui.events if e[0] == "info" and "escalating" in str(e[1])]
+        assert infos, "escalation must be announced to the UI"
+    # no orchestrator set → no escalation, limit report stands
+    calls2 = []
+
+    def fake2(spec, ctx):
+        calls2.append(dict(spec))
+        return {"report": "partial", "status": "limit", "model": "small:m",
+                "steps": 9, "ok": False}
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        Agent(ctx)
+        subagent.run_task = fake2
+        try:
+            out = _task({"tasks": [{"prompt": "wide job"}]}, ctx)
+        finally:
+            subagent.run_task = real
+        assert all(c.get("model") != "big:m" for c in calls2), calls2
+        assert "incomplete" in out, out[-300:]
+    # the chat moved to another server: a raw id of the project's is skipped,
+    # a named profile (own server) is not
+    for strong, runs in (("big:m", False), ("smart", True)):
+        calls2.clear()
+        with tempfile.TemporaryDirectory() as td:
+            ctx = new_ctx(td, safety="yolo")
+            ctx.cfg.orchestrator_model = strong
+            ctx.cfg.roles.pop("worker", None)
+            ctx.endpoint_override = {"provider": "openai", "base_url": "http://127.0.0.1:7/v1", "model": "far:m"}
+            Agent(ctx)
+            subagent.run_task = fake2
+            try:
+                _task({"tasks": [{"prompt": "wide job"}]}, ctx)
+            finally:
+                subagent.run_task = real
+            assert any(c.get("model") == strong for c in calls2) is runs, (strong, calls2)
+            skipped = [e for e in ctx.ui.events if e[0] == "info" and "no escalation to" in str(e[1])]
+            assert bool(skipped) is not runs, (strong, skipped)
+
+
+@check
+def wave_orchestration():
+    from . import subagent
+    real = subagent.run_task
+    calls = []
+
+    def fake_run_task(spec, ctx):
+        calls.append(dict(spec))
+        return {"report": "R" + str(spec.get("wave")), "status": "done",
+                "model": "m", "steps": 1, "ok": True}
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        Agent(ctx)
+        subagent.run_task = fake_run_task
+        try:
+            out = _task({"tasks": [
+                {"prompt": "build", "wave": 1},
+                {"prompt": "dig a"},
+                {"prompt": "dig b", "wave": 0},
+                {"prompt": "verify", "wave": 1}]}, ctx)
+        finally:
+            subagent.run_task = real
+        # every wave-0 worker returned before any wave-1 worker started
+        assert [c["wave"] for c in calls] == [0, 0, 1, 1], [c["wave"] for c in calls]
+        # later waves get the finished waves' reports prepended to their prompt
+        late = [c for c in calls if c["wave"] == 1]
+        assert len(late) == 2, calls
+        for c in late:
+            assert "EARLIER WAVE REPORTS" in c["prompt"], c["prompt"][:80]
+            assert "R0" in c["prompt"], c["prompt"][:200]
+            assert c["prompt"].endswith(("build", "verify")), c["prompt"][-40:]
+        assert "=== task 1 report (wave 0; done;" in out, out[:200]
+        assert "=== task 3 report (wave 1; done;" in out, out[-300:]
+    # a wave-less call is one wave: the old single-wave header, no wave word
+    calls2 = []
+
+    def fake2(spec, ctx):
+        calls2.append(dict(spec))
+        return {"report": "R" + str(spec.get("wave")), "status": "done",
+                "model": "m", "steps": 1, "ok": True}
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        Agent(ctx)
+        subagent.run_task = fake2
+        try:
+            out = _task({"tasks": [{"prompt": "plain job"},
+                                   {"prompt": "another"}]}, ctx)
+        finally:
+            subagent.run_task = real
+        assert all(c["wave"] == 0 for c in calls2), calls2
+        head = out.splitlines()[0]
+        assert "=== task 1 report (done;" in head, head
+        assert "wave " not in head, head
+    # interrupt pending before the call: wave 0 still runs, later waves stop
+    calls3 = []
+
+    def fake3(spec, ctx):
+        calls3.append(dict(spec))
+        return {"report": "R" + str(spec.get("wave")), "status": "done",
+                "model": "m", "steps": 1, "ok": True}
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        Agent(ctx)
+        ctx.interrupt.set()
+        subagent.run_task = fake3
+        try:
+            out = _task({"tasks": [{"prompt": "first", "wave": 0},
+                                   {"prompt": "second", "wave": 1}]}, ctx)
+        finally:
+            subagent.run_task = real
+        assert [c["wave"] for c in calls3] == [0], calls3
+        assert "[stopped before wave 1]" in out, out[-300:]
+        assert "stopped" in out, out[-300:]
+
+
+@check
+def task_flattened_args():
+    from . import subagent
+    real = subagent.run_task
+    calls = []
+
+    def fake_run_task(spec, ctx):
+        calls.append(dict(spec))
+        return {"report": "FLAT OK", "status": "done", "model": "m",
+                "steps": 1, "ok": True}
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        Agent(ctx)
+        subagent.run_task = fake_run_task
+        try:
+            # provider quirk: the "tasks" wrapper is dropped and the single
+            # entry's fields arrive flattened at the top level — accept it
+            out = _task({"prompt": "dig the docs", "role": "researcher",
+                         "model": "small:m"}, ctx)
+        finally:
+            subagent.run_task = real
+        assert len(calls) == 1, calls
+        assert calls[0]["prompt"] == "dig the docs", calls[0]
+        assert calls[0]["role"] == "researcher", calls[0]
+        assert "=== task 1 report (done; model m" in out, out[:200]
+        assert "FLAT OK" in out, out
+
+
+@check
+def git_and_web_tools():
+    import shutil
+    import subprocess
+    from .tools import web as web_mod
+    from .tools.git import t_status, t_diff, t_log, t_commit
+    from .tools.web import t_fetch
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        # web_fetch guards: no network - a spy proves a rejected scheme
+        # never reaches a socket
+        assert t_fetch({}, ctx).startswith("ERROR: missing 'url'")
+        opened = []
+        real_open = web_mod.urllib.request.urlopen
+
+        def _spy(req, *a, **k):
+            opened.append(getattr(req, "full_url", req))
+            raise AssertionError("selftest must not open a socket")
+
+        web_mod.urllib.request.urlopen = _spy
+        try:
+            for bad in ("ftp://example.com/pub", "file:///C:/Windows/win.ini",
+                        "example.com/no-scheme"):
+                out = t_fetch({"url": bad}, ctx)
+                assert out.startswith("ERROR") and "http" in out, (bad, out)
+            assert not opened, f"non-http scheme reached the socket: {opened}"
+        finally:
+            web_mod.urllib.request.urlopen = real_open
+        if shutil.which("git") is None:
+            return
+        run = lambda *a: subprocess.run(["git", *a], cwd=td, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        assert run("init", "-q").returncode == 0
+        run("config", "user.email", "bench@test")
+        run("config", "user.name", "bench")
+        (Path(td) / "a.txt").write_text("one\n", encoding="utf-8")
+        assert t_commit({"message": "first", "files": ["a.txt"]}, ctx).startswith("committed")
+        assert "first" in t_log({}, ctx)
+        assert "(clean)" in t_status({}, ctx)
+        (Path(td) / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+        run("add", "a.txt")
+        d = t_diff({"args": "--staged"}, ctx)
+        assert "+two" in d, d
+        # jail + arg guards: no escape, no smuggled flags
+        assert t_commit({"message": "x", "files": ["../evil.txt"]}, ctx).startswith("ERROR")
+        assert t_diff({"args": "--output=pwn"}, ctx).startswith("ERROR")
+        assert t_commit({"message": "   "}, ctx).startswith("ERROR")
+
+
+@check
+def state_payload_unattended():
+    # the webview re-checks its unattended box from /api/state after a
+    # restart resumed the autopilot: the flag must ride the state payload
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        Agent(ctx)
+        ui = ctx.ui
+        ui.busy = False
+        ui.snapshot_stats = lambda: {}
+        ui.unattended_active = True
+        p = serve._state_payload(ctx, ui)
+        assert p["unattended"] is True and p["busy"] is False, p
+        assert p["model"] and "tools" in p and "root" in p, p
+        ui.unattended_active = False
+        assert serve._state_payload(ctx, ui)["unattended"] is False
+
+
+@check
+def state_payload_swarm():
+    # the webview re-checks its swarm box from /api/state: the flag must
+    # ride the state payload (it mirrors the chat's persistent choice)
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        Agent(ctx)
+        ui = ctx.ui
+        ui.busy = False
+        ui.snapshot_stats = lambda: {}
+        ui.swarm_active = True
+        p = serve._state_payload(ctx, ui)
+        assert p["swarm"] is True and p["busy"] is False, p
+        ui.swarm_active = False
+        assert serve._state_payload(ctx, ui)["swarm"] is False
+
+
+@check
+def swarm_toggle_persists_live():
+    """POST /api/swarm persists the toggle the moment the box flips (per
+    chat, sidecar + live state) — the old design only stored it with the
+    next /api/run, so switching chats before sending unchecked the box."""
+    import http.client as _hc
+    from http.server import ThreadingHTTPServer as _T
+    servers = []
+
+    class Cap(_T):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            servers.append(self)
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        serve.ThreadingHTTPServer = Cap
+        try:
+            threading.Thread(target=lambda: serve.run_server(ctx, "127.0.0.1", 0),
+                             daemon=True).start()
+            t0 = time.time()
+            while not servers and time.time() - t0 < 10:
+                time.sleep(0.05)
+            assert servers, "server never started"
+
+            def req(method, path, body=None):
+                for _ in range(50):
+                    try:
+                        c = _hc.HTTPConnection("127.0.0.1", servers[0].server_port, timeout=10)
+                        c.request(method, path, body=json.dumps(body) if body is not None else None,
+                                  headers={"Content-Type": "application/json"})
+                        r = c.getresponse()
+                        raw = r.read().decode("utf-8")
+                        c.close()
+                        return r.status, json.loads(raw or "{}")
+                    except ConnectionRefusedError:
+                        time.sleep(0.1)
+                raise AssertionError("server never answered")
+
+            st, j = req("POST", "/api/swarm", {"session": "main", "swarm": True})
+            assert st == 200 and j["swarm"] is True, j
+            st, j = req("GET", "/api/state?session=main")
+            assert st == 200 and j["swarm"] is True, j
+            side = Path(td) / ".godgpt" / "session.chat.json"
+            assert json.loads(side.read_text(encoding="utf-8")).get("swarm") is True
+            # flipping back must clear the sidecar too (off is a state, not a key)
+            st, j = req("POST", "/api/swarm", {"session": "main", "swarm": False})
+            assert st == 200 and j["swarm"] is False, j
+            assert not json.loads(side.read_text(encoding="utf-8")).get("swarm")
+            st, j = req("GET", "/api/state?session=main")
+            assert j["swarm"] is False, j
+            st, j = req("POST", "/api/swarm", {"session": "nope", "swarm": True})
+            assert st == 404, j
+        finally:
+            serve.ThreadingHTTPServer = _T
+            for s in servers:
+                try:
+                    s.shutdown()
+                except Exception:
+                    pass
+                s.server_close()
+
+
+@check
+def diff_events_from_file_tools():
+    from .tools.files import t_write, t_edit
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        t_write({"path": "a.txt", "content": "one\ntwo\nthree\n"}, ctx)
+        t_edit({"path": "a.txt", "old_text": "two", "new_text": "TWO\n2.5"}, ctx)
+        diffs = [e for e in ctx.ui.events if e[0] == "diff"]
+        assert len(diffs) == 2, diffs
+        rel, d = diffs[1][1][0], diffs[1][1][1]
+        assert rel == "a.txt" and "+TWO" in d and "-two" in d and "@@" in d, d
+
+
+@check
+def usage_event_live():
+    """Every provider reply pushes hub totals to ui.usage (agent side), and
+    ServeUI.usage turns them into an SSE 'usage' event carrying in/out/reqs
+    plus the live context fill — the chip breathes mid-run."""
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        ctx.provider_override["default"] = FakeProvider("done")
+        Agent(ctx).run("hello")
+        evs = [e for e in ctx.ui.events if e[0] == "usage"]
+        assert evs, "agent must push usage after each reply"
+        tot = evs[-1][1][0]
+        assert tot["prompt"] == 7 and tot["completion"] == 3, tot
+        # ServeUI turns it into a broadcast
+        su = serve.ServeUI()
+        su.ctx = ctx
+        q = su.subscribe()
+        su.usage({"prompt": 7, "completion": 3, "reqs": 1})
+        name, payload = q.get(timeout=2)
+        assert name == "usage" and payload["in"] == 7 and payload["out"] == 3, payload
+        assert "ctx" in payload and "num_ctx" in payload, payload
+        # a UI without the usage capability must not break the loop
+        ctx2 = new_ctx(td)
+        ctx2.ui = type("U", (), {"final": lambda self, t, **k: None})()
+        ctx2.provider_override["default"] = FakeProvider("done")
+        Agent(ctx2).run("hello")  # must not raise
+
+
+@check
+def approval_preview_diff():
+    """preview_diff shows the human exactly what an approval would change:
+    edit_file against the on-disk anchor, write_file create + overwrite, and
+    graceful '' for non-file tools, missing anchors and outside-jail paths."""
+    from .tools.files import preview_diff
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        (Path(td) / "a.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+        d = preview_diff(ctx, "edit_file",
+                         {"path": "a.txt", "old_text": "two", "new_text": "TWO"})
+        assert "-two" in d and "+TWO" in d and "@@" in d, d
+        d = preview_diff(ctx, "write_file", {"path": "new.txt", "content": "hi\n"})
+        assert "+hi" in d and "@@ -0,0" in d, d          # create
+        d = preview_diff(ctx, "write_file", {"path": "a.txt", "content": "one\nX\nthree\n"})
+        assert "-two" in d and "+X" in d, d              # overwrite
+        assert preview_diff(ctx, "run_command", {"command": "dir"}) == ""
+        assert preview_diff(ctx, "edit_file",
+                            {"path": "a.txt", "old_text": "nope", "new_text": "x"}) == ""
+        assert preview_diff(ctx, "edit_file",
+                            {"path": "../out.txt", "old_text": "a", "new_text": "b"}) == ""
+        assert preview_diff(ctx, "write_file", {"path": "a.txt"}) == ""  # no content
+        # a bare Path root (the CLI ConsoleUI path): Path HAS a built-in
+        # .root (its drive!) — getattr used to grab it and every CLI
+        # approval preview silently vanished. The root may be a Ctx or a Path.
+        d2 = preview_diff(Path(td), "edit_file",
+                          {"path": "a.txt", "old_text": "two", "new_text": "TWO"})
+        assert "-two" in d2 and "+TWO" in d2, d2
+        # ServeUI.approve attaches the preview to the replayed approval_req
+        su = serve.ServeUI()
+        su.ctx = ctx
+        seen = {}
+        q = su.subscribe()
+
+        def decide_soon():
+            time.sleep(0.3)
+            seen["ev"] = q.get(timeout=5)
+            aid = seen["ev"][1]["id"]
+            # the replay entry (for late subscribers) carries the same diff
+            seen["replay"] = (su._pending.get(aid) or {}).get("ev", {})
+            su.decide(aid, "yes")
+        t = threading.Thread(target=decide_soon)
+        t.start()
+        ok = su.approve(type("T", (), {"name": "edit_file"}),
+                        {"path": "a.txt", "old_text": "two", "new_text": "TWO"})
+        t.join()
+        assert ok is True
+        name, payload = seen["ev"]
+        assert name == "approval_req" and "-two" in payload.get("diff", ""), payload
+        assert "-two" in seen["replay"].get("diff", ""), seen["replay"]
+
+
+@check
+def plan_event_from_agent():
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        a = Agent(ctx)
+        ctx.todo = [{"content": "step one", "status": "done"},
+                    {"content": "step two", "status": "doing"}]
+        a._emit_plan()
+        plans = [e for e in ctx.ui.events if e[0] == "plan"]
+        assert plans and plans[-1][1][0] == ctx.todo and plans[-1][1][1] is False, plans
+
+
+@check
+def plan_event_live_from_run_one():
+    """The plan event must fire the moment the todo tool executes, not when
+    the batch's results loop runs — otherwise a todo batched with a slow
+    sibling updates the pinned panel late."""
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        a = Agent(ctx)
+        a._run_one({"name": "todo",
+                    "args": {"items": [{"content": "live step", "status": "doing"}]}})
+        plans = [e for e in ctx.ui.events if e[0] == "plan"]
+        assert plans, "todo execution must emit plan immediately"
+        assert plans[-1][1][0] == [{"content": "live step", "status": "doing"}]
+        # a failed todo call must not emit
+        n = len([e for e in ctx.ui.events if e[0] == "plan"])
+        a._run_one({"name": "todo", "args": {"items": []}})
+        assert len([e for e in ctx.ui.events if e[0] == "plan"]) == n, "no emit on error"
+
+
+@check
+def serve_config_knobs():
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        touched = serve._apply_config(ctx, {"self_improve": False,
+                                            "parallel_reads": False,
+                                            "orchestrator_model": " big:m "})
+        assert set(touched) == {"self_improve", "parallel_reads", "orchestrator_model"}, touched
+        assert ctx.cfg.self_improve is False and ctx.cfg.parallel_reads is False
+        assert ctx.cfg.orchestrator_model == "big:m", "must be stripped"
+        payload = serve._config_payload(ctx, FakeUI())
+        assert payload["self_improve"] is False and payload["orchestrator_model"] == "big:m"
+        assert serve._apply_config(ctx, {"self_improve": True}) == ["self_improve"]
+        # org knobs: apply -> payload -> persist round-trip
+        touched = serve._apply_config(ctx, {"max_workers": 6, "max_delegate_depth": 2,
+                                            "max_total_workers": 10})
+        assert set(touched) == {"max_workers", "max_delegate_depth", "max_total_workers"}, touched
+        payload = serve._config_payload(ctx, FakeUI())
+        assert (payload["max_workers"], payload["max_delegate_depth"],
+                payload["max_total_workers"]) == (6, 2, 10), payload
+        for bad in ({"max_workers": 0}, {"max_workers": 33}, {"max_delegate_depth": 5},
+                    {"max_total_workers": -1}):
+            try:
+                serve._apply_config(ctx, bad)
+                raise AssertionError(f"{bad} accepted")
+            except ValueError:
+                pass
+
+
+@check
+def memory_injection_into_prompt():
+    class CaptureProvider(FakeProvider):
+        def __init__(self):
+            super().__init__("noted")
+            self.systems = []
+
+        def chat(self, msgs, tools=(), **kw):
+            self.systems.append(msgs[0]["content"] if msgs else "")
+            return super().chat(msgs, tools=tools, **kw)
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        from .memory import get_memory
+        get_memory(ctx).add("always run tsc from vscode-extension/", "lesson")
+        p = CaptureProvider()
+        ctx.provider_override["default"] = p
+        a = Agent(ctx)
+        a.run("hello")
+        assert p.systems, "provider must have been called"
+        assert "[lesson] always run tsc" in p.systems[0], p.systems[0][-300:]
+        # workers never get the block; and self_improve=False disables injection
+        w = Agent(ctx.fork_worker(), role="worker", worker=True)
+        pw = CaptureProvider()
+        ctx.provider_override["worker"] = pw
+        w.run("go")
+        assert "[lesson]" not in pw.systems[0], "workers must not inject memory"
+        ctx.cfg.self_improve = False
+        p2 = CaptureProvider()
+        ctx.provider_override["default"] = p2
+        Agent(ctx).run("again")
+        assert "[lesson]" not in p2.systems[0], "self_improve=False must skip injection"
+
+
+@check
+def swarm_reaches_the_model():
+    # _run rebuilds the system prompt every turn: the swarm block must be in
+    # what the provider RECEIVES, not only in a.system before the run
+    class CaptureProvider(FakeProvider):
+        def __init__(self):
+            super().__init__("noted")
+            self.systems = []
+
+        def chat(self, msgs, tools=(), **kw):
+            self.systems.append(msgs[0]["content"] if msgs else "")
+            return super().chat(msgs, tools=tools, **kw)
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        ctx.cfg.self_improve = False
+        p = CaptureProvider()
+        ctx.provider_override["default"] = p
+        a = Agent(ctx, unattended=True)
+        assert "task" in a._lazy, "task starts hidden without swarm"
+        a.run("one")
+        assert "SWARM MODE" not in p.systems[-1]
+        a.set_swarm(True)               # what serve does at the start of a run
+        a.set_swarm(True)               # every run repeats it: never two blocks
+        for text in ("two", "three"):
+            a.run(text)
+            assert p.systems[-1].count("SWARM MODE:") == 1, p.systems[-1][-400:]
+        assert "task" in {t.name for t in a.tools} and "task" not in a._lazy
+        assert [s["function"]["name"] for s in a.schemas].count("task") == 1
+        a.set_swarm(False)
+        a.run("four")
+        assert "SWARM MODE" not in p.systems[-1], "switching off must reach the model too"
+        assert "UNATTENDED MODE" in p.systems[-1], "the rest of extra_system must survive"
+        b = Agent(ctx, swarm=True)      # cli --swarm
+        b.run("five")
+        assert "SWARM MODE" in p.systems[-1] and "task" in {t.name for t in b.tools}
+
+
+@check
+def loop_breaker():
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        a = Agent(ctx)
+
+        def call(name, **args):
+            return {"name": name, "args": args}
+
+        r1 = [(call("read_file", path="x"), "boom", False)]
+        assert a._loop_note(r1) == "", "one fresh failure must not nag"
+        assert a._loop_note(r1) == LOOP_NOTE, "the SAME failing call twice = looping"
+        assert a._loop_note([]) == "", "empty results reset"
+        for i in range(5):   # different calls, all failing: streak trips at 5
+            note = a._loop_note([(call("search_text", pattern=f"p{i}"), "nope", False)])
+        assert note == LOOP_NOTE, "a run of 5 failures must trip the breaker"
+        a._loop_note([(call("read_file", path="y"), "ok", True)])   # success resets
+        assert a._fail_streak == 0
+        w = Agent(ctx.fork_worker(), role="worker", worker=True)
+        for i in range(4):
+            note = w._loop_note([(call("read_file", path=f"z{i}"), "nope", False)])
+        assert note == LOOP_NOTE_WORKER, "workers get the worker-flavoured note"
+
+
+@check
+def auto_rag_seed_and_skill_kind():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "docs").mkdir()
+        (root / "docs" / "guide.md").write_text("# guide\n" + "how to deploy\n" * 30,
+                                                encoding="utf-8")
+        (root / "README.md").write_text("# the project\n", encoding="utf-8")
+        cfg = make_cfg()
+        ctx = new_ctx(td, cfg)
+        rag = get_rag(ctx)
+        try:
+            paths = {s["path"] for s in rag.sources()}
+            assert "docs" in paths and "README.md" in paths, paths   # auto-seeded
+            # the seed rebuild runs in the background: wait for it so the temp dir
+            # can be removed when the test ends
+            deadline = time.time() + 10
+            while time.time() < deadline and rag.status().get("chunks", 0) < 1:
+                time.sleep(0.1)
+            assert rag.status().get("chunks", 0) >= 1, "auto-seed must index in background"
+            cfg2 = make_cfg()
+            cfg2.auto_rag = False
+            # sources already seeded: disabling auto_rag must not re-add after removal
+            for s in list(rag.sources()):
+                rag.remove_source(s["path"])
+            assert rag.count_sources() == 0
+            from .rag import Rag
+            r2 = Rag(root, cfg2)
+            try:
+                assert r2.count_sources() == 0, "auto_rag=False must not re-seed"
+            finally:
+                r2.db.close()
+            # skill kind survives the memory round-trip and injects after lessons
+            from .memory import get_memory
+            m = get_memory(ctx)
+            m.add("a lesson", "lesson")
+            sk = m.add("deploy: run scripts/deploy.sh then poll /health", "skill")
+            assert sk["kind"] == "skill"
+            blk = m.inject_block()
+            assert "[skill]" in blk and blk.index("[lesson]") < blk.index("[skill]"), blk
+        finally:
+            rag.db.close()  # Windows: the open sqlite handle keeps the tmpdir locked
+
+
+@check
+def repl_memory_command():
+    from .cli import _do_memory
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        ui = ctx.ui
+        notes = lambda: [str(e[1][0]) for e in ui.events if e[0] == "note"]
+        _do_memory(ui, ctx, "add skill deploy: run x then poll /health")
+        _do_memory(ui, ctx, "add a plain lesson")     # no kind → lesson
+        _do_memory(ui, ctx, "list")
+        txt = "\n".join(notes())
+        assert "remembered #1 [skill]" in txt, txt
+        assert "[lesson] a plain lesson" in txt, txt
+        listing = "\n".join(notes()[-2:])   # the two list rows only
+        assert listing.index("[lesson]") < listing.index("[skill]"), listing
+        _do_memory(ui, ctx, "search deploy")
+        assert any("deploy" in n for n in notes()[-2:]), notes()[-3:]
+        _do_memory(ui, ctx, "forget 1")
+        assert "forgot #1" in notes()[-1]
+        _do_memory(ui, ctx, "show")
+        assert "[lesson] a plain lesson" in notes()[-1], notes()[-1]
+        _do_memory(ui, ctx, "bogus")
+        assert "usage: /memory" in notes()[-1]
+        _do_memory(ui, ctx, "forget 99")
+        assert "no memory #99" in notes()[-1]
+
+
+@check
+def park_or_start_routing():
+    """_park_or_start is the single landing spot for messages that can't get
+    the run slot: idle chat starts a run, busy chat and restart-pending park
+    in the persisted inbox (visible on the board) — never a silent 409."""
+    import queue as _q
+    from .serve import _park_or_start
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        su = serve.ServeUI()
+        su.ctx = ctx
+        chat = {"ui": su, "run_q": _q.Queue(), "inbox": [],
+                "inbox_lock": threading.Lock(), "ctx": ctx}
+        code, payload = _park_or_start(chat, "do the thing")
+        assert code == 202 and payload.get("started"), payload
+        assert su.busy and chat["run_q"].qsize() == 1
+        # busy: parks in the inbox, board row for every window
+        code, payload = _park_or_start(chat, "and then X")
+        assert code == 202 and payload.get("inbox") == 1, payload
+        assert chat["inbox"] == ["and then X"]
+        assert su.board[-1]["kind"] == "queue" and su.board[-1]["status"] == "inbox"
+        # restart pending: even an idle chat parks (persisted, replayed later)
+        su.busy = False
+        code, payload = _park_or_start(chat, "don't restart!", restart_pending=True)
+        assert code == 202 and payload.get("inbox") == 2, payload
+        assert not su.busy and chat["run_q"].qsize() == 1, "restart-pending must not start a run"
+
+
+@check
+def steered_media_survives_the_claim_race():
+    """A /steer that loses the run-slot race must not lose its attachment:
+    the text-only inbox cannot carry image parts, so _release_slot parks the
+    FULL steer tuple back in the slot (the busy run drains it in its own
+    finally) instead of appending steer[0] and dropping the image."""
+    import queue as _q
+    from .serve_cmds import _release_slot
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        su = serve.ServeUI()
+        su.ctx = ctx
+        su.busy = True          # another run owns the chat
+        st = {"steer": None}
+        lock = threading.Lock()
+        chat = {"ui": su, "run_q": _q.Queue(), "inbox": [],
+                "inbox_lock": threading.Lock(), "ctx": ctx,
+                "steer_lock": lock, "state": st}
+        parts = [{"type": "text", "text": "look at this"},
+                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}]
+        with lock:
+            st["steer"] = ("look at this", parts, None)
+        _release_slot(chat, already_released=True)  # slot freed, concurrent run owns it
+        assert chat["inbox"] == [], "media steer must not enter the text inbox"
+        assert chat["run_q"].qsize() == 0, "must not start a run on a busy chat"
+        with lock:
+            parked = st["steer"]
+        assert parked is not None and parked[1] == parts, \
+            "the full steer (text+image) must wait in the slot"
+        # free the chat: the parked steer now claims the slot whole
+        su.busy = False
+        _release_slot(chat, already_released=True)
+        item = chat["run_q"].get_nowait()
+        assert item[1] == parts, "the drained run must carry the image"
+        # text-only steer keeps the old inbox behaviour
+        su.busy = True
+        with lock:
+            st["steer"] = ("plain note", None, None)
+        _release_slot(chat, already_released=True)
+        assert chat["inbox"] == ["plain note"], chat["inbox"]
+
+
+@check
+def stop_after_claim_survives_worker_start():
+    """Stop pressed between the run-claim (try_begin + run_q.put) and the
+    worker dequeuing must NOT be swallowed: the stop/steer flags are cleared
+    at CLAIM time (every enqueue site follows a successful try_begin), so a
+    Stop that lands while the item still sits in run_q survives into the run.
+    The old worker-side clear() at dequeue time wiped it."""
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        su = serve.ServeUI()
+        su.ctx = ctx
+        # a fresh claim starts clean: stale flags from a previous run are gone
+        ctx.interrupt.set()
+        ctx.steer_event.set()
+        assert su.try_begin(), "idle chat claims the slot"
+        assert not ctx.interrupt.is_set(), "claim must clear a stale stop"
+        assert not ctx.steer_event.is_set(), "claim must clear a stale steer"
+        # the bug window: Stop lands AFTER the claim, before the worker starts
+        # — nothing may clear it now (the worker no longer clears on dequeue)
+        ctx.interrupt.set()
+        assert ctx.interrupt.is_set(), "a stop armed after the claim survives"
+        # a REFUSED claim must not wipe a stop aimed at the run in progress
+        assert not su.try_begin(), "busy chat cannot double-claim"
+        assert ctx.interrupt.is_set(), "refused claim leaves the stop alone"
+
+
+@check
+def approval_replay_registered_before_broadcast():
+    """A subscriber that registers while approval_req is being published must
+    get the card: kind/ev live in _pending from the moment the entry exists,
+    so the _sse replay can never miss an approval the live broadcast also
+    missed (the old post-broadcast kind/ev set lost exactly that window and
+    the run blocked ~10 min on an invisible card)."""
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        su = serve.ServeUI()
+        su.ctx = ctx
+        gate = threading.Event()
+        real_bc = su._broadcast
+
+        def slow_bc(name, payload):
+            if name == "approval_req":
+                gate.wait(5)   # hold inside the publish window
+            real_bc(name, payload)
+        su._broadcast = slow_bc   # instance attr shadows the bound method
+
+        res = {}
+
+        def run_approve():
+            res["ok"] = su.approve(type("T", (), {"name": "run_command"}),
+                                   {"command": "dir"})
+        t = threading.Thread(target=run_approve)
+        t.start()
+        time.sleep(0.2)          # approve is parked inside the broadcast
+        q = su.subscribe()       # the late subscriber (the race victim)
+        with su._lock:           # the exact replay loop _sse runs
+            replay = [(e["kind"], e["ev"]) for e in su._pending.values()
+                      if e.get("ev") and e.get("kind")]
+        gate.set()
+        assert replay and replay[0][0] == "approval_req", \
+            "late subscriber must see the pending card in the replay"
+        name, payload = q.get(timeout=2)   # and the live event still arrives
+        assert name == "approval_req", (name, payload)
+        su.decide(payload["id"], "yes")
+        t.join(timeout=5)
+        assert res.get("ok") is True, res
+
+
+@check
+def checkpoint_rewind_multi_turn():
+    """/rewind n restores the workspace to the START of turn n: snapshots
+    apply newest-first so a file touched in several turns lands on its
+    pre-turn-n bytes; created files are deleted; turns older than n keep
+    their checkpoints; unknown turns get the honest list."""
+    from .checkpoint import Turnbook
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        book = Turnbook(root)
+        # turn 1: create b.txt (snapshot BEFORE the write records a .new
+        # marker, exactly like the write tools do)
+        book.begin_turn()
+        book.snapshot(root / "b.txt", root)
+        (root / "b.txt").write_text("v1\n", encoding="utf-8")
+        # turn 2: create a.txt, edit b.txt v1 -> v2
+        book.begin_turn()
+        book.snapshot(root / "a.txt", root)
+        (root / "a.txt").write_text("made in 2\n", encoding="utf-8")
+        book.snapshot(root / "b.txt", root)
+        (root / "b.txt").write_text("v2\n", encoding="utf-8")
+        # turn 3: b.txt v2 -> v3
+        book.begin_turn()
+        book.snapshot(root / "b.txt", root)
+        (root / "b.txt").write_text("v3\n", encoding="utf-8")
+        assert "turn 1" in book.turns_summary() and "turn 3" in book.turns_summary()
+        # unknown turn: honest refusal listing what exists
+        assert "no checkpoint for turn 9" in book.rewind(root, "9")
+        # rewind to turn 2: b.txt back to v1 (its pre-turn-2 bytes), a.txt
+        # gone; turn 1's checkpoint untouched (a plain undo still reaches it)
+        msg = book.rewind(root, "2")
+        assert "rewound turns 3, 2" in msg, msg
+        assert (root / "b.txt").read_text(encoding="utf-8") == "v1\n"
+        assert not (root / "a.txt").exists(), "created file must be deleted"
+        # one more undo reaches turn 1 (both files were created there)
+        msg = book.undo(root)
+        assert "undid turn 1" in msg, msg
+        assert not (root / "b.txt").exists(), "b.txt was created in turn 1"
+
+
+@check
+def bench_capture_roundtrip():
+    """--bench-capture turns a session + checkpoint book into a replayable
+    task: setup restores the pre-edit bytes, the predicate passes the real
+    final state and fails a do-nothing or wrong run; refresh_suite wires it
+    in idempotently and skips corrupt files."""
+    import base64 as _b64
+    from . import bench_capture as bc
+    from .bench import SUITE, refresh_suite
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        ctx = new_ctx(td)
+        # a fake session: user asks, agent edits cfg.txt and creates report.md
+        sess = root / ".godgpt" / "session.jsonl"
+        sess.parent.mkdir(parents=True, exist_ok=True)
+        sess.write_text(
+            json.dumps({"role": "user", "content": "set mode to fast and write report.md"}) + "\n"
+            + json.dumps({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "t1", "name": "edit_file",
+                 "args": {"path": "cfg.txt", "old_text": "mode = slow",
+                          "new_text": "mode = fast\n# tuned-by-agent-line"}}]}) + "\n",
+            encoding="utf-8")
+        # the checkpoint book: turn 1 snapshot of cfg.txt (pre-edit bytes)
+        # and a .new marker for report.md
+        t1 = root / ".godgpt" / "ckpt" / "g999" / "1"
+        (t1 / ".new").mkdir(parents=True)
+        with (t1 / "cfg.txt").open("w", encoding="utf-8", newline="") as f:
+            f.write("name = demo\nmode = slow\n")
+        (t1 / ".new" / "report.md").touch()
+        (root / "report.md").write_text("done\n", encoding="utf-8")  # final state
+        (root / ".godgpt" / "ckpt" / "g999" / ".live").write_text("1", encoding="ascii")
+        os.utime(root / ".godgpt" / "ckpt" / "g999",
+                 (time.time() + 5, time.time() + 5))   # g999 is the globally newest gen
+        spec = bc.capture(ctx, ctx.ui, task_id="user-test")
+        assert spec and spec["id"] == "user-test", spec
+        # a NEWER gen from another session must not hijack the capture: the
+        # caller's own book gen wins over the mtime scan
+        newer = root / ".godgpt" / "ckpt" / "g1000" / "1"
+        newer.mkdir(parents=True)
+        with (newer / "other.txt").open("w", encoding="utf-8", newline="") as f:
+            f.write("stranger's edit\n")
+        (newer / ".new").mkdir()
+        (newer / ".new" / "alien.md").touch()
+        (root / "alien.md").write_text("x\n", encoding="utf-8")
+        os.utime(newer, (time.time() + 5, time.time() + 5))
+        spec2 = bc.capture(ctx, ctx.ui, task_id="user-test2")
+        assert spec2 and "alien.md" not in spec2["created"], spec2
+        assert spec2["created"] == ["report.md"], spec2
+        (bc.tasks_dir(root) / "user-test2.json").unlink()   # keep the suite clean
+        SUITE[:] = [t for t in SUITE if t.id not in ("user-test", "user-test2")]
+        assert spec["created"] == ["report.md"], spec
+        assert spec["edited"] == [{"path": "cfg.txt", "anchor": "# tuned-by-agent-line"}], spec
+        assert _b64.b64decode(spec["setup_files"]["cfg.txt"]) == b"name = demo\nmode = slow\n"
+        # the saved JSON loads back into a runnable Task
+        task = bc.load_user_tasks(root)[0]
+        assert task.id == "user-test" and "mode to fast" in task.prompt
+        # replay workspace: setup restores the starting state
+        ws = root / "ws"
+        task.setup(ws)
+        assert (ws / "cfg.txt").read_text(encoding="utf-8") == "name = demo\nmode = slow\n"
+        # do-nothing run fails; the real final state passes
+        assert task.check(ws, "") is False, "empty run must not pass"
+        (ws / "report.md").write_text("done\n", encoding="utf-8")
+        assert task.check(ws, "") is False, "un-edited cfg must not pass"
+        (ws / "cfg.txt").write_text("name = demo\nmode = fast\n# tuned-by-agent-line\n",
+                                    encoding="utf-8")
+        assert task.check(ws, "") is True, "the real final state must pass"
+        (ws / "report.md").write_text("", encoding="utf-8")
+        assert task.check(ws, "") is False, "empty created file must not pass"
+        # refresh_suite: idempotent, and a corrupt capture is skipped not fatal
+        n0 = len(SUITE)
+        refresh_suite(root)
+        assert any(t.id == "user-test" for t in SUITE)
+        refresh_suite(root)
+        assert sum(1 for t in SUITE if t.id == "user-test") == 1, "must dedupe"
+        (bc.tasks_dir(root) / "broken.json").write_text("{nope", encoding="utf-8")
+        refresh_suite(root)   # must not raise
+        SUITE[:] = [t for t in SUITE if t.id != "user-test"]   # keep the suite clean
+        # no session -> honest refusal, not a bogus task
+        with tempfile.TemporaryDirectory() as td2:
+            ctx2 = new_ctx(td2)
+            assert bc.capture(ctx2, ctx2.ui) is None
+
+
+@check
+def repl_jobs_command():
+    """/jobs lists the registry, /job <id> reads/kills — the human's window
+    onto the same data the jobs tool shows the model."""
+    from .cli import _do_jobs
+    from . import jobs as jobs_mod
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        ui = ctx.ui
+        notes = lambda: [str(e[1][0]) for e in ui.events if e[0] == "note"]
+        _do_jobs(ui, ctx, "")
+        assert "no background jobs" in notes()[-1], notes()[-1]
+        jobs_mod.get_jobs(ctx).start(
+            "shell", "sleep a bit",
+            lambda cancel, emit: (emit("out", "tick"),
+                                  cancel.wait(0.2),
+                                  ("done", 0, "tick"))[2])
+        _do_jobs(ui, ctx, "")
+        assert "#1 shell running" in notes()[-1], notes()[-1]
+        _do_jobs(ui, ctx, "1 read")
+        assert any("tick" in n for n in notes()[-2:]), notes()[-3:]
+        _do_jobs(ui, ctx, "1 wait 5")
+        assert "job 1: done" in notes()[-1], notes()[-1]
+        _do_jobs(ui, ctx, "1 kill")
+        assert "not running" in notes()[-1], notes()[-1]
+        _do_jobs(ui, ctx, "bogus")
+        assert "usage: /jobs" in notes()[-1], notes()[-1]
+
+
+@check
+def jobs_ring_buffer_and_eviction():
+    """The output buffer keeps the TAIL (ring, not head-frozen), terminal jobs
+    are evicted past the cap, and _result is truncated to its tail."""
+    from . import jobs as jobs_mod
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        reg = jobs_mod.get_jobs(ctx)
+        # 25 chunks x 3000 chars = 75 KB > _OUT_BYTES (64 KB): the head must be
+        # dropped, the last chunk kept
+        def noisy(cancel, emit):
+            for i in range(25):
+                emit("stdout", "x" * 2990 + f"TAIL{i:04d}")
+            return "done", 0, "R" * 20000
+        j = reg.start("shell", "noisy", noisy)
+        reg._threads[j["id"]][0].join(5)
+        assert j["status"] == "done", j["status"]
+        kept = [t for _, t in j["_out"]]
+        assert kept and kept[-1].endswith("TAIL0024"), kept[-1:]
+        assert not any("TAIL0000" in t for t in kept), "head must be evicted"
+        assert len(j["_result"]) == jobs_mod._RESULT_CAP and j["_result"].endswith("R" * 10)
+        # terminal eviction: with a small cap, starting a new job drops the
+        # oldest finished one
+        old_cap = jobs_mod._TERM_CAP
+        try:
+            jobs_mod._TERM_CAP = 3
+            ids = []
+            for i in range(5):
+                jj = reg.start("shell", f"j{i}", lambda cancel, emit: ("done", 0, ""))
+                reg._threads[jj["id"]][0].join(5)
+                ids.append(jj["id"])
+            assert ids[0] not in reg._jobs, "oldest terminal job must be evicted"
+            assert ids[1:] and all(i in reg._jobs for i in ids[1:]), reg._jobs.keys()
+        finally:
+            jobs_mod._TERM_CAP = old_cap
+
+
+@check
+def config_profile_merge():
+    cfg = make_cfg()
+    ep = cfg.endpoint_for("worker")
+    assert ep.model == "small:m" and ep.provider == "ollama", ep  # only model overridden
+    prof = cfg.endpoint_for("smart")
+    assert prof.provider == "openai" and prof.model == "big:m", prof
+    assert prof.base_url == "http://127.0.0.1:8/v1", prof
+    base = cfg.endpoint_for("default")
+    assert base.model == "base:m", "roles never leak into the default endpoint"
+    unknown = cfg.endpoint_for("nosuchrole")
+    assert unknown.model == "base:m", "unknown role falls back to base"
+
+
+# ---------------------------------------------------------------------------
+
+@check
+def session_append_fast_path():
+    """persist_msgs must append only the tail once the file holds a prefix,
+    survive a torn last line, and still round-trip through load_msgs."""
+    from .agent import persist_msgs, load_msgs, session_path
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg()
+        cfg.root = td
+        m1 = {"role": "user", "content": "one"}
+        m2 = {"role": "assistant", "content": "two", "tool_calls": [{"id": "1", "name": "x", "args": {}}]}
+        n = persist_msgs(cfg, [m1, m2])
+        assert n == 2, n
+        # marker proves the next persist appends instead of rewriting
+        p = session_path(cfg)
+        with p.open("a", encoding="utf-8") as f:
+            f.write('{"role": "user", "content": "MARKER"}\n')
+        n2 = persist_msgs(cfg, [m1, m2, {"role": "tool", "tool_call_id": "1",
+                                         "name": "x", "content": "r"}], prev_n=2)
+        assert n2 == 3, n2
+        text = p.read_text(encoding="utf-8")
+        assert "MARKER" in text, "fast path must append, not rewrite the file"
+        assert text.count("\n") == 4, text  # m1, m2, MARKER, tool — append-only
+        # torn tail (crash mid-write): the next append starts a fresh line
+        with p.open("a", encoding="utf-8") as f:
+            f.write('{"role": "u')
+        persist_msgs(cfg, [m1, m2, {"role": "tool", "tool_call_id": "1", "name": "x",
+                                    "content": "r"}, {"role": "user", "content": "four"}],
+                     prev_n=3)
+        msgs = load_msgs(cfg)
+        assert [m["content"] for m in msgs if m["content"] != "MARKER"] == \
+            ["one", "two", "r", "four"], msgs
+        # prev_n beyond the list or a missing file falls back to a full rewrite
+        assert persist_msgs(cfg, [m1], prev_n=9) == 1
+        assert load_msgs(cfg) == [m1]
+
+
+@check
+def load_msgs_torn_multibyte_tail():
+    """A crash can cut the last line mid-multibyte-UTF8; the strict decode
+    that used to raise UnicodeDecodeError bricked every load — load_msgs must
+    return the good messages instead (the torn line fails json.loads)."""
+    from .agent import persist_msgs, load_msgs, session_path
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg()
+        cfg.root = td
+        m1 = {"role": "user", "content": "héllo wörld ✓"}
+        m2 = {"role": "assistant", "content": "ok"}
+        assert persist_msgs(cfg, [m1, m2]) == 2
+        p = session_path(cfg)
+        raw = p.read_bytes()
+        # cut mid the last multi-byte char of the final line
+        tail = "—tail…".encode("utf-8")
+        p.write_bytes(raw + tail[:3])
+        msgs = load_msgs(cfg)
+        assert [m["content"] for m in msgs] == ["héllo wörld ✓", "ok"], msgs
+
+
+@check
+def est_tokens_incremental():
+    """_push keeps a running char total; est_tokens must match a full walk
+    without doing one, and hydrate/_recount must resync after wholesale swaps."""
+    import json as _j
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        a = Agent(ctx)
+        a.inject("hello there")
+        a._push({"role": "assistant", "content": "ok",
+                 "tool_calls": [{"id": "1", "name": "x", "args": {"k": "v"}}]})
+        a._push({"role": "tool", "tool_call_id": "1", "name": "x", "content": "result"})
+        full = sum(len(llm._text_of(m.get("content"))) for m in a.msgs)
+        full += len(_j.dumps({"k": "v"}, ensure_ascii=False))
+        assert a._hist_chars == full, (a._hist_chars, full)
+        assert a.est_tokens() == int(full // 3.5), a.est_tokens()
+        # hydrate() re-adopts a saved history and resyncs both counters
+        b = Agent(ctx.fork_worker(), role="worker", worker=True)
+        b.hydrate(a.msgs)
+        assert b._hist_chars == full and b._persisted_n == len(a.msgs)
+        b.hydrate([])
+        assert b._hist_chars == 0 and b._persisted_n == 0 and b.est_tokens() == 0
+
+
+@check
+def message_timestamps():
+    """Every message entering history carries a wall-clock ts, it survives the
+    session file round-trip, and history_view rows expose it to the webview."""
+    from .agent import persist_msgs, load_msgs, history_view
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        a = Agent(ctx)
+        t0 = time.time()
+        a.inject("hello")
+        a._push({"role": "assistant", "content": "ok",
+                 "tool_calls": [{"id": "1", "name": "x", "args": {}}]})
+        a._push({"role": "tool", "tool_call_id": "1", "name": "x", "content": "r"})
+        for m in a.msgs:
+            assert isinstance(m.get("ts"), float), m
+            assert t0 - 1 <= m["ts"] <= time.time() + 1, m
+        # an explicit ts must not be overwritten (hydrate replays saved lines)
+        keep = {"role": "user", "content": "old", "ts": 123.0}
+        a._push(keep)
+        assert keep["ts"] == 123.0
+        # round-trip through the session file
+        a._persist()
+        saved = load_msgs(ctx)
+        assert all("ts" in m for m in saved), saved
+        # history_view rows carry ts for the webview replay
+        rows, n = history_view(ctx)
+        by_role = {r["role"]: r for r in rows}
+        assert by_role["user"]["ts"] == 123.0, rows
+        assert by_role["assistant"]["ts"] >= t0 - 1, rows
+        assert by_role["tool"]["ts"] >= t0 - 1, rows  # tool row takes its own ts
+        # a legacy session without ts still renders (ts None, no crash)
+        legacy = [{"role": "user", "content": "no stamp"}]
+        persist_msgs(ctx, legacy)
+        rows2, _ = history_view(ctx)
+        assert rows2 and rows2[0].get("ts") is None, rows2
+
+
+@check
+def history_rows_say_which_calls_failed():
+    """A replayed denied/failed call must not come back with a green check:
+    history rows carry ok as the live run decided it."""
+    from .agent import DENIED_MSG, PLAN_MSG, history_view, persist_msgs
+    res = {"1": "fine", "2": DENIED_MSG, "3": "ERROR: boom", "4": PLAN_MSG,
+           "5": "BLOCKED by PreToolUse hook: no"}
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        msgs = [{"role": "assistant", "content": "",
+                 "tool_calls": [{"id": k, "name": "run_command", "args": {}} for k in res]}]
+        msgs += [{"role": "tool", "tool_call_id": k, "name": "run_command", "content": v}
+                 for k, v in res.items()]
+        persist_msgs(ctx, msgs)
+        rows, _ = history_view(ctx)
+        assert [r["ok"] for r in rows] == [True, False, False, False, False], rows
+
+
+@check
+def history_rows_carry_the_serving_model():
+    """The model that generated a reply (free failover picks it per call) is
+    persisted on the assistant message and replayed on its history row, so a
+    reloaded chat (webview or phone) still shows who wrote each bubble."""
+    from . import mobile
+    from .agent import history_view, persist_msgs
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        msgs = [{"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "looking", "model": "nvidia/m1",
+                 "tool_calls": [{"id": "a", "name": "read_file", "args": {}}]},
+                {"role": "tool", "tool_call_id": "a", "name": "read_file", "content": "x"},
+                {"role": "assistant", "content": "done", "model": "openrouter/m2"},
+                {"role": "assistant", "content": "old reply"}]
+        persist_msgs(ctx, msgs)
+        rows, _ = history_view(ctx)
+        got = [(r["text"], r.get("model")) for r in rows if r["role"] == "assistant"]
+        assert got == [("looking", "nvidia/m1"), ("done", "openrouter/m2"),
+                       ("old reply", None)], got
+        assert all("model" not in r for r in rows if r["role"] != "assistant"), rows
+    # the phone page: header shows the served model, bubbles get a model pill
+    assert "s.served_by || s.model" in mobile.PAGE
+    assert "attachSpeed(addMsg('assistant', r.text || ''), null, r.model)" in mobile.PAGE
+    assert "attachSpeed(target, pendingSpeed, d.model)" in mobile.PAGE
+
+
+@check
+def shell_stop_kills_command():
+    """Stop must reach a running run_command: the old subprocess.run ignored
+    ctx.interrupt until the command finished on its own."""
+    import threading
+    from .tools.shell import _run
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        cmd = "Start-Sleep -Seconds 30" if sys.platform == "win32" else "sleep 30"
+        threading.Timer(0.8, ctx.interrupt.set).start()
+        t0 = time.monotonic()
+        out = _run({"command": cmd}, ctx)
+        took = time.monotonic() - t0
+        assert out.startswith("[stopped by user]"), out
+        assert took < 10, f"stop took {took:.1f}s"
+
+
+@check
+def shell_background_child_does_not_hang():
+    """A command that leaves a background process holding the output pipes
+    (Start-Process / `&`) must still return once the shell exits — this is
+    what froze a real run: subprocess.run waited forever for pipe EOF."""
+    from .tools.shell import _run
+    # the 12 s child still has its cwd in td when we return — that's the point
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        ctx = new_ctx(td)
+        py = sys.executable
+        if sys.platform == "win32":
+            # `start /b` hands the pipes to the child (Start-Process does not);
+            # the old code then waited the full 12 s despite timeout=4
+            cmd = (f'cmd /c start /b "" "{py}" -c "import time; time.sleep(12)"; "started"')
+        else:
+            cmd = f"'{py}' -c 'import time; time.sleep(12)' & echo started"
+        t0 = time.monotonic()
+        out = _run({"command": cmd, "timeout": 60}, ctx)
+        took = time.monotonic() - t0
+        assert "started" in out, out
+        assert took < 8, f"returned only after {took:.1f}s: {out}"
+
+
+@check
+def shell_streams_tool_output():
+    """run_command must hand live output to ctx.ui.tool_output(stream, text)
+    while the command runs (the webview shows it inside the tool card)."""
+    from .tools.shell import _run
+
+    class OutputStreamUI(FakeUI):
+        def __init__(self):
+            super().__init__()
+            self.chunks = []
+
+        def tool_output(self, stream, text):
+            self.chunks.append((stream, text))
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        ui = OutputStreamUI()
+        ctx.ui = ui
+        cmd = '1..3 | ForEach-Object { "line$_" }' if sys.platform == "win32" \
+            else 'printf "line1\\nline2\\nline3\\n"'
+        out = _run({"command": cmd}, ctx)
+        assert "line3" in out, out                      # final result unchanged
+        joined = "".join(t for _, t in ui.chunks)
+        assert "line1" in joined and "line2" in joined, ui.chunks
+        assert all(s in ("stdout", "stderr") for s, _ in ui.chunks), ui.chunks
+
+
+@check
+def agent_say_lands_midrun():
+    """Agent.say() from another thread must reach the history before the next
+    provider call (per-agent chat: /api/agent/say posts, the loop drains)."""
+
+    class SayProvider(FakeProvider):
+        def __init__(self, agent_box):
+            super().__init__("thinking…")
+            self.agent_box = agent_box
+            self.seen_say = False
+
+        def chat(self, msgs, tools=(), **kw):
+            r = super().chat(msgs, tools, **kw)
+            blob = json.dumps(msgs, default=str)
+            if "mid-run" in blob:
+                self.seen_say = True
+                return Reply(text="GOT THE MESSAGE", prompt_tokens=1, completion_tokens=1)
+            # first call: a tool step keeps the loop alive; say() races in now
+            from .llm import ToolCall
+            a = self.agent_box.get("a")
+            if a is not None:
+                a.say("please hurry")
+            return Reply(text="working", tool_calls=[
+                ToolCall("c1", "list_dir", {})],
+                prompt_tokens=1, completion_tokens=1)
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        box = {}
+        prov = SayProvider(box)
+        ctx.provider_override["default"] = prov
+        a = Agent(ctx)
+        box["a"] = a
+        a.run("go")
+        assert prov.seen_say, "say() never reached the provider prompt"
+        drained = [m for m in a.msgs if "mid-run" in json.dumps(m, default=str)]
+        assert drained, "inbox message never entered the history"
+
+
+@check
+def llm_stop_while_server_silent():
+    """Stop must abort a model call even before the first byte arrives
+    (a long prompt being processed) — the old loop only checked between
+    streamed chunks."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    release = threading.Event()
+
+    class Slow(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            release.wait(20)  # "processing the prompt" — no headers yet
+
+    srv = HTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        cfg = make_cfg()
+        ep = Endpoint(provider="ollama", base_url=f"http://127.0.0.1:{srv.server_port}",
+                      model="m", tool_mode="prompt")
+        prov = llm.OllamaProvider(ep, cfg)
+        stop = threading.Event()
+        threading.Timer(0.5, stop.set).start()
+        t0 = time.monotonic()
+        try:
+            prov.chat([{"role": "user", "content": "hi"}], interrupt=stop)
+        except llm.Interrupted:
+            pass
+        else:
+            raise AssertionError("chat returned instead of raising Interrupted")
+        took = time.monotonic() - t0
+        assert took < 3, f"stop took {took:.1f}s"
+    finally:
+        release.set()
+        srv.shutdown()
+        srv.server_close()
+
+
+@check
+def csrf_post_origin_gate():
+    """CORS only stops a page READING the response — the POST itself still
+    runs (a text/plain cross-origin POST needs no preflight at all), so
+    do_POST must refuse a foreign Origin with 403. Covers the module-level
+    helper AND a real round trip against the real handler: evil Origin ->
+    403, no Origin (curl/scripts/native) -> not 403, own localhost origin
+    and the extension webview -> not 403."""
+    from . import serve_cmds as _sc
+    _sc.set_serve_port(8715)   # the gate now pins the exact port; pretend 8715
+    assert serve.post_origin_blocked("https://evil.example")
+    assert serve.post_origin_blocked("http://evil.example:8715")
+    assert not serve.post_origin_blocked("")          # curl / scripts
+    assert not serve.post_origin_blocked(None)
+    assert not serve.post_origin_blocked("http://127.0.0.1:8715")
+    assert not serve.post_origin_blocked("http://localhost:8715")
+    assert not serve.post_origin_blocked("http://[::1]:8715")
+    assert not serve.post_origin_blocked("vscode-webview://any")
+    # the CORS allowlist and the CSRF gate must be the SAME rule for every
+    # origin a browser can actually send (an ABSENT origin is the one case
+    # where they differ on purpose: native clients send no Origin at all)
+    for o in ("https://evil.example", "vscode-webview://x", "http://localhost:1",
+              "http://127.0.0.1:9", "http://[::1]:9"):
+        assert serve._origin_allowed(o) == (not serve.post_origin_blocked(o)), o
+
+    import urllib.error as _ue
+    import urllib.request as _ur
+    from http.server import ThreadingHTTPServer as _T
+    captured = {}
+
+    class Cap(_T):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            captured["srv"] = self   # run_server keeps its server local
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        serve.ThreadingHTTPServer = Cap
+        serving = False
+        try:
+            th = threading.Thread(target=serve.run_server,
+                                  args=(ctx, "127.0.0.1", 0), daemon=True)
+            th.start()
+            t0 = time.time()
+            while "srv" not in captured and time.time() - t0 < 10:
+                time.sleep(0.05)
+            assert "srv" in captured, "run_server never bound a socket"
+            srv = captured["srv"]
+            base = f"http://127.0.0.1:{srv.server_port}"
+
+            def post(origin):
+                # a mutating path that can never start a run: /api/chat/close
+                # for an unknown id answers 404, so "not 403" is the proof
+                req = _ur.Request(base + "/api/chat/close",
+                                  data=json.dumps({"id": "nope"}).encode(),
+                                  headers={"Content-Type": "text/plain"},
+                                  method="POST")
+                if origin is not None:
+                    req.add_header("Origin", origin)
+                try:
+                    with _ur.urlopen(req, timeout=10) as r:
+                        return r.status
+                except _ue.HTTPError as e:
+                    return e.code
+
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                try:
+                    with _ur.urlopen(base + "/health", timeout=5) as r:
+                        if r.status == 200:
+                            serving = True
+                            break
+                except Exception:
+                    time.sleep(0.1)
+            assert serving, "server did not come up"
+            assert post("https://evil.example") == 403, "evil origin must be 403"
+            assert post(None) != 403, "no Origin (native client) must not be blocked"
+            assert post(base) != 403, "own localhost origin must not be blocked"
+            assert post("vscode-webview://ext") != 403, "the webview must work"
+        finally:
+            serve.ThreadingHTTPServer = _T
+            _sc.set_serve_port(0)   # un-pin: 0 is falsy, re-resolves per server
+            srv = captured.get("srv")
+            if srv is not None:
+                if serving:
+                    srv.shutdown()      # only safe once serve_forever is in
+                srv.server_close()
+
+
+@check
+def remote_token_helpers():
+    """Phone access building blocks: loopback detection (IPv4-mapped too), the
+    token from cookie / Bearer / ?t=, constant-time match that never accepts
+    an empty token, the same-host origin rule, and a token file that is made
+    once and then reused."""
+    from . import serve_cmds as sc
+    assert sc.is_loopback("127.0.0.1") and sc.is_loopback("::1")
+    assert sc.is_loopback("::ffff:127.0.0.1") and sc.is_loopback("127.5.0.9")
+    assert not sc.is_loopback("192.168.1.20") and not sc.is_loopback("100.64.1.2")
+    assert not sc.is_loopback("") and not sc.is_loopback("localhost")
+    h = {"Cookie": "a=1; godgpt_t=abc ; z=2"}
+    assert sc.request_token(h, {}) == "abc"
+    assert sc.request_token({"Authorization": "Bearer xyz"}, {}) == "xyz"
+    assert sc.request_token({}, {"t": ["qq"]}) == "qq"
+    assert sc.request_token({}, {}) == ""
+    assert sc.token_ok("abc", "abc") and not sc.token_ok("abd", "abc")
+    assert not sc.token_ok("", "") and not sc.token_ok("x", "")
+    assert sc.same_host_origin("http://100.1.2.3:8712", "100.1.2.3:8712")
+    assert not sc.same_host_origin("http://evil.example", "100.1.2.3:8712")
+    assert not sc.same_host_origin("http://x", "")
+    f = sc.remote_token_file()
+    if f is not None and f.exists():
+        f.unlink()
+    assert sc.remote_token(create=False) == ""
+    t = sc.remote_token()
+    assert len(t) >= 24 and sc.remote_token() == t and sc.remote_token(create=False) == t
+    assert sc.remote_urls("10.0.0.5", 8712, t) == [f"http://10.0.0.5:8712/m?t={t}"]
+
+
+@check
+def speed_figures():
+    """Speed shown on the phone page: llama-server's own timings win (and the
+    OpenAI/Ollama stream parsers keep them); without them the wall clock
+    gives generation t/s from the first streamed token on."""
+    from . import llm
+    r = llm.Reply(prompt_tokens=1000, completion_tokens=200)
+    r.timing = {"prompt_n": 800, "prompt_ms": 1000.0, "predicted_n": 200,
+                "predicted_ms": 5000.0, "cache_n": 200}
+    sp = llm.speed_of(r, 10.0, 11.0, 16.0)
+    assert sp["source"] == "server" and sp["gen_tps"] == 40.0 and sp["gen_n"] == 200, sp
+    assert sp["prompt_tps"] == 800.0 and sp["cached"] == 200 and sp["total_ms"] == 6000, sp
+    r2 = llm.Reply(prompt_tokens=500, completion_tokens=100)
+    sp = llm.speed_of(r2, 0.0, 0.5, 2.5)
+    assert sp["source"] == "client" and sp["gen_tps"] == 50.0 and sp["ttft_ms"] == 500, sp
+    assert sp["prompt_tps"] == 1000.0, sp
+    sp = llm.speed_of(llm.Reply(), 0.0, None, 1.0)     # tool call, nothing streamed
+    assert sp == {"total_ms": 1000, "source": "client"}, sp
+    st = {"text": [], "calls": [], "usage": {}, "reasoning": []}
+    llm.OpenAIProvider._consume(object.__new__(llm.OpenAIProvider),
+                                {"choices": [], "timings": {"predicted_n": 5, "predicted_ms": 100}}, st, None)
+    assert st["timings"]["predicted_n"] == 5
+    assert object.__new__(llm.OpenAIProvider)._finalize(st).timing == {"predicted_n": 5, "predicted_ms": 100}
+    st = {"text": [], "calls": [], "usage": {}, "reasoning": []}
+    llm.OllamaProvider._consume(object.__new__(llm.OllamaProvider),
+                                {"done": True, "prompt_eval_count": 10, "prompt_eval_duration": 2e7,
+                                 "eval_count": 30, "eval_duration": 6e8}, st, None)
+    assert st["timings"] == {"prompt_n": 10, "prompt_ms": 20.0, "predicted_n": 30,
+                             "predicted_ms": 600.0}, st
+
+
+@check
+def phone_folder_choices():
+    """The phone's folder list: this server's folder first, a folder with a
+    running server carries its port (attach), "<dir>/*" config entries
+    expand to subfolders, recent folders follow, missing dirs drop out; and
+    a proxied request (tailscale serve) is told apart from a local one."""
+    from pathlib import Path
+    from . import serve_cmds as sc
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        for n in ("home", "live", "projects/a", "projects/b", "projects/.hidden", "old"):
+            (t / n).mkdir(parents=True)
+        f = sc._recent_file()
+        if f is not None and f.exists():
+            f.unlink()
+        real_tp = sc._temp_prefixes
+        sc._temp_prefixes = lambda: ()   # fixture dirs live in a temp dir
+        sc.note_recent_folder(t / "old")
+        sc.note_recent_folder(t / "gone")            # recorded, but not a dir
+        sc.note_recent_folder(t / "old", front=False)  # known: keeps its place
+        cfg = make_cfg()
+        cfg.folders = [str(t / "projects") + "/*"]
+        rows = sc.folder_choices(cfg, t / "home", running=[{"port": 8799, "root": str(t / "live")}],
+                                 home=str(t / "home"))
+        sc._temp_prefixes = real_tp
+        names = [(r["name"], r["source"]) for r in rows]
+        assert names == [("home", "home"), ("live", "running"), ("a", "config"),
+                         ("b", "config"), ("old", "recent")], names
+        assert rows[0]["current"] and rows[1]["port"] == 8799 and "port" not in rows[0]
+        # the running folder is remembered, at the end (still listed after it stops)
+        assert sc._norm(sc.recent_folders()[-1]) == sc._norm(t / "live")
+        # an OS-temp sandbox (a self-test run, a restart preflight boot) is
+        # never a choice: not recorded, and stale entries an older build left
+        # drop out of the list
+        sc._temp_prefixes = lambda: (sc._norm(t) + os.sep,)
+        try:
+            assert sc._is_temp_root(t / "old") and not sc._is_temp_root(t.parent)
+            sc.note_recent_folder(t / "sandbox")
+            assert sc._norm(t / "sandbox") not in [sc._norm(x) for x in sc.recent_folders()]
+            rows2 = sc.folder_choices(cfg, t / "home",
+                                      running=[{"port": 8799, "root": str(t / "live")}],
+                                      home=str(t / "home"))
+            assert ([(r["name"], r["source"]) for r in rows2] ==
+                    [("home", "home"), ("live", "running"), ("a", "config"),
+                     ("b", "config")]), rows2   # "old" dropped: temp sandbox
+        finally:
+            sc._temp_prefixes = real_tp
+    assert sc.proxied({"X-Forwarded-For": "100.1.2.3"})
+    assert sc.proxied({"Tailscale-User-Login": "me@example.com"})
+    assert not sc.proxied({"Host": "127.0.0.1:8720"})
+
+
+@check
+def phone_folder_switch_live():
+    """POST /api/folder: a folder with a running GodGPT server is ATTACHED
+    (/api/* forwarded, one live chat shared with the editor); its own folder
+    detaches; a folder with no server makes run_server return
+    {"switch_root"} for the CLI to serve next. An unknown path is refused.
+    Proxied requests (tailscale serve) need the token."""
+    import http.client as _hc
+    import threading
+    from . import serve
+    from . import serve_cmds as _sc
+    from http.server import ThreadingHTTPServer as _T
+    servers = []
+
+    class Cap(_T):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            servers.append(self)
+
+    real_ls = serve.local_servers
+    _sc.remote_token()   # proxied requests need one; do not rely on an earlier check making it
+    with tempfile.TemporaryDirectory() as ta, tempfile.TemporaryDirectory() as tb, \
+            tempfile.TemporaryDirectory() as tc:
+        serve.ThreadingHTTPServer = Cap
+        results = {}
+        try:
+            def start(root, key):
+                th = threading.Thread(target=lambda: results.__setitem__(
+                    key, serve.run_server(new_ctx(root), "127.0.0.1", 0)), daemon=True)
+                th.start()
+                n = len(servers)
+                t0 = time.time()
+                while len(servers) < n + 1 and time.time() - t0 < 10:
+                    time.sleep(0.05)
+                return servers[-1], th
+
+            other, _ = start(ta, "other")            # "VS Code's" server in folder A
+            phone, phone_th = start(tb, "phone")     # the phone server, folder B
+            serve.local_servers = lambda skip_port=0, **k: [
+                {"port": other.server_port, "root": str(Path(ta).resolve())}]
+            _sc_tp = _sc._temp_prefixes
+            _sc._temp_prefixes = lambda: ()   # fixture dirs live in a temp dir
+            _sc.note_recent_folder(tc)              # folder C: used before, not running
+
+            def req(method, path, body=None, headers=None):
+                for _ in range(50):
+                    try:
+                        c = _hc.HTTPConnection("127.0.0.1", phone.server_port, timeout=10)
+                        c.request(method, path, body=json.dumps(body) if body is not None else None,
+                                  headers={"Content-Type": "application/json", **(headers or {})})
+                        r = c.getresponse()
+                        out = r.status, json.loads(r.read() or b"{}")
+                        c.close()
+                        return out
+                    except ConnectionRefusedError:
+                        time.sleep(0.1)
+                raise AssertionError("phone server never answered")
+
+            from pathlib import Path as _P
+            same = lambda a, b: os.path.normcase(str(_P(a).resolve())) == os.path.normcase(str(_P(b).resolve()))
+            st, j = req("GET", "/api/folders")
+            assert st == 200 and same(j["current"], tb), j
+            srcs = {os.path.normcase(r["path"]): r["source"] for r in j["folders"]}
+            assert srcs.get(os.path.normcase(str(_P(ta).resolve()))) == "running", j
+            assert req("POST", "/api/folder", {"path": "C:/Windows"})[0] == 400
+            st, j = req("POST", "/api/folder", {"path": str(_P(ta).resolve())})
+            assert st == 200 and j["mode"] == "attached", j
+            assert same(req("GET", "/api/state")[1]["root"], ta), "not forwarded to A"
+            st, j = req("GET", "/api/folders")
+            assert same(j["current"], ta), j
+            st, j = req("POST", "/api/folder", {"path": str(_P(tb).resolve())})
+            assert st == 200 and j["mode"] == "home", j
+            assert same(req("GET", "/api/state")[1]["root"], tb)
+            # tailscale serve: from loopback but proxied -> token required
+            assert req("GET", "/api/state", headers={"X-Forwarded-For": "100.1.2.3"})[0] == 401
+            tok = _sc.remote_token()
+            st, _ = req("GET", "/api/state", headers={"X-Forwarded-For": "100.1.2.3",
+                                                      "Authorization": "Bearer " + tok})
+            assert st == 200
+            # folder C has no server: the phone server stops and hands it on
+            st, j = req("POST", "/api/folder", {"path": str(_P(tc).resolve())})
+            assert st == 202 and j["mode"] == "restart", j
+            phone_th.join(15)
+            assert not phone_th.is_alive(), "run_server did not return"
+            assert same(results["phone"]["switch_root"], tc), results
+        finally:
+            _sc._temp_prefixes = _sc_tp
+            serve.ThreadingHTTPServer = _T
+            serve.local_servers = real_ls
+            _sc.set_serve_port(0)
+            for s in servers:
+                try:
+                    s.shutdown()
+                except Exception:
+                    pass
+                s.server_close()
+
+
+@check
+def chat_model_route_live():
+    """GET/POST /api/chat/<id>/model over HTTP: one chat only, 404/400/409,
+    reset, no key in any answer; /api/models?profile= uses that profile's own
+    server and key; /api/config clears every chat's provider cache."""
+    import http.client as _hc
+    from . import serve_cmds as _sc
+    from http.server import ThreadingHTTPServer as _T
+    servers, asked, cleared = [], [], []
+
+    class Cap(_T):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            servers.append(self)
+
+    real_lm, real_clear = serve._list_models, Ctx.clear_provider_cache
+
+    def spy_clear(self, *a, **k):
+        cleared.append(self)
+        return real_clear(self, *a, **k)
+
+    with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as home, \
+            _temp_profiles(home, {"Fast": {"provider": "openai", "base_url": "http://127.0.0.1:6/v1",
+                                           "model": "p:m", "api_key": "prof-sekret"},
+                                  "Broken": {"provider": "nope", "base_url": "http://127.0.0.1:6",
+                                             "model": "x"}}):
+        ctx = new_ctx(td, cfg=_keyed_cfg())
+        (Path(td) / ".godgpt").mkdir(exist_ok=True)
+        (Path(td) / ".godgpt" / "session.chat.json").write_text(json.dumps({"endpoint_override": {
+            "provider": "openai", "base_url": "http://127.0.0.1:7/v1", "model": "saved:m"}}), encoding="utf-8")
+        serve.ThreadingHTTPServer = Cap
+        serve._list_models = lambda p, b, k="", cfg=None: asked.append((p, b, k)) or {"ok": True, "models": []}
+        Ctx.clear_provider_cache = spy_clear
+        try:
+            threading.Thread(target=lambda: serve.run_server(ctx, "127.0.0.1", 0), daemon=True).start()
+            t0 = time.time()
+            while not servers and time.time() - t0 < 10:
+                time.sleep(0.05)
+            assert servers, "server never started"
+
+            def req(method, path, body=None):
+                for _ in range(50):
+                    try:
+                        c = _hc.HTTPConnection("127.0.0.1", servers[0].server_port, timeout=10)
+                        c.request(method, path, body=json.dumps(body) if body is not None else None,
+                                  headers={"Content-Type": "application/json"})
+                        r = c.getresponse()
+                        raw = r.read().decode("utf-8")
+                        c.close()
+                        assert "sekret" not in raw, (path, raw[:300])
+                        return r.status, json.loads(raw or "{}")
+                    except ConnectionRefusedError:
+                        time.sleep(0.1)
+                raise AssertionError("server never answered")
+
+            url = "/api/chat/main/model"
+            st, j = req("GET", url)           # the sidecar was loaded at start
+            assert st == 200 and j["override"] is True and j["model"] == "saved:m", j
+            assert j["session"] == "main" and j["profile"] is None and j["default"] == {
+                "provider": "openai", "base_url": "http://127.0.0.1:9/v1", "model": "base:m"}, j
+            st, j = req("POST", url, {"reset": True})
+            assert st == 200 and j["override"] is False and j["model"] == "base:m", j
+            assert j["context"] == 32000 and "note" not in j, j
+
+            st, j = req("POST", "/api/chat/new", {})
+            assert st == 200, j
+            cid = j["id"]
+            side = f"/api/chat/{cid}/model"
+            st, j = req("POST", side, {"profile": "fast"})
+            assert st == 200 and (j["profile"], j["model"], j["session"]) == ("Fast", "p:m", cid), j
+            assert j == req("GET", side)[1]
+            s = req("GET", "/api/state?session=" + cid)[1]
+            assert (s["model"], s["model_override"], s["profile"]) == ("p:m", True, "Fast"), s
+            s = req("GET", "/api/state")[1]
+            assert (s["model"], s["model_override"], s["profile"]) == ("base:m", False, None), s
+            assert req("POST", side, {"profile": "Free (auto-switch)"})[1].get("provider") == "free"
+
+            assert req("GET", "/api/chat/nope/model")[0] == 404
+            assert req("POST", "/api/chat/nope/model", {"reset": True})[0] == 404
+            for bad in ({}, {"profile": "nosuch"}, {"profile": "Broken"},
+                        {"profile": "Fast", "model": "x", "provider": "openai"},
+                        {"profile": "Fast", "model": "x", "base_url": "http://127.0.0.1:5/v1"},
+                        {"profile": "Fast", "context": 9000},                # no model
+                        {"provider": "openai", "model": "m", "vision": "yes"},
+                        {"provider": "openai"}, {"provider": "bogus", "model": "m"},
+                        {"provider": "ollama", "model": "m"},                # no base_url to assume
+                        {"provider": "openai", "model": "m", "base_url": "file:///etc"},
+                        {"provider": "openai", "model": "m", "base_url": "http://u:p@h/v1"},
+                        {"provider": "openai", "model": "m", "context": 5},
+                        {"provider": "openai", "model": "m", "context": "many"},
+                        {"provider": "claude-cli", "model": "opus"}):        # disabled in this config
+                st, j = req("POST", url, bad)
+                assert st == 400 and j["ok"] is False and j["error"], (bad, st, j)
+            assert req("GET", url)[1]["override"] is False, "a refused POST changed the chat"
+
+            assert ctx.ui.try_begin()
+            try:
+                st, j = req("POST", url, {"provider": "openai", "model": "m2"})
+                assert st == 409 and j["ok"] is False and "busy" in j["error"], j
+            finally:
+                ctx.ui.busy = False
+            st, j = req("POST", url, {"provider": "openai", "model": "m2"})
+            assert st == 200 and (j["model"], j["base_url"]) == ("m2", "http://127.0.0.1:9/v1"), j
+            assert ctx.ui.busy is False, "the run slot was not released"
+            assert ctx.cfg.endpoint.model == "base:m" and "note" not in j, j
+            # a foreign server gets no key, and the answer says so
+            st, j = req("POST", url, {"provider": "vllm", "model": "m3", "base_url": "http://127.0.0.1:7/v1"})
+            assert st == 200 and j["provider"] == "openai", j
+            assert "no API key is sent to http://127.0.0.1:7;" in j["note"], j
+            assert ctx.endpoint_of("default").api_key == ""
+            # a profile with another model keeps the profile's key, server-side
+            st, j = req("POST", url, {"profile": "fast", "model": "p:other", "context": 9000})
+            assert st == 200 and "note" not in j, j
+            assert (j["profile"], j["model"], j["base_url"], j["context"]) == (
+                "Fast", "p:other", "http://127.0.0.1:6/v1", 9000), j
+            raw = (Path(td) / ".godgpt" / "session.chat.json").read_text(encoding="utf-8")
+            assert json.loads(raw)["endpoint_override"] == {"profile": "Fast", "model": "p:other", "context": 9000}, raw
+            assert ctx.endpoint_of("default").api_key == "prof-sekret"
+
+            want = ("openai", "http://127.0.0.1:6/v1", "prof-sekret")
+            assert req("GET", "/api/models?profile=Fast&base_url=http://127.0.0.1:5/v1")[0] == 200
+            assert req("POST", "/api/models", {"profile": "Fast", "base_url": "http://127.0.0.1:5/v1"})[0] == 200
+            assert asked == [want, want], "a profile's key must only go to its own server"
+            assert req("GET", "/api/models?profile=nosuch")[0] == 400
+
+            cleared.clear()
+            assert req("POST", "/api/config", {"temperature": 0.3, "persist": False})[0] == 200
+            assert {c.session_name for c in cleared} == {"", cid}, "config must clear every chat's cache"
+        finally:
+            serve.ThreadingHTTPServer = _T
+            serve._list_models, Ctx.clear_provider_cache = real_lm, real_clear
+            _sc.set_serve_port(0)
+            for s in servers:
+                try:
+                    s.shutdown()
+                except Exception:
+                    pass
+                s.server_close()
+
+
+@check
+def phone_config_keys():
+    """"folders" and "phone_port" are read from the config files (the loader
+    copies only the keys it lists: "folders" was silently dropped)."""
+    from .config import load as _load
+    with tempfile.TemporaryDirectory() as d:
+        Path(d, "godgpt.json").write_text(json.dumps(
+            {"folders": ["D:/Projects/*"], "phone_port": 8799,
+         "phone_https": True}), encoding="utf-8")
+        c = _load(None, {}, root=d)
+        assert c.folders == ["D:/Projects/*"], c.folders
+        assert c.phone_port == 8799, c.phone_port
+        assert c.phone_https is True, c.phone_https
+
+
+@check
+def phone_https_urls_and_cert():
+    """remote_urls honors the scheme (https links for the TLS server), and
+    phone_ssl_context makes/reuses a self-signed cert covering the LAN IPs."""
+    from . import serve_cmds as _sc
+    u = _sc.remote_urls("192.0.2.7", 8720, "tok", "https")
+    assert u == ["https://192.0.2.7:8720/m?t=tok"], u
+    assert _sc.remote_urls("192.0.2.7", 8720, "tok")[0].startswith("http://"), "default stays http"
+    with tempfile.TemporaryDirectory() as d:
+        cert, key = Path(d) / "cert.pem", Path(d) / "key.pem"
+        real = _sc.phone_cert_files
+        _sc.phone_cert_files = lambda: (cert, key)
+        try:
+            ctx = _sc.phone_ssl_context(["192.0.2.7", "host.local"])
+            if ctx is None:   # cryptography not installed here: the caller must be able to fall back
+                assert not cert.exists()
+                return
+            assert cert.exists() and key.exists()
+            stamp = cert.stat().st_mtime_ns
+            assert _sc.phone_ssl_context(["192.0.2.7"]) is not None
+            assert cert.stat().st_mtime_ns == stamp, "same hosts must reuse the cert"
+            _sc.phone_ssl_context(["192.0.2.99"])   # new IP: regenerate
+            assert cert.stat().st_mtime_ns != stamp, "a new host must renew the cert"
+            # a real TLS handshake against it, client verifying nothing
+            import socket as _so
+            import ssl as _ssl
+            raw_s = _so.socket(_so.AF_INET, _so.SOCK_STREAM)
+            raw_s.bind(("127.0.0.1", 0))     # bind BEFORE wrap: an unbound
+            raw_s.listen(1)                  # socket has no family to wrap
+            srv = ctx.wrap_socket(raw_s, server_side=True)
+            raw = _so.socket()
+            raw.settimeout(10)          # never hang the suite on a stalled handshake
+            cl = _ssl._create_unverified_context().wrap_socket(
+                raw, server_hostname="192.0.2.7")
+            srv.settimeout(10)
+            box = {}
+
+            def _acc():
+                try:
+                    box["a"] = srv.accept()[0]
+                except OSError as e:
+                    box["e"] = e
+            th = threading.Thread(target=_acc, daemon=True)
+            th.start()
+            cl.connect(srv.getsockname())
+            th.join(10)                     # the accept thread may lag the connect
+            acc = box.get("a") or box.get("e")
+            # isinstance, not hasattr: hasattr would CALL recv, and a TLS
+            # handshake only completes once the peer's first bytes arrive
+            assert isinstance(acc, _so.socket), box
+            cl.sendall(b"ping")
+            assert acc.recv(16) == b"ping"
+            cl.close(); acc.close(); srv.close()
+        finally:
+            _sc.phone_cert_files = real
+
+
+@check
+def phone_hub_live():
+    """run_server(phone_hub=True) also serves the phone page on
+    cfg.phone_port. Only the hub follows the phone: the main listener (the
+    VS Code webview's) has no folder API and is never forwarded. A folder
+    with no server is started (spawn_folder_server) and attached, the hub's
+    own server keeps running. The hub's page origin passes the CSRF gate."""
+    import http.client as _hc
+    import socket as _so
+    from . import serve
+    from . import serve_cmds as _sc
+    from http.server import ThreadingHTTPServer as _T
+    from pathlib import Path as _P
+    servers = []
+
+    class Cap(_T):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            servers.append(self)
+
+    def free_port():
+        k = _so.socket()
+        k.bind(("127.0.0.1", 0))
+        n = k.getsockname()[1]
+        k.close()
+        return n
+
+    real = (serve.local_servers, serve.spawn_folder_server, serve.free_serve_port)
+    known: list = []
+    same = lambda a, b: os.path.normcase(str(_P(a).resolve())) == os.path.normcase(str(_P(b).resolve()))
+    with tempfile.TemporaryDirectory() as ta, tempfile.TemporaryDirectory() as tc:
+        serve.ThreadingHTTPServer = Cap
+        try:
+            hub_port = free_port()
+            cfg = make_cfg()
+            cfg.phone_port = hub_port
+            cfg.folders = [str(_P(tc).resolve())]
+            threading.Thread(target=lambda: serve.run_server(
+                new_ctx(ta, cfg=cfg), "127.0.0.1", 0, phone_hub=True), daemon=True).start()
+            t0 = time.time()
+            while time.time() - t0 < 10 and not any(getattr(x, "spawns", False) for x in servers):
+                time.sleep(0.05)
+            hub = next(x for x in servers if getattr(x, "spawns", False))
+            main = next(x for x in servers if x is not hub)
+            assert hub.server_port == hub_port and main.phone_facing is False
+
+            # the folder with no server: "spawn" = another run_server in-process
+            def fake_spawn(root, port):
+                threading.Thread(target=lambda: serve.run_server(
+                    new_ctx(root), "127.0.0.1", port), daemon=True).start()
+                known.append({"port": port, "root": str(_P(root).resolve())})
+
+                class P:
+                    def poll(self):
+                        return None
+                return P()
+            serve.spawn_folder_server = fake_spawn
+            serve.free_serve_port = lambda *a, **k: free_port()
+            serve.local_servers = lambda skip_port=0, ports=None, **k: [
+                r for r in known if ports is None or r["port"] in ports]
+
+            def req(port, method, path, body=None, headers=None):
+                for _ in range(50):
+                    try:
+                        c = _hc.HTTPConnection("127.0.0.1", port, timeout=10)
+                        c.request(method, path, body=json.dumps(body) if body is not None else None,
+                                  headers={"Content-Type": "application/json", **(headers or {})})
+                        r = c.getresponse()
+                        out = r.status, json.loads(r.read() or b"{}")
+                        c.close()
+                        return out
+                    except ConnectionRefusedError:
+                        time.sleep(0.1)
+                raise AssertionError(f"port {port} never answered")
+
+            assert req(main.server_port, "GET", "/api/folders")[0] == 404
+            assert req(hub_port, "GET", "/api/folders")[0] == 200
+            # the hub's own page may POST (its origin port is allowed)
+            st, _ = req(hub_port, "POST", "/api/nope", {},
+                        headers={"Origin": f"http://127.0.0.1:{hub_port}"})
+            assert st != 403, st
+            st, j = req(hub_port, "POST", "/api/folder", {"path": str(_P(tc).resolve())})
+            assert st == 202 and j["mode"] == "starting", j
+            t0 = time.time()
+            while time.time() - t0 < 20 and not same(req(hub_port, "GET", "/api/state")[1].get("root", ta), tc):
+                time.sleep(0.2)
+            assert same(req(hub_port, "GET", "/api/state")[1]["root"], tc), "hub never attached"
+            # the webview's listener still talks to its own folder
+            assert same(req(main.server_port, "GET", "/api/state")[1]["root"], ta)
+        finally:
+            serve.ThreadingHTTPServer = _T
+            serve.local_servers, serve.spawn_folder_server, serve.free_serve_port = real
+            _sc.set_serve_port(0)
+            _sc._EXTRA_PORTS.clear()
+            for x in servers:
+                try:
+                    x.shutdown()
+                except Exception:
+                    pass
+                x.server_close()
+
+
+@check
+def session_delete_live():
+    """Deleting a past conversation from the phone: only archive names, never
+    the live session; the file and its worker log move to .godgpt/deleted/
+    (recoverable), the list no longer shows it; POST /api/session/delete
+    answers the same over HTTP."""
+    import http.client as _hc
+    from . import serve
+    from .agent import list_sessions
+    from .serve_cmds import delete_session, workers_sidecar
+    from http.server import ThreadingHTTPServer as _T
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        g = Path(td) / ".godgpt"
+        g.mkdir(exist_ok=True)
+        line = json.dumps({"role": "user", "content": "old talk"}) + "\n"
+        (g / "session.jsonl").write_text(line, encoding="utf-8")
+        for n in ("session-20260101-101010.jsonl", "session-20260102-101010.jsonl"):
+            (g / n).write_text(line, encoding="utf-8")
+        workers_sidecar(g / "session-20260101-101010.jsonl").write_text("{}\n", encoding="utf-8")
+        assert delete_session(ctx, "session.jsonl")[0] == 400, "the live session must never go"
+        assert delete_session(ctx, "../x.jsonl")[0] == 400
+        assert delete_session(ctx, "session-20990101-000000.jsonl")[0] == 404
+        code, out = delete_session(ctx, "session-20260101-101010.jsonl")
+        assert code == 200 and out["ok"], out
+        assert (g / "deleted" / "session-20260101-101010.jsonl").exists()
+        assert (g / "deleted" / "session-20260101-101010.workers.jsonl").exists(), "worker log follows"
+        assert not (g / "session-20260101-101010.jsonl").exists()
+        assert (g / "session.jsonl").exists()
+        names = [x.get("name") for x in list_sessions(ctx)]
+        assert "session-20260101-101010.jsonl" not in names and "session-20260102-101010.jsonl" in names, names
+        captured = {}
+
+        class Cap(_T):
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                captured["srv"] = self
+
+        serve.ThreadingHTTPServer = Cap
+        try:
+            threading.Thread(target=serve.run_server, args=(ctx, "127.0.0.1", 0), daemon=True).start()
+            t0 = time.time()
+            while "srv" not in captured and time.time() - t0 < 10:
+                time.sleep(0.05)
+            port = captured["srv"].server_port
+
+            def post(body):
+                c = _hc.HTTPConnection("127.0.0.1", port, timeout=10)
+                c.request("POST", "/api/session/delete", json.dumps(body),
+                          {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"})
+                r = c.getresponse()
+                return r.status, json.loads(r.read() or b"{}")
+
+            st, out = post({"name": "session-20260102-101010.jsonl", "session": "main"})
+            assert st == 200 and out.get("ok"), (st, out)
+            assert (g / "deleted" / "session-20260102-101010.jsonl").exists()
+            st, out = post({"name": "session.jsonl", "session": "main"})
+            assert st == 400, (st, out)
+        finally:
+            serve.ThreadingHTTPServer = _T
+            srv = captured.get("srv")
+            if srv is not None:
+                srv.shutdown()
+                srv.server_close()
+
+
+@check
+def phone_login_live():
+    """User + password sign-in: only a salted hash is stored; the locked /m
+    shows the form once a login is set; a right login gets the token cookie,
+    which then opens the API; wrong ones are slowed down (429 after 5); a
+    foreign origin cannot post a login; sign-out clears the cookie."""
+    import http.client as _hc
+    from . import serve
+    from . import serve_cmds as _sc
+    from http.server import ThreadingHTTPServer as _T
+    captured = {}
+
+    class Cap(_T):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            captured["srv"] = self
+
+    real_lb = serve.is_loopback
+    lf = _sc.phone_login_file()
+    try:
+        try:
+            _sc.set_phone_login("me", "short")
+            raise AssertionError("a 5-character password was accepted")
+        except ValueError:
+            pass
+        _sc.set_phone_login("alice", "correct horse")
+        raw = lf.read_text(encoding="utf-8")
+        assert "correct horse" not in raw and '"hash"' in raw, raw
+        assert _sc.check_phone_login("alice", "correct horse")
+        assert not _sc.check_phone_login("alice", "wrong one!")
+        assert not _sc.check_phone_login("other", "correct horse")
+        with tempfile.TemporaryDirectory() as td:
+            serve.ThreadingHTTPServer = Cap
+            serve.is_loopback = lambda addr: False
+            try:
+                threading.Thread(target=serve.run_server, args=(new_ctx(td), "127.0.0.1", 0),
+                                 daemon=True).start()
+                t0 = time.time()
+                while "srv" not in captured and time.time() - t0 < 10:
+                    time.sleep(0.05)
+                port = captured["srv"].server_port
+                tok = _sc.remote_token(create=False)
+
+                def req(method, path, headers=None, body=None):
+                    for _ in range(50):
+                        try:
+                            c = _hc.HTTPConnection("127.0.0.1", port, timeout=10)
+                            c.request(method, path, body=body, headers=headers or {})
+                            r = c.getresponse()
+                            out = r.status, dict(r.getheaders()), r.read()
+                            c.close()
+                            return out
+                        except ConnectionRefusedError:
+                            time.sleep(0.1)
+                    raise AssertionError("server never answered")
+
+                def login(user, pw, origin=None):
+                    h = {"Content-Type": "application/json", "Host": f"127.0.0.1:{port}"}
+                    if origin:
+                        h["Origin"] = origin
+                    return req("POST", "/api/login", h, json.dumps({"user": user, "password": pw}))
+
+                st, _, body = req("GET", "/m")
+                assert st == 401 and b"/api/login" in body and tok.encode() not in body
+                assert login("alice", "correct horse", origin="http://evil.example")[0] == 403
+                st, hd, _ = login("alice", "nope nope")
+                assert st == 401 and "Set-Cookie" not in hd
+                st, hd, _ = login("alice", "correct horse", origin=f"http://127.0.0.1:{port}")
+                ck = hd.get("Set-Cookie", "")
+                assert st == 200 and f"godgpt_t={tok}" in ck and "HttpOnly" in ck, (st, ck)
+                assert req("GET", "/api/state", {"Cookie": f"godgpt_t={tok}"})[0] == 200
+                assert req("GET", "/api/state")[0] == 401
+                for _ in range(5):
+                    login("alice", "guess guess")
+                st, _, body = login("alice", "correct horse")
+                assert st == 429, (st, body)   # even the right one waits now
+                st, hd, _ = req("POST", "/api/logout", {"Cookie": f"godgpt_t={tok}",
+                                                         "Content-Type": "application/json"}, b"{}")
+                assert st == 200 and "Max-Age=0" in hd.get("Set-Cookie", "")
+            finally:
+                serve.ThreadingHTTPServer = _T
+                serve.is_loopback = real_lb
+                _sc.set_serve_port(0)
+                if "srv" in captured:
+                    captured["srv"].shutdown()
+                    captured["srv"].server_close()
+    finally:
+        try:
+            lf.unlink()
+        except OSError:
+            pass
+
+
+@check
+def remote_gate_live():
+    """A server bound beyond loopback: every request from another machine
+    needs the token (reads too — /api/config holds the API key); /m?t= trades
+    a good token for an HttpOnly cookie; the phone page's own origin may POST
+    only together with the token. 'Another machine' is simulated by making
+    is_loopback say no for every client."""
+    import http.client as _hc
+    import threading
+    from . import serve
+    from . import serve_cmds as _sc
+    from http.server import ThreadingHTTPServer as _T
+    captured = {}
+
+    class Cap(_T):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            captured["srv"] = self
+
+    real_lb = serve.is_loopback
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        serve.ThreadingHTTPServer = Cap
+        serve.is_loopback = lambda addr: False
+        serving = False
+        try:
+            th = threading.Thread(target=serve.run_server,
+                                  args=(ctx, "127.0.0.1", 0), daemon=True)
+            th.start()
+            t0 = time.time()
+            while "srv" not in captured and time.time() - t0 < 10:
+                time.sleep(0.05)
+            assert "srv" in captured, "run_server never bound a socket"
+            port = captured["srv"].server_port
+            tok = _sc.remote_token(create=False)
+            assert tok, "a non-loopback server must have made a token"
+
+            def req(method, path, headers=None, body=None):
+                c = _hc.HTTPConnection("127.0.0.1", port, timeout=10)
+                try:
+                    c.request(method, path, body=body, headers=headers or {})
+                    r = c.getresponse()
+                    return r.status, dict(r.getheaders()), r.read()
+                finally:
+                    c.close()
+
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                try:
+                    if req("GET", "/health", {"Authorization": "Bearer " + tok})[0] == 200:
+                        serving = True
+                        break
+                except OSError:
+                    time.sleep(0.1)
+            assert serving, "server did not come up"
+            assert req("GET", "/health")[0] == 401
+            assert req("GET", "/api/config")[0] == 401, "the API key must not leak"
+            st, hd, body = req("GET", "/m")
+            assert st == 401 and b"token" in body and tok.encode() not in body
+            st, hd, _ = req("GET", "/m?t=wrong")
+            assert st == 401 and "Set-Cookie" not in hd, (st, hd)
+            st, hd, _ = req("GET", "/m?t=" + tok)
+            assert st == 303 and hd.get("Location") == "/m", hd
+            ck = hd.get("Set-Cookie", "")
+            assert ck.startswith("godgpt_t=" + tok) and "HttpOnly" in ck and "SameSite=Strict" in ck
+            cookie = {"Cookie": "godgpt_t=" + tok}
+            st, hd, body = req("GET", "/m", cookie)
+            assert st == 200 and b"<title>GodGPT</title>" in body
+            assert "frame-ancestors 'none'" in hd.get("Content-Security-Policy", "")
+            assert req("GET", "/api/state", cookie)[0] == 200
+            assert req("GET", "/api/state", {"Cookie": "godgpt_t=nope"})[0] == 401
+            # the page's own origin: allowed WITH the token, refused without
+            body = json.dumps({"id": "nope"})
+            page = {"Host": f"pc.tail:{port}", "Origin": f"http://pc.tail:{port}",
+                    "Content-Type": "application/json"}
+            assert req("POST", "/api/chat/close", {**page, **cookie}, body)[0] == 404
+            assert req("POST", "/api/chat/close", page, body)[0] == 401
+            evil = {**page, **cookie, "Origin": "https://evil.example"}
+            assert req("POST", "/api/chat/close", evil, body)[0] == 403
+        finally:
+            serve.ThreadingHTTPServer = _T
+            serve.is_loopback = real_lb
+            _sc.set_serve_port(0)
+            srv = captured.get("srv")
+            if srv is not None:
+                if serving:
+                    srv.shutdown()
+                srv.server_close()
+
+
+@check
+def fork_session_truncates():
+    """roadmap #6: fork_session copies a session file into a new chat's
+    file, truncated to the first N REAL user turns (injected user messages
+    like steers/system notes do not open a turn)."""
+    import json
+    from pathlib import Path
+    from .serve import fork_session
+
+    with tempfile.TemporaryDirectory() as td:
+        gd = Path(td) / ".godgpt"
+        gd.mkdir()
+        lines = [
+            {"role": "user", "content": "first ask"},
+            {"role": "assistant", "content": "first answer"},
+            {"role": "user", "content": "(system) unattended nudge"},   # injected
+            {"role": "user", "content": "second ask"},
+            {"role": "assistant", "content": "second answer"},
+        ]
+        (gd / "session.jsonl").write_text(
+            "\n".join(json.dumps(m) for m in lines) + "\n", encoding="utf-8")
+        # full copy
+        ok, n, err = fork_session(td, "main", "p111")
+        assert ok and n == 5, (ok, n, err)
+        got = (gd / "session-p111.jsonl").read_text(encoding="utf-8")
+        assert "second ask" in got
+        # truncate to the first user turn: injected msg rides along, the
+        # second REAL ask and everything after it is gone
+        ok, n, err = fork_session(td, "main", "p222", upto=1)
+        assert ok and n == 3, (ok, n, err)
+        got = (gd / "session-p222.jsonl").read_text(encoding="utf-8")
+        assert "first answer" in got and "unattended nudge" in got
+        assert "second ask" not in got and "second answer" not in got
+        # source untouched
+        assert len((gd / "session.jsonl").read_text(encoding="utf-8").splitlines()) == 5
+        # missing source -> clean error, no file
+        ok, n, err = fork_session(td, "nosuch", "p333")
+        assert not ok and "no persisted" in err
+        assert not (gd / "session-p333.jsonl").exists()
+
+
+@check
+def reviewer_role_chat():
+    """roadmap #8: a chat created with role=reviewer must build an agent
+    whose system prompt carries the reviewer persona and whose tool kit is
+    read-only (no write_file/edit_file/run_command, no task) — an
+    independent context that can audit a diff but never touch the workspace."""
+    from .agent import Ctx
+    from .serve import ensure_agent
+
+    class U:
+        def __getattr__(self, n):
+            return lambda *a, **k: None
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg()
+        cfg.root = td
+        ctx = Ctx(cfg, __import__("pathlib").Path(td), U(), safety="ask")
+        ctx.chat_role = "reviewer"
+        a = ensure_agent(ctx, {})
+        names = {t.name for t in a.tools}
+        assert "read_file" in names and "search_text" in names, names
+        assert not (names & {"write_file", "edit_file", "run_command", "task"}), names
+        assert "ROLE: reviewer" in a.system, a.system[:200]
+        # a plain chat still gets the full kit
+        ctx2 = Ctx(cfg, __import__("pathlib").Path(td), U(), safety="ask")
+        b = ensure_agent(ctx2, {})
+        assert "edit_file" in {t.name for t in b.tools}
+
+
+@check
+def http_error_message_unwrapped():
+    """An OpenAI-style error body {"error":{"message":...}} must surface as
+    that message in ProviderError — the error line is a primary UX surface
+    and must read like a person, not a JSON dump."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n:
+                self.rfile.read(n)
+            raw = json.dumps({"error": {"message": "model 'x' not found"}}).encode()
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        cfg = make_cfg()
+        ep = Endpoint(provider="openai",
+                      base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+                      model="x", tool_mode="prompt", api_key="none")
+        try:
+            llm.OpenAIProvider(ep, cfg).chat([{"role": "user", "content": "x"}])
+            raise AssertionError("expected ProviderError")
+        except llm.ProviderError as e:
+            msg = str(e)
+            assert "model 'x' not found" in msg, msg
+            assert '"error"' not in msg, msg   # no JSON shell left
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@check
+def openai_provider_nonstream_body():
+    """A server that ignores stream:true and answers with ONE normal
+    {choices:[{message:{content,tool_calls}}]} JSON body must still parse:
+    reading only 'delta' used to yield an empty reply and the agent showed
+    '(no response)' — the channel-forgiveness rule applies to the response
+    transport too."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    body = json.dumps({"choices": [{"message": {
+        "role": "assistant", "content": "hi ",
+        "tool_calls": [{"id": "t1", "function": {
+            "name": "read_file",
+            "arguments": json.dumps({"path": "a.txt"})}}]}}],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 2}})
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n:
+                self.rfile.read(n)   # drain the request body
+            raw = body.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        cfg = make_cfg()
+        ep = Endpoint(provider="openai",
+                      base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+                      model="m", tool_mode="native", api_key="none")
+        r = llm.OpenAIProvider(ep, cfg).chat([{"role": "user", "content": "x"}],
+                                             tools=())
+        assert r.text == "hi ", repr(r.text)
+        assert len(r.tool_calls) == 1 and r.tool_calls[0].name == "read_file", r.tool_calls
+        assert r.tool_calls[0].args == {"path": "a.txt"}, r.tool_calls[0].args
+        assert r.prompt_tokens == 5, r.prompt_tokens
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@check
+def llama_prompt_progress():
+    """llama-server prompt processing %: return_progress is sent only to a
+    URL that has answered with llama 'timings' (other servers may reject the
+    field); its prompt_progress chunks reach chat(on_progress=...); the
+    serve UI turns them into the 'prompt_progress' SSE event."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from .config import Endpoint
+    seen = []
+    chunks = [
+        {"prompt_progress": {"total": 100, "cache": 10, "processed": 50, "time_ms": 40}},
+        {"prompt_progress": {"total": 100, "cache": 10, "processed": 100, "time_ms": 80}},
+        {"choices": [{"delta": {"content": "ok"}}]},
+        {"choices": [], "timings": {"prompt_n": 90, "prompt_ms": 80, "predicted_n": 1, "predicted_ms": 5}},
+    ]
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            seen.append(json.loads(self.rfile.read(n) or b"{}"))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for c in chunks:
+                self.wfile.write(("data: " + json.dumps(c) + "\n\n").encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        ep = Endpoint(provider="openai", base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+                      model="m", tool_mode="native", api_key="none")
+        prov = llm.OpenAIProvider(ep, make_cfg())
+        assert getattr(prov, "supports_progress", False)
+        got = []
+        r = prov.chat([{"role": "user", "content": "x"}], on_progress=got.append)
+        assert r.text == "ok", r.text
+        assert "return_progress" not in seen[0], "first call: not known to be llama-server yet"
+        assert got == [{"total": 100, "cache": 10, "processed": 50, "time_ms": 40},
+                       {"total": 100, "cache": 10, "processed": 100, "time_ms": 80}], got
+        prov.chat([{"role": "user", "content": "x"}])   # no callback: must not fail
+        assert seen[1].get("return_progress") is True, "llama-server seen: ask for progress"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        llm._LLAMA_URLS.discard(f"http://127.0.0.1:{srv.server_port}/v1/chat/completions")
+    ui = serve.ServeUI.__new__(serve.ServeUI)
+    out = []
+    ui._broadcast = lambda name, data: out.append((name, data))
+    ui.prompt_progress({"total": "7", "cache": 1, "processed": 3, "time_ms": None, "x": 9})
+    assert out == [("prompt_progress", {"total": 7, "cache": 1, "processed": 3, "time_ms": 0})], out
+
+
+@check
+def estimated_prompt_progress():
+    """OpenAI-compatible servers without llama prompt_progress (vLLM behind a
+    proxy): the first call measures the endpoint's prefill speed and emits
+    nothing; later calls get ESTIMATED progress (same dict shape + estimated)
+    only while waiting for the first chunk; llama-server URLs keep the real
+    path; a raising on_progress never kills the request."""
+    import time as _t
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from .config import Endpoint
+    seen, delay = [], [0.5]
+    chunks = [{"choices": [{"delta": {"content": "ok"}}]},
+              {"choices": [], "usage": {"prompt_tokens": 1000, "completion_tokens": 1}}]
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            seen.append(json.loads(self.rfile.read(n) or b"{}"))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.flush()
+            _t.sleep(delay[0])          # prefill: headers sent, no bytes yet
+            for c in chunks:
+                self.wfile.write(("data: " + json.dumps(c) + "\n\n").encode())
+                self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_port}/v1/chat/completions"
+    tick, llm._EST_TICK = llm._EST_TICK, 0.1
+    try:
+        ep = Endpoint(provider="openai", base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+                      model="m", tool_mode="native", api_key="none")
+        prov = llm.OpenAIProvider(ep, make_cfg())
+        assert getattr(prov, "supports_progress", False)
+        msgs = [{"role": "user", "content": "x" * 1600}]
+        ev = []
+        r = prov.chat(msgs, on_progress=lambda p: ev.append(("p", p)))
+        assert r.text == "ok" and ev == [], ("first call: nothing measured yet", ev)
+        assert (url, "m") in llm._PREFILL, llm._PREFILL
+        delay[0] = 0.6
+        r = prov.chat(msgs, on_delta=lambda t: ev.append(("d", t)),
+                      on_progress=lambda p: ev.append(("p", p)), interrupt=threading.Event())
+        _t.sleep(0.35)                  # a late timer tick would land here
+        kinds = [k for k, _ in ev]
+        assert r.text == "ok" and "d" in kinds and "p" in kinds, ev
+        assert "p" not in kinds[kinds.index("d"):], f"progress after the first token: {ev}"
+        ps = [p for k, p in ev if k == "p"]
+        for p in ps:
+            assert p.get("estimated") is True, p
+            assert {"total", "cache", "processed", "time_ms"} <= set(p), p
+            assert 0 < p["processed"] < p["total"], p
+        assert [p["processed"] for p in ps] == sorted(p["processed"] for p in ps), ps
+        assert "return_progress" not in seen[1], "not llama-server: never ask for it"
+
+        def boom(p):
+            raise RuntimeError("ui gone")
+        delay[0] = 0.3
+        assert prov.chat(msgs, on_progress=boom).text == "ok"
+        llm._LLAMA_URLS.add(url)        # llama-server: real prompt_progress only
+        ev.clear()
+        prov.chat(msgs, on_progress=lambda p: ev.append(("p", p)))
+        assert ev == [], ev
+        assert seen[-1].get("return_progress") is True
+    finally:
+        llm._EST_TICK = tick
+        srv.shutdown()
+        srv.server_close()
+        llm._LLAMA_URLS.discard(url)
+        with llm._PREFILL_LOCK:
+            llm._PREFILL.pop((url, "m"), None)
+
+
+@check
+def no_vision_server_drops_images():
+    """A server that refuses image input (llama-server without mmproj) must
+    not kill the chat: the call is retried once with the images sent as a
+    text note, that server is remembered (later calls never send images,
+    read_image tells the model it cannot see), and other errors still raise."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from .config import Endpoint
+    seen = []
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}")
+            seen.append(body)
+            if "image_url" in json.dumps(body):
+                msg = json.dumps({"error": {"code": 500, "message": "image input is not supported - "
+                                            "hint: if this is unexpected, you may need to provide the mmproj"}})
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(msg.encode())
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(("data: " + json.dumps({"choices": [{"delta": {"content": "ok"}}]})
+                              + "\n\n").encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_port}/v1"
+    try:
+        ep = Endpoint(provider="openai", base_url=base, model="m", tool_mode="native",
+                      api_key="none", vision=True)
+        prov = llm.OpenAIProvider(ep, make_cfg())
+        img = [{"role": "user", "content": [{"type": "text", "text": "look"},
+                                            {"type": "image", "data_url": "data:image/png;base64,AAAA"}]}]
+        r = prov.chat(img)
+        assert r.text == "ok" and r.vision_off is True, (r.text, getattr(r, "vision_off", None))
+        assert len(seen) == 2 and "image_url" not in json.dumps(seen[1]), seen
+        assert llm._IMAGE_NOTE in json.dumps(seen[1], ensure_ascii=False), seen[1]
+        assert base in llm.NO_VISION
+        r = prov.chat(img)        # remembered: straight to the text note, one request
+        assert r.text == "ok" and r.vision_off is False and len(seen) == 3
+        cfg = make_cfg()
+        cfg.endpoint.base_url, cfg.endpoint.vision = base, True
+        from .agent import Ctx
+        assert Ctx(cfg, ".", None).vision is False, "read_image must say the model cannot see"
+        llm.NO_VISION.discard(base)
+        assert Ctx(cfg, ".", None).vision is True
+        # an unrelated 500 with no images is not retried
+        assert not llm._has_images({"messages": [{"role": "user", "content": "x"}]})
+        assert llm._has_images({"messages": [{"role": "user", "content": "x", "images": ["b64"]}]})
+        out = llm._strip_images([{"role": "user", "content": "hi", "images": ["b64"]}])
+        assert out == [{"role": "user", "content": "hi\n" + llm._IMAGE_NOTE}], out
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        llm.NO_VISION.discard(base)
+
+
+@check
+def sessions_list_and_reopen():
+    """History panel contract: the live session plus archives, titled by the
+    user's first words; reopening archives the current one (nothing lost)
+    and refuses names that are not archives."""
+    from .agent import (persist_msgs, load_msgs, archive_session, list_sessions,
+                        open_session, history_view)
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg()
+        cfg.root = td
+        assert list_sessions(cfg) == []
+        a = [{"role": "user", "content": "[Project knowledge — x]\n- a.py:1-2: y\n\nfix the login bug"},
+             {"role": "assistant", "content": "done"}]
+        persist_msgs(cfg, a)
+        first = archive_session(cfg)
+        assert first and not load_msgs(cfg)
+        b = [{"role": "user", "content": [{"type": "text", "text": "add dark mode"}]},
+             {"role": "assistant", "content": "ok"}]
+        persist_msgs(cfg, b)
+        rows = list_sessions(cfg)
+        assert [r["current"] for r in rows] == [True, False], rows
+        assert rows[0]["title"] == "add dark mode", rows[0]
+        assert rows[1]["title"] == "fix the login bug", rows[1]
+        assert rows[1]["messages"] == 2, rows[1]
+        prev, n = history_view(cfg, name=rows[1]["name"])
+        assert n == 2 and prev[0]["role"] == "user", prev
+        msgs, archived = open_session(cfg, rows[1]["name"])
+        assert msgs == a and archived, (msgs, archived)
+        rows2 = list_sessions(cfg)
+        assert rows2[0]["current"] and rows2[0]["title"] == "fix the login bug", rows2
+        assert any(r["title"] == "add dark mode" and not r["current"] for r in rows2), rows2
+        for bad in ("../session.jsonl", "session.jsonl", "memory.json", ""):
+            try:
+                open_session(cfg, bad)
+            except ValueError:
+                continue
+            raise AssertionError(f"open_session accepted {bad!r}")
+
+
+@check
+def hydrate_resets_prompt_size():
+    """New session / reopen hydrate the live agent: the previous reply's
+    prompt size must not make an emptied agent look full."""
+    with tempfile.TemporaryDirectory() as td:
+        a = Agent(new_ctx(td))
+        a._last_prompt_tokens = 90_000
+        a.hydrate([])
+        assert a._last_prompt_tokens == 0 and a.est_tokens() == 0
+
+
+@check
+def compact_thrash_guard():
+    """Auto-compaction must not fire every step. Real prompt_tokens include the
+    system prompt + tool schemas, which compaction cannot shrink: a big
+    overhead over a tiny history is NOT over budget. A compaction that barely
+    shrank history blocks further AUTO compaction until history grows 25%;
+    manual _compact() (/compact) is never gated."""
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        summ = FakeProvider(text="tiny summary")
+        ctx.provider_override["summarizer"] = summ
+        a = Agent(ctx)
+        budget = int(ctx.cfg.endpoint_for(a.role).context * ctx.cfg.compact_ratio)
+        a.msgs = [{"role": "user", "content": "the request"}]
+        for i in range(6):
+            a.msgs.append({"role": "user", "content": f"note {i}"})
+            a.msgs.append({"role": "assistant", "content": f"ok {i}"})
+        a._recount()
+        assert a.est_tokens() < budget // 10, (a.est_tokens(), budget)
+        # the last reply measured a prompt 2x the budget: that is overhead
+        # (what the provider-call site records), not history
+        a._last_prompt_tokens = budget * 2
+        a._sys_overhead = max(0, a._last_prompt_tokens - a.est_tokens())
+        a._maybe_compact()
+        assert summ.calls == 0 and len(a.msgs) == 13, (summ.calls, len(a.msgs))
+        # ineffective compaction: one huge user msg dominates the kept tail,
+        # so summarizing the small middle shrinks history by <10%
+        a._last_prompt_tokens = a._sys_overhead = 0
+        a.msgs.append({"role": "user", "content": "x" * int(budget * 1.2 * 3.5)})
+        for i in range(4):
+            a.msgs.append({"role": "assistant", "content": f"done {i}"})
+            a.msgs.append({"role": "user", "content": f"more {i}"})
+        a._recount()
+        notes = lambda: sum(1 for e in ctx.ui.events if e[0] == "note")
+        a._maybe_compact()
+        assert summ.calls == 1, summ.calls
+        assert a._compact_ineffective, (a._compact_est_at, a.est_tokens())
+        assert any(e[0] == "note" and "history ~" in str(e[1]) for e in ctx.ui.events), ctx.ui.events
+        n0, m0 = notes(), list(a.msgs)
+        assert len(a.msgs) >= 8 and a.est_tokens() > budget, (len(a.msgs), a.est_tokens())
+        a._maybe_compact()      # still over budget, but the guard holds: no call, no note
+        assert summ.calls == 1 and a.msgs == m0 and notes() == n0, (summ.calls, notes(), n0)
+        assert a._compact() is True and summ.calls == 2, "manual /compact must bypass the guard"
+        # growth >= 25% past the last compaction releases the auto guard
+        a._compact_ineffective = True
+        a._compact_est_at = a.est_tokens()
+        a.msgs.append({"role": "assistant", "content": "y" * int(a.est_tokens() * 0.3 * 3.5)})
+        a.msgs.append({"role": "user", "content": "go on"})
+        a._recount()
+        a._maybe_compact()
+        assert summ.calls == 3, summ.calls
+
+
+@check
+def compact_hard_guard_and_persist():
+    """Prompt at/over the real window must compact even when the thrash
+    guard holds (provider 400s otherwise), must announce itself, and must
+    persist: /compact has no run loop, so without this the session file
+    stays fat and a reload restores the full history (dead-looking button)."""
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        summ = FakeProvider(text="tiny summary")
+        ctx.provider_override["summarizer"] = summ
+        a = Agent(ctx)
+        window = int(ctx.cfg.endpoint_for(a.role).context)
+        # huge assistant turn in the MIDDLE (a user turn would become the
+        # tail boundary and never be summarized), small tail after it
+        a.msgs = [{"role": "user", "content": "the request"},
+                  {"role": "user", "content": "start"},
+                  {"role": "assistant", "content": "x" * int(window * 1.1 * 3.5)},
+                  {"role": "user", "content": "go on"}]
+        for i in range(4):
+            a.msgs.append({"role": "assistant", "content": f"ok {i}"})
+            a.msgs.append({"role": "user", "content": f"more {i}"})
+        a._recount()
+        a._persist()
+        assert a.est_tokens() >= window, a.est_tokens()
+        # thrash guard would hold (zero growth since last compaction): the
+        # hard pre-send guard must bypass it
+        a._compact_ineffective = True
+        a._compact_est_at = a.est_tokens()
+        a._maybe_compact()
+        assert summ.calls == 1, summ.calls
+        assert a.est_tokens() < window, a.est_tokens()
+        assert any(e[0] == "info" and "compacting" in str(e[1]) for e in ctx.ui.events), \
+            "compaction must announce itself"
+        # the compaction reached the session file, not just memory
+        from .agent import load_msgs
+        saved = load_msgs(ctx)
+        assert len(saved) == len(a.msgs), (len(saved), len(a.msgs))
+
+
+@check
+def midstream_drop_retries_once_silently():
+    """A mid-stream ProviderError with .partial must NOT be pushed into history
+    and end the turn: the agent allows ONE silent retry (on_delta=None — the
+    partial bubble is never re-streamed into). A second drop gives up and only
+    then pushes the partial + reports the error."""
+    class DropThenOk:
+        native = True
+        def __init__(self):
+            self.calls = 0
+        def chat(self, msgs, tools=(), on_delta=None, interrupt=None,
+                 temperature=None, on_reasoning=None):
+            self.calls += 1
+            if self.calls == 1:
+                if on_delta:
+                    on_delta("half an answer")
+                e = llm.ProviderError("dropped mid-stream")
+                e.partial = "half an answer"
+                e.transient = True
+                raise e
+            return Reply(text="FULL ANSWER", prompt_tokens=0, completion_tokens=0)
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        prov = DropThenOk()
+        ctx.provider_override = {"default": prov}
+        a = Agent(ctx)
+        out = a.run("hello")
+        assert out == "FULL ANSWER", out
+        # initial call + ONE silent retry — never a loop
+        assert prov.calls == 2, prov.calls
+        assert not any("[stream interrupted]" in str(m.get("content", "")) for m in a.msgs), a.msgs
+
+    class AlwaysDrop(DropThenOk):
+        def chat(self, msgs, tools=(), on_delta=None, interrupt=None,
+                 temperature=None, on_reasoning=None):
+            self.calls += 1
+            if on_delta:
+                on_delta("half an answer")
+            e = llm.ProviderError("still down")
+            e.partial = "half an answer"
+            e.transient = True
+            raise e
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        prov = AlwaysDrop()
+        ctx.provider_override = {"default": prov}
+        a = Agent(ctx)
+        out = a.run("hello")
+        assert out.startswith("[provider error]"), out
+        # initial call + exactly ONE silent retry — never a loop
+        assert prov.calls == 2, f"initial + one silent retry, never a loop: {prov.calls}"
+        assert any("[stream interrupted]" in str(m.get("content", "")) for m in a.msgs), a.msgs
+
+
+@check
+def compact_midrun_via_pre_step():
+    """/compact during a busy run: the HTTP thread parks a request, the WORKER
+    folds the history at the next step boundary (agent.pre_step) — never from
+    the HTTP thread. Covers the shared run_compact() answer text, the quiet
+    slash path through it, and the mid-run fulfilment exactly as serve wires
+    it (compact_req Event + closure installed on agent.pre_step)."""
+    import threading as _th
+    from .llm import ToolCall
+    from .serve_cmds import run_compact, _slash_command
+
+    class StepProvider(FakeProvider):
+        """Step 1: a tool call keeps the loop alive (and gives the test a
+        moment to park the request from 'another thread'). Step 2+: final."""
+
+        def __init__(self, on_first):
+            super().__init__("ALL DONE")
+            self.on_first = on_first
+
+        def chat(self, msgs, tools=(), **kw):
+            self.calls += 1
+            if self.calls == 1:
+                self.on_first()
+                return Reply(text="working", tool_calls=[ToolCall("c1", "list_dir", {})],
+                             prompt_tokens=1, completion_tokens=1)
+            return Reply(text="ALL DONE", prompt_tokens=1, completion_tokens=1)
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        summ = FakeProvider(text="tiny summary")
+        ctx.provider_override["summarizer"] = summ
+
+        # --- quiet path: /compact through the shared helper (slash command) ---
+        ctx2 = new_ctx(td + "/q", safety="yolo")
+        ctx2.provider_override["summarizer"] = summ
+        a2 = Agent(ctx2)
+        a2.msgs = [{"role": "user", "content": "the request"}]
+        for i in range(8):
+            a2.msgs.append({"role": "assistant", "content": f"step {i}: " + "y" * 400})
+            a2.msgs.append({"role": "user", "content": f"more {i}"})
+        a2._recount()
+        state2 = {"agent": a2, "opts": None, "steer": None}
+        ans, _ = _slash_command(ctx2, state2, "/compact")
+        assert ans.startswith("compacted:"), ans
+        assert summ.calls == 1, summ.calls
+
+        # --- mid-run path: request parked WHILE the run holds the slot ---
+        a = Agent(ctx)
+        a.msgs = [{"role": "user", "content": "the request"}]
+        for i in range(8):
+            a.msgs.append({"role": "assistant", "content": f"step {i}: " + "y" * 400})
+            a.msgs.append({"role": "user", "content": f"more {i}"})
+        a._recount()
+        n_before = len(a.msgs)
+        # exactly what serve's worker_loop installs (serve.py _fulfil_compact)
+        compact_req = _th.Event()
+
+        folded: list = []
+        def _fulfil(_a=a):
+            if not compact_req.is_set():
+                return
+            compact_req.clear()
+            ctx.ui.note(run_compact(_a))
+            folded.append(len(_a.msgs))   # the history AT the fold moment
+        a.pre_step = _fulfil
+
+        def _park():
+            compact_req.set()      # the HTTP thread's whole job (serve.py 409-branch)
+        prov = StepProvider(_park)
+        ctx.provider_override["default"] = prov
+        out = a.run("go on")
+        assert out == "ALL DONE", out
+        assert summ.calls == 2, f"mid-run compact must reach the summarizer: {summ.calls}"
+        assert folded and folded[0] < n_before, (folded, n_before)
+        assert not compact_req.is_set(), "fulfilled request must be cleared"
+        assert any("compacted:" in str(e) for e in
+                   [x[1] for x in ctx.ui.events if x[0] == "note"]), ctx.ui.events
+        # the fold happened DURING the run: the second provider call already
+        # saw the summary, not the full history
+        assert any("[Summary of steps" in str(m.get("content")) for m in a.msgs), a.msgs
+        # a second parked request with nothing to fold: answer, never raise
+        compact_req.set()
+        a.run("and again")
+        assert any("nothing to compact" in str(e) or "compacted:" in str(e)
+                   for e in [x[1] for x in ctx.ui.events if x[0] == "note"])
+        # the hook never kills the run when it explodes
+        def _boom():
+            raise RuntimeError("hook bug")
+        a.pre_step = _boom
+        assert a.run("still alive") == "ALL DONE"
+
+@check
+def compact_hard_fail_latch():
+    """A hard compaction that cannot fit the window (oversized tail) must not
+    re-run the summarizer every step: after 2 consecutive hard failures the
+    latch stops attempting hard compaction for the run (noted once)."""
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        summ = FakeProvider(text="tiny summary")
+        ctx.provider_override["summarizer"] = summ
+        a = Agent(ctx)
+        window = int(ctx.cfg.endpoint_for(a.role).context)
+        # one oversized USER message at the tail: it becomes the tail boundary,
+        # so no summarization can ever bring the history under the window
+        a.msgs = [{"role": "user", "content": "the request"},
+                  {"role": "user", "content": "start"}]
+        for i in range(3):
+            a.msgs.append({"role": "assistant", "content": f"ok {i}"})
+            a.msgs.append({"role": "user", "content": f"more {i}"})
+        a.msgs.append({"role": "user", "content": "x" * int(window * 1.2 * 3.5)})
+        a._recount()
+        # the hard pre-send guard must fire: history + overhead >= window
+        a._sys_overhead = max(0, a.est_tokens() - window // 2)
+        assert a.est_tokens() + a._sys_overhead >= window, a.est_tokens()
+        a._maybe_compact()
+        assert summ.calls == 1, summ.calls
+        assert a._hard_fail == 1, a._hard_fail
+        assert a.est_tokens() >= window, a.est_tokens()
+        # keep the run going: more turns push the history back over the line
+        # (the oversized message stays inside the tail window, so the middle
+        # that gets summarized can never bring the history under the window)
+        for i in range(4):
+            a.msgs.append({"role": "assistant", "content": f"done {i}"})
+            a.msgs.append({"role": "user", "content": f"more {i}"})
+        a._recount()
+        assert len(a.msgs) >= 8 and a.est_tokens() >= window
+        a._maybe_compact()
+        assert summ.calls == 2, summ.calls
+        assert a._hard_fail == 2, a._hard_fail
+        assert a.est_tokens() >= window, a.est_tokens()
+        # after the latch trips, further _maybe_compact calls must not reach
+        # the summarizer again, and the give-up note fires exactly once
+        # (the compaction's own "context compacted" note is excluded)
+        for i in range(2):
+            a.msgs.append({"role": "assistant", "content": f"even more {i}"})
+            a.msgs.append({"role": "user", "content": f"still going {i}"})
+        a._recount()
+        gives_up = lambda: sum(1 for e in ctx.ui.events
+                               if e[0] == "note" and "stopping compaction" in str(e[1]))
+        a._maybe_compact()
+        a._maybe_compact()
+        assert summ.calls == 2, f"latch must stop hard compaction: {summ.calls}"
+        assert gives_up() == 1, f"the give-up note fires exactly once: {gives_up()}"
+
+
+@check
+def chat_tool_hook():
+    """chat tool: registered, refuses outside a server, forwards action+args to ctx.chat_api."""
+    from types import SimpleNamespace
+    from .tools import default_registry
+    t = default_registry().get('chat')
+    assert t is not None and t.level == 'write', t
+    assert t.fn({'action': 'list'}, SimpleNamespace()).startswith('ERROR')
+    seen = []
+    ctx = SimpleNamespace(chat_api=lambda op, a: seen.append((op, a)) or 'ok')
+    assert t.fn({'action': 'SEND', 'chat': 'p1', 'text': 'hi'}, ctx) == 'ok'
+    assert seen[0][0] == 'send' and seen[0][1]['chat'] == 'p1', seen
+    assert t.fn({}, ctx) == 'ok' and seen[1][0] == 'list', seen
+
+
+@check
+def chat_api_history_wait_new():
+    """chat tool v2: history tail, blocking wait (timeout + Stop escape),
+    tool-created side chats, and the MAX_CHATS cap on the tool path."""
+    import threading
+    from . import serve
+    from .llm import Reply
+    from http.server import ThreadingHTTPServer as _T
+    servers = []
+
+    class Cap(_T):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            servers.append(self)
+
+    class Slow(FakeProvider):
+        def chat(self, msgs, tools=(), **kw):
+            time.sleep(0.6)
+            self.calls += 1
+            return Reply(text='SIDE REPLY', prompt_tokens=1, completion_tokens=1)
+
+    prov = Slow()
+    real_build, real_server = llm.build_provider, serve.ThreadingHTTPServer
+    serve.ThreadingHTTPServer = Cap
+    llm.build_provider = lambda ep, cfg=None, **k: prov
+    try:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            ctx = new_ctx(td)
+            threading.Thread(target=lambda: serve.run_server(
+                ctx, "127.0.0.1", 0), daemon=True).start()
+            t0 = time.time()
+            while not servers and time.time() - t0 < 10:
+                time.sleep(0.05)
+            assert servers, "server never started"
+            reg, api = ctx.chat_registry, ctx.chat_api
+            assert 'main (this chat) [idle]' in api('list', {}), api('list', {})
+            # new: a side chat, idle and empty; history of nothing says so
+            out = api('new', {})
+            assert out.startswith('created chat ') and 'idle' in out, out
+            cid = out.split()[2].rstrip(';')
+            assert cid in reg and 'no messages yet' in api('history', {'chat': cid})
+            # send -> wait blocks for the run and hands back its reply
+            assert api('send', {'chat': cid, 'text': 'do the thing'}).startswith('sent')
+            out = api('wait', {'chat': cid, 'timeout': 20})
+            assert out.startswith('chat ' + cid + ' finished') and 'SIDE REPLY' in out, out
+            assert 'SIDE REPLY' in api('read', {'chat': cid})
+            h = api('history', {'chat': cid})
+            assert 'user:' in h and 'assistant: SIDE REPLY' in h, h
+            # waiting on an already-idle chat returns at once
+            t0 = time.time()
+            assert 'already idle' in api('wait', {'chat': cid})
+            assert time.time() - t0 < 0.5
+            # the timeout bites while the target still works
+            assert api('send', {'chat': cid, 'text': 'again'}).startswith('sent')
+            assert 'STILL BUSY' in api('wait', {'chat': cid, 'timeout': 0.05})
+            assert api('wait', {'chat': cid, 'timeout': 20}).startswith('chat ')
+            # a BUSY target queues the message instead of refusing it, and the
+            # wait spans the follow-up run that answers it
+            assert api('send', {'chat': cid, 'text': 'first'}).startswith('sent')
+            out = api('send', {'chat': cid, 'text': 'while busy'})
+            assert out.startswith('queued for chat ' + cid), out
+            out = api('wait', {'chat': cid, 'timeout': 20})
+            assert out.startswith('chat ' + cid + ' finished'), out
+            h = api('history', {'chat': cid, 'n': 20})
+            assert 'while busy' in h and "message from chat 'main'" in h, h
+            assert reg[cid]['inbox'] == [], reg[cid]['inbox']
+            # a message the user parked in MY inbox ends the wait at once
+            assert api('send', {'chat': cid, 'text': 'again'}).startswith('sent')
+            with reg['main']['inbox_lock']:
+                reg['main']['inbox'].append('user: wake up')
+            t0 = time.time()
+            out = api('wait', {'chat': cid, 'timeout': 30})
+            assert 'user messaged this chat' in out and 'wake up' in out, out
+            assert time.time() - t0 < 1.0, 'the wait must end on the inbox, not the timeout'
+            with reg['main']['inbox_lock']:
+                reg['main']['inbox'].clear()
+            assert api('wait', {'chat': cid, 'timeout': 20}).startswith('chat ')
+            # MY Stop releases the wait instead of parking it for minutes
+            assert api('send', {'chat': cid, 'text': 'once more'}).startswith('sent')
+            ctx.interrupt.set()
+            t0 = time.time()
+            out = api('wait', {'chat': cid, 'timeout': 30})
+            ctx.interrupt.clear()
+            assert 'stopped while waiting' in out and time.time() - t0 < 0.5, out
+            assert api('wait', {'chat': cid, 'timeout': 20}).startswith('chat ')
+            # new + text starts the side chat running immediately
+            out = api('new', {'text': 'go'})
+            assert out.startswith('created chat ') and 'running' in out, out
+            cid2 = out.split()[2].rstrip(';')
+            assert 'SIDE REPLY' in api('wait', {'chat': cid2, 'timeout': 20})
+            # guards: self-targeting, unknown chats, junk actions
+            assert 'this chat' in api('send', {'chat': 'main', 'text': 'x'})
+            assert 'this chat' in api('wait', {'chat': 'main'})
+            assert 'no such chat' in api('read', {'chat': 'nope'})
+            assert 'no such chat' in api('frobnicate', {})   # the chat is resolved first
+            assert 'unknown action' in api('frobnicate', {'chat': cid})
+            # the cap holds on the tool path too
+            for _ in range(12):
+                out = api('new', {})
+                if 'too many chats' in out:
+                    break
+            assert len(reg) == 8, len(reg)
+            assert 'too many chats' in api('new', {})
+    finally:
+        llm.build_provider, serve.ThreadingHTTPServer = real_build, real_server
+
+
+@check
+def per_tool_result_budget():
+    """tool_result_chars overrides max_result_chars per tool; bad values fall back."""
+    from .agent import _result_limit, _trunc
+    from .config import Config, _from_dict
+    cfg = Config()
+    assert _result_limit(cfg, "run_command") == 4000          # default map
+    assert _result_limit(cfg, "read_file") == 12000
+    assert _result_limit(cfg, "task") == 16000   # fan-out: 4 x 3000-char reports survive
+    assert _result_limit(cfg, "web_search") == cfg.max_result_chars
+    cfg2 = _from_dict(Config(), {"max_result_chars": 500,
+                                 "tool_result_chars": {"read_file": 900}})
+    assert _result_limit(cfg2, "read_file") == 900
+    assert _result_limit(cfg2, "run_command") == 500          # override falls back
+    cfg3 = Config()
+    cfg3.tool_result_chars = {"x": "not-a-number"}
+    assert _result_limit(cfg3, "x") == cfg3.max_result_chars
+    assert _trunc("abcdefghij", 6) != "abcdefghij"            # truncation still works
+
+
+@check
+def parallel_batch_stop_returns_fast():
+    """Stop during a parallel read batch: _exec_calls must stop waiting on
+    the batch (the serial path checks the interrupt per call) and answer
+    '[stopped by user]' for what has not finished, not block until every
+    straggler tool returns."""
+    from .tools import Tool
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        gate = threading.Event()
+
+        def slow(args, c):
+            gate.wait(10)          # straggler: only ends when the test lets go
+            return "late result"
+
+        ctx.registry.register(Tool("slow_read", "test straggler",
+                                   {"type": "object", "properties": {}},
+                                   slow, level="read"))
+        ag = Agent(ctx, tool_names=["slow_read"])
+        calls = [{"id": f"s{i}", "name": "slow_read", "args": {}}
+                 for i in range(4)]
+        ctx.interrupt.set()        # Stop pressed before the batch is waited on
+        t0 = time.monotonic()
+        out = ag._exec_calls(calls)
+        dt = time.monotonic() - t0
+        gate.set()                 # release the stragglers
+        assert dt < 3, f"stop did not unblock the batch ({dt:.1f}s)"
+        assert len(out) == 4
+        for c, result, ok in out:
+            assert result == "[stopped by user]" and ok is False, (c["id"], result, ok)
+        # happy path untouched: no interrupt -> real results come back
+        ctx2 = new_ctx(td, safety="yolo")
+        ctx2.registry.register(Tool("fast_read", "test",
+                                    {"type": "object", "properties": {}},
+                                    lambda a, c: "RESULT", level="read"))
+        ag2 = Agent(ctx2, tool_names=["fast_read"])
+        out2 = ag2._exec_calls([{"id": "f1", "name": "fast_read", "args": {}},
+                                {"id": "f2", "name": "fast_read", "args": {}}])
+        assert [r for _, r, _ in out2] == ["RESULT", "RESULT"], out2
+        assert all(ok for _, _, ok in out2)
+
+
+@check
+def audio_transcription_hook():
+    """media.transcribe_audio posts multipart to an OpenAI-compatible endpoint
+    (mock server), returns the text, and degrades to None when unconfigured."""
+    import json as _json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from . import media
+    from .config import Config
+
+    seen = {}
+
+    class H(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen["path"] = self.path
+            seen["ct"] = self.headers.get("Content-Type", "")
+            seen["auth"] = self.headers.get("Authorization", "")
+            seen["body"] = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            payload = _json.dumps({"text": "hello from whisper"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *a):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        cfg = Config()
+        assert media.transcribe_audio(b"RIFFfake", "a.wav", cfg) is None  # unconfigured
+        cfg.audio_transcription = {"base_url": f"http://127.0.0.1:{srv.server_address[1]}",
+                                   "api_key": "k", "model": "whisper-1"}
+        got = media.transcribe_audio(b"RIFFfake", "a.wav", cfg)
+        assert got == "hello from whisper", got
+        assert seen["path"] == "/v1/audio/transcriptions", seen["path"]
+        assert "multipart/form-data" in seen["ct"] and seen["auth"] == "Bearer k"
+        assert b"RIFFfake" in seen["body"] and b"whisper-1" in seen["body"]
+    finally:
+        srv.shutdown()
+
+
+@check
+def stt_transcribe_chain():
+    """stt.transcribe(): explicit audio_transcription endpoint wins, then the
+    local leg, and the groq leg (GROQ_URL monkeypatched to the mock) only runs
+    when stt {"groq": true} arms it; then (None, None, reason) when nothing is
+    configured — never an exception."""
+    import json as _json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from . import stt
+    from .config import Config
+
+    seen = []
+
+    class H(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append({"path": self.path,
+                         "ct": self.headers.get("Content-Type", ""),
+                         "auth": self.headers.get("Authorization", ""),
+                         "body": self.rfile.read(int(self.headers.get("Content-Length", 0)))})
+            payload = _json.dumps({"text": "ciao mondo"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *a):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    keep_env = os.environ.pop("GROQ_API_KEY", None)   # a real key must not hijack leg 2
+    keep_groq = stt.GROQ_URL
+    try:
+        # (i) the explicit endpoint is tried first, even with a groq key around
+        cfg = Config()
+        cfg.audio_transcription = {"base_url": f"http://127.0.0.1:{port}",
+                                   "api_key": "k", "model": "whisper-1"}
+        cfg.free_keys = {"groq": "gk"}
+        txt, backend, err = stt.transcribe(b"RIFFfake", "audio/wav", "v.wav", cfg)
+        assert (txt, backend, err) == ("ciao mondo", "endpoint", None), (txt, backend, err)
+        assert seen[-1]["auth"] == "Bearer k" and "multipart/form-data" in seen[-1]["ct"]
+        assert b"RIFFfake" in seen[-1]["body"]
+        # (i-b) a language pin reaches the endpoint as a multipart field
+        del seen[:]
+        txt, backend, err = stt.transcribe(b"RIFFfake", "audio/wav", "v.wav", cfg, lang="it")
+        assert (txt, backend) == ("ciao mondo", "endpoint"), (txt, backend, err)
+        assert b'name="language"' in seen[-1]["body"] and b"\r\nit\r\n" in seen[-1]["body"]
+        # (ii-a) a groq key alone never leaves the box: the server leg is off
+        del seen[:]
+        stt.GROQ_URL = f"http://127.0.0.1:{port}/v1/audio/transcriptions"
+        cfg = Config()
+        cfg.free_keys = {"groq": "gk"}
+        cfg.stt = {"enabled": False}    # no local model download inside a test
+        txt, backend, err = stt.transcribe(b"RIFFfake", "audio/webm", "v.webm", cfg)
+        assert txt is None and backend is None, (txt, backend, err)
+        assert not seen, "groq leg ran without stt.groq: %r" % (seen,)
+        # (ii-b) local wins over the server leg when both are available
+        del seen[:]
+        keep_local = stt._local
+        stt._local = lambda data, cfg, lang=None, context=None: ("ciao locale", None)
+        try:
+            cfg = Config()
+            cfg.free_keys = {"groq": "gk"}
+            cfg.stt = {"groq": True}
+            txt, backend, err = stt.transcribe(b"RIFFfake", "audio/webm", "v.webm", cfg)
+            assert (txt, backend, err) == ("ciao locale", "local", None), (txt, backend, err)
+            assert not seen, "server leg ran although local answered"
+        finally:
+            stt._local = keep_local
+        # (ii-b2) a silent slice is a success with no text, not a dead backend:
+        # an error here made the pages end the whole take at the first pause
+        keep_local = stt._local
+        stt._local = lambda data, cfg, lang=None, context=None: ("", None)
+        try:
+            for pick in (None, "local"):
+                got = stt.transcribe(b"RIFFfake", "audio/webm", "v.webm", Config(), prefer=pick)
+                assert got == ("", "local", None), (pick, got)
+        finally:
+            stt._local = keep_local
+        # (ii-c) armed + no local: real mime + filename + Bearer key reach the endpoint
+        del seen[:]
+        cfg = Config()
+        cfg.free_keys = {"groq": "gk"}
+        cfg.stt = {"enabled": False, "groq": True}
+        txt, backend, err = stt.transcribe(b"RIFFfake", "audio/webm", "voice.webm", cfg)
+        assert (txt, backend, err) == ("ciao mondo", "groq", None), (txt, backend, err)
+        assert seen[-1]["auth"] == "Bearer gk", seen[-1]["auth"]
+        assert b"whisper-large-v3-turbo" in seen[-1]["body"]
+        assert b"audio/webm" in seen[-1]["body"] and b"voice.webm" in seen[-1]["body"]
+        assert b'name="language"' not in seen[-1]["body"]   # auto: no field at all
+        # (ii-c2) the take's carry-over text reaches the cloud leg as "prompt"
+        del seen[:]
+        txt, backend, err = stt.transcribe(b"RIFFfake", "audio/webm", "v.webm", cfg,
+                                           context="so it comes as you see it")
+        assert (txt, backend) == ("ciao mondo", "groq"), (txt, backend, err)
+        assert b'name="prompt"' in seen[-1]["body"]
+        assert b"so it comes as you see it\r\n--" in seen[-1]["body"]
+        # (ii-d) groq leg honours the language pin too
+        del seen[:]
+        txt, backend, err = stt.transcribe(b"RIFFfake", "audio/webm", "v.webm", cfg, lang="en")
+        assert (txt, backend) == ("ciao mondo", "groq"), (txt, backend, err)
+        assert b'name="language"' in seen[-1]["body"] and b"\r\nen\r\n" in seen[-1]["body"]
+        # (ii-e) prefer="groq" routes the cloud leg FIRST even un-armed and
+        # while local is up (the dictation UI's engine pick is the consent)
+        del seen[:]
+        keep_local = stt._local
+        stt._local = lambda data, cfg, lang=None, context=None: ("ciao locale", None)
+        try:
+            cfg = Config()
+            cfg.free_keys = {"groq": "gk"}
+            cfg.stt = {"model": "base"}          # local up, groq NOT armed
+            txt, backend, err = stt.transcribe(b"RIFFfake", "audio/webm", "v.webm", cfg,
+                                               prefer="groq")
+            assert (txt, backend, err) == ("ciao mondo", "groq", None), (txt, backend, err)
+            assert seen, "prefer=groq did not call the endpoint"
+            # (ii-f) prefer="local" never touches the endpoint, armed or not
+            del seen[:]
+            cfg.stt = {"model": "base", "groq": True}
+            txt, backend, err = stt.transcribe(b"RIFFfake", "audio/webm", "v.webm", cfg,
+                                               prefer="local")
+            assert (txt, backend, err) == ("ciao locale", "local", None), (txt, backend, err)
+            assert not seen, "prefer=local hit the endpoint"
+            # (ii-g) prefer="groq" with no key falls back to local (deliver anyway)
+            del seen[:]
+            cfg.free_keys = {}
+            txt, backend, err = stt.transcribe(b"RIFFfake", "audio/webm", "v.webm", cfg,
+                                               prefer="groq")
+            assert (txt, backend, err) == ("ciao locale", "local", None), (txt, backend, err)
+            assert not seen
+        finally:
+            stt._local = keep_local
+        # (iii) nothing configured: a reason string, not an exception
+        cfg = Config()
+        cfg.stt = {"enabled": False}
+        txt, backend, err = stt.transcribe(b"RIFFfake", "audio/webm", "v.webm", cfg)
+        assert txt is None and backend is None, (txt, backend)
+        assert "no speech backend" in err, err
+    finally:
+        stt.GROQ_URL = keep_groq
+        if keep_env is not None:
+            os.environ["GROQ_API_KEY"] = keep_env
+        srv.shutdown()
+
+
+@check
+def stt_hallucination_scrub():
+    """Whisper's canned silence hallucinations ("Thank you.", "Thanks for
+    watching.", "Grazie!") are scrubbed from every leg: a slice that heard
+    nothing stays a silent slice instead of ending the take with a polite
+    word the user never spoke, while real sentences containing the phrase
+    survive."""
+    from . import stt
+    from .config import Config
+    sh = stt.strip_hallucination
+    assert sh("Thank you.") == "", sh("Thank you.")
+    assert sh("Thanks for watching!") == ""
+    assert sh("Thank you. Grazie a tutti.") == ""
+    assert sh("you're welcome") == ""
+    assert sh("Hello, thank you.") == "Hello, thank you."
+    assert sh("open the file thanks") == "open the file thanks"
+    assert sh("") == ""
+    # a leg that only hallucinated reads as silence (''), not as text
+    keep_local = stt._local
+    stt._local = lambda data, cfg, lang=None, context=None: ("Thank you.", None)
+    try:
+        cfg = Config()
+        cfg.stt = {"model": "base"}
+        got = stt.transcribe(b"RIFFfake", "audio/webm", "v.webm", cfg, prefer="local")
+        assert got == ("", "local", None), got
+    finally:
+        stt._local = keep_local
+
+
+@check
+def comfyui_generate_offline():
+    """generate_image with image_gen.provider=comfyui posts the workflow (prompt
+    injected into CLIPTextEncode), polls /history, downloads /view, saves the file."""
+    import json as _json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from .agent import Agent
+    from .tools.media import TOOLS
+
+    PNG = b"\x89PNG\r\n\x1a\nFAKEIMG"
+    seen = {}
+
+    class H(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = _json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen["wf"] = body["prompt"]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"prompt_id": "pid1"}')
+
+        def do_GET(self):
+            if self.path.startswith("/history"):
+                payload = _json.dumps({"pid1": {"outputs": {"9": {"images": [
+                    {"filename": "out.png", "subfolder": "", "type": "output"}]}}}}).encode()
+            elif self.path.startswith("/view"):
+                payload = PNG
+            else:
+                payload = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *a):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            ctx = new_ctx(td, safety="yolo")
+            Agent(ctx)
+            wf = {"5": {"class_type": "CLIPTextEncode", "inputs": {"text": "old"}},
+                  "4": {"class_type": "EmptyLatentImage", "inputs": {"width": 64, "height": 64}},
+                  "3": {"class_type": "KSampler", "inputs": {"seed": 1}}}
+            wfp = Path(td) / "wf.json"
+            wfp.write_text(_json.dumps(wf), encoding="utf-8")
+            ctx.cfg.image_gen = {"provider": "comfyui",
+                                 "base_url": f"http://127.0.0.1:{port}",
+                                 "workflow": str(wfp)}
+            ctx.cfg.request_timeout = 15.0
+            t = next(t for t in TOOLS if t.name == "generate_image")
+            out = t.fn({"prompt": "a red fox", "path": "fox.png", "size": "512x768"}, ctx)
+            assert out.startswith("saved fox.png"), out
+            assert (Path(td) / "fox.png").read_bytes() == PNG
+            assert seen["wf"]["5"]["inputs"]["text"] == "a red fox", seen["wf"]
+            assert seen["wf"]["4"]["inputs"]["width"] == 512
+            assert seen["wf"]["4"]["inputs"]["height"] == 768
+    finally:
+        srv.shutdown()
+
+
+@check
+def restart_watchdog_stops_stragglers():
+    """after the deadline the watchdog interrupts busy chats so the restart is
+    not held hostage by a long run; a cancelled restart stops nobody."""
+    import threading
+    from types import SimpleNamespace
+    from .serve import _restart_watchdog
+
+    def fake_chat(busy):
+        return {"ui": SimpleNamespace(busy=busy, unattended_active=False, info=lambda m: None),
+                "ctx": SimpleNamespace(interrupt=threading.Event())}
+
+    busy, idle = fake_chat(True), fake_chat(False)
+    chats = {"main": busy, "p1": idle}
+    assert _restart_watchdog(chats, {"reason": "x"}, deadline=0.05, poll=0.01) == 1
+    assert busy["ctx"].interrupt.is_set() and not idle["ctx"].interrupt.is_set()
+    # restart cancelled before the deadline -> nobody is interrupted
+    busy2 = fake_chat(True)
+    assert _restart_watchdog({"a": busy2}, {}, deadline=0.05, poll=0.01) == 0
+    assert not busy2["ctx"].interrupt.is_set()
+
+
+@check
+def per_chat_resume_files():
+    """main keeps resume.json; side chats get resume-<cid>.json; taking one
+    chat's resume never consumes another's."""
+    from . import restart as rs
+    with tempfile.TemporaryDirectory() as td:
+        rs.save_resume(td, {"at": __import__("time").time(), "reason": "a"}, cid="main")
+        rs.save_resume(td, {"at": __import__("time").time(), "reason": "b",
+                            "max_turns": 3}, cid="p42")
+        assert (Path(td) / ".godgpt" / "resume.json").exists()
+        assert (Path(td) / ".godgpt" / "resume-p42.json").exists()
+        got = rs.take_resume(td, cid="p42")
+        assert got and got["reason"] == "b" and got["max_turns"] == 3
+        assert rs.take_resume(td, cid="p42") is None          # consumed once
+        assert (Path(td) / ".godgpt" / "resume.json").exists()  # main untouched
+        assert rs.take_resume(td)["reason"] == "a"
+
+
+@check
+def resume_marker_survives_until_run_ends():
+    """keep=True leaves the marker on disk (the run may die mid-turn: a
+    window reload must find the budget again); clear_if_same deletes only
+    the exact marker the carried run started with, never a newer one."""
+    from . import restart as rs
+    import time as _t
+    with tempfile.TemporaryDirectory() as td:
+        at = _t.time()
+        rs.save_resume(td, {"at": at, "reason": "r"}, cid="main")
+        got = rs.take_resume(td, keep=True)
+        assert got and got["reason"] == "r"
+        assert (Path(td) / ".godgpt" / "resume.json").exists(), "keep=True must not delete"
+        assert rs.take_resume(td, keep=True) is not None, "re-readable next start"
+        # a newer marker (restart requested during the carried run) survives
+        rs.clear_if_same(td, "resume", "main", at - 5)
+        assert (Path(td) / ".godgpt" / "resume.json").exists(), "newer marker kept"
+        rs.clear_if_same(td, "resume", "main", at)
+        assert not (Path(td) / ".godgpt" / "resume.json").exists(), "own marker cleared"
+        # continue markers behave the same
+        rs.save_continue(td, {"at": at, "reason": "c"}, cid="p9")
+        assert rs.take_continue(td, cid="p9", keep=True) is not None
+        assert (Path(td) / ".godgpt" / "continue-p9.json").exists()
+        rs.clear_if_same(td, "continue", "p9", at)
+        assert not (Path(td) / ".godgpt" / "continue-p9.json").exists()
+        # stale kept-markers are dropped even with keep=True
+        rs.save_resume(td, {"at": _t.time() - 7200, "reason": "old"}, cid="main")
+        assert rs.take_resume(td, keep=True) is None
+        assert not (Path(td) / ".godgpt" / "resume.json").exists(), "stale file removed"
+
+
+@check
+def bench_suite_shape():
+    """Every bench task is well-formed: unique id, category, prompt, predicate.
+    Moat tasks (GodGPT-only capabilities) are a subset of the suite and are
+    marked n/a — never failed — on the Claude Code side."""
+    from .bench import SUITE, GODGPT_ONLY
+    from .bench_claude import NA_TASKS
+    ids = [t.id for t in SUITE]
+    assert len(ids) == len(set(ids)), f"duplicate task ids: {ids}"
+    for t in SUITE:
+        assert t.category and t.prompt and callable(t.check), t.id
+        assert t.setup is None or callable(t.setup), t.id
+        assert t.timeout > 0, t.id
+    assert GODGPT_ONLY <= set(ids), GODGPT_ONLY - set(ids)
+    assert GODGPT_ONLY <= NA_TASKS, GODGPT_ONLY - NA_TASKS
+
+
+@check
+def bench_harness_offline():
+    """The bench harness runs end-to-end with a scripted provider: one task
+    passes through a real tool call, the full suite fails cleanly with a
+    no-tool provider, and the summary is valid JSON on disk."""
+    from .bench import run_suite, save_summary
+    from .llm import ToolCall
+
+    class ScriptedProvider(FakeProvider):
+        """First call asks for write_file, second call finishes."""
+
+        def chat(self, msgs, tools=(), **kw):
+            self.calls += 1
+            if self.calls == 1:
+                return Reply(tool_calls=[ToolCall(
+                    "c1", "write_file",
+                    {"path": "hello.txt", "content": "hello bench"})])
+            return Reply(text="done", prompt_tokens=5, completion_tokens=2)
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg()
+        cfg.root = td
+        s = run_suite(cfg, only=["create-file"], provider=ScriptedProvider(),
+                      workspace=str(Path(td) / "ws"))
+        assert s["passed"] == 1 and s["total"] == 1, s
+        r = s["results"][0]
+        assert r["passed"] and r["tools"] == 1 and not r["error"], r
+        assert (Path(td) / "ws" / "create-file" / "hello.txt").read_text(
+            encoding="utf-8") == "hello bench"
+        assert s["prompt_tokens"] > 0, s
+
+        # a provider that never calls tools: every task must fail cleanly
+        s2 = run_suite(cfg, provider=FakeProvider(text="no tools here"),
+                       workspace=str(Path(td) / "ws2"))
+        assert s2["total"] == len(s2["results"]) and s2["passed"] == 0, s2
+        assert all(not r["timed_out"] and "check error" not in r["error"]
+                   for r in s2["results"]), s2["results"]
+        p = save_summary(s2, Path(td) / "out" / "latest.json")
+        assert json.loads(p.read_text(encoding="utf-8"))["total"] == s2["total"]
+        # bench tasks persist into their own workspace, never the real
+        # project's session (that clobbered a live conversation once), and
+        # must not mutate the caller's cfg
+        assert not (Path(td) / ".godgpt" / "session.jsonl").exists(), \
+            "a bench task wrote the project's live session.jsonl"
+        assert (Path(td) / "ws" / "create-file" / ".godgpt" / "session.jsonl").exists()
+        assert cfg.root == td, cfg.root
+
+        # company-role tasks exist and the diff/rotation machinery works
+        assert {r["id"] for r in s2["results"]} >= {"role-builder", "manager-team"}
+        old = {"model": "m1", "seconds": 100, "prompt_tokens": 1000, "completion_tokens": 10,
+               "results": [{"id": "create-file", "passed": True},
+                           {"id": "shell-echo", "passed": True}]}
+        new = {"model": "m2", "seconds": 160, "prompt_tokens": 900, "completion_tokens": 10,
+               "results": [{"id": "create-file", "passed": False},
+                           {"id": "memory-loop", "passed": True}]}
+        from .bench import compare_summary
+        d = compare_summary(old, new)
+        assert any("- create-file: FAIL" in x for x in d), d
+        assert any("task sets differ" in x and "+1 not in previous (memory-loop)" in x
+                   and "-1 not in this run (shell-echo)" in x for x in d), d
+        assert not any("~ seconds" in x for x in d), \
+            f"cost drift must be skipped for incomparable runs: {d}"
+        assert any("~ model: m1 -> m2" in x for x in d), d
+        assert compare_summary(new, new) == []
+        # same task set -> cost drift IS reported
+        same_old = {"model": "m2", "seconds": 100, "prompt_tokens": 1000,
+                    "completion_tokens": 10,
+                    "results": [{"id": "create-file", "passed": True}]}
+        same_new = {"model": "m2", "seconds": 160, "prompt_tokens": 900,
+                    "completion_tokens": 10,
+                    "results": [{"id": "create-file", "passed": True}]}
+        d2 = compare_summary(same_old, same_new)
+        assert any("~ seconds: 100 -> 160 (worse)" in x for x in d2), d2
+        assert not any("differ" in x for x in d2), d2
+        # latest.json rotation keeps the previous run for --bench-compare
+        save_summary(s, p)                      # p is latest.json; second save rotates
+        assert json.loads((p.parent / "previous.json")
+                          .read_text(encoding="utf-8"))["passed"] == s2["passed"]
+        # org metrics + history log
+        assert s["workers"] == 0 and s["max_depth"] == 0, s   # scripted: no real fan-out
+        assert all("workers" in r and "depth" in r for r in s2["results"]), s2["results"]
+        from .bench import append_history, history_lines
+        hp = Path(td) / "hist.jsonl"
+        append_history(s, hp)
+        append_history(s2, hp)
+        rows = history_lines(hp)
+        assert len(rows) == 2 and "workers=" in rows[1] and "v" in rows[1], rows
+        # full vs subset tagging (s ran 1 of 10 tasks, s2 the whole suite)
+        assert "[subset]" in rows[0] and "[full]" in rows[1], rows
+
+
+@check
+def unattended_pauses_for_restart():
+    # A scheduled self-restart pauses an unattended run between turns and
+    # reports how far it got, so the server can carry the budget over.
+    from .cli import run_unattended
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        ctx.provider_override["default"] = FakeProvider("working on it")
+        info: dict = {}
+        run_unattended(Agent(ctx), ctx.ui, "go", max_minutes=5, show_final=False,
+                       reflect=False, should_pause=lambda: True, pause_info=info)
+        assert info == {"turn": 1, "paused": True}, info
+        info2: dict = {}  # never asked to pause: runs to its natural end
+        run_unattended(Agent(ctx), ctx.ui, "go", max_minutes=5, show_final=False,
+                       reflect=False, should_pause=lambda: False, pause_info=info2)
+        assert not info2.get("paused") and info2.get("turn") == 1, info2
+
+
+@check
+def restart_cut_marks_budget_carry():
+    """A watchdog-stopped chat is flagged restart_stop (a user stop is not),
+    and an unattended run cut mid-turn reports it via pause_info so the
+    worker hands its remaining budget to the respawned server."""
+    import threading
+    from types import SimpleNamespace
+    from . import llm
+    from .cli import run_unattended
+    from .serve import _restart_watchdog
+
+    def fake_chat(busy):
+        return {"ui": SimpleNamespace(busy=busy, unattended_active=False, info=lambda m: None),
+                "ctx": SimpleNamespace(interrupt=threading.Event())}
+
+    busy = fake_chat(True)
+    assert _restart_watchdog({"a": busy}, {"reason": "x"}, deadline=0.05, poll=0.01) == 1
+    assert busy.get("restart_stop") is True, "watchdog must flag the chat it stopped"
+
+    class Boom:
+        style = "plain"
+        native = False
+        auto = False
+        downgraded = False
+        tool_mode = "prompt"
+
+        def chat(self, *a, **k):
+            raise llm.Interrupted()
+        def model_name(self):
+            return "boom:m"
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        ctx.provider_override["default"] = Boom()
+        info: dict = {}
+        run_unattended(Agent(ctx), ctx.ui, "go", max_minutes=5, show_final=False,
+                       reflect=False, pause_info=info)
+        assert info.get("interrupted") is True, info
+
+@check
+def restart_resume_file_and_tool_guard():
+    from . import restart as rs
+    from .tools.server import _restart
+    with tempfile.TemporaryDirectory() as td:
+        rs.save_resume(td, {"at": time.time(), "reason": "r", "max_minutes": 7})
+        got = rs.take_resume(td)
+        assert got and got["max_minutes"] == 7, got
+        assert rs.take_resume(td) is None, "resume.json must be consumed once"
+        rs.save_resume(td, {"at": time.time() - 7200, "reason": "old"})
+        assert rs.take_resume(td) is None, "a stale resume file must not replay"
+        assert not rs.resume_path(td).exists()
+        ctx = new_ctx(td)
+        assert _restart({"reason": "x"}, ctx).startswith("ERROR"), "no server hook: refuse"
+        calls = []
+        ctx.request_restart = lambda reason: calls.append(reason) or "OK"
+        assert _restart({"reason": "x"}, ctx) == "OK" and calls == ["x"]
+        w = ctx.fork_worker()
+        w.request_restart = ctx.request_restart
+        assert _restart({"reason": "y"}, w).startswith("ERROR"), "workers must not restart the server"
+        assert calls == ["x"]
+
+
+@check
+def unattended_stops_on_done_and_repeats():
+    # Regression: a model that runs one check per turn and answers "DONE —
+    # heartbeat clean" looped forever, because any tool call counted as progress.
+    from .cli import run_unattended, _repeats, _said_done
+
+    class ToolEveryTurn(FakeProvider):
+        def __init__(self, answers):
+            super().__init__("")
+            self.answers = list(answers)
+
+        def chat(self, msgs, tools=(), **kw):
+            r = super().chat(msgs, tools=tools, **kw)
+            r.text = self.answers[min(self.calls - 1, len(self.answers) - 1)]
+            return r
+
+    class Counting(Agent):
+        def run(self, text, media=None):
+            out = super().run(text, media=media)
+            self.tools_this_turn = 1   # pretend every turn ran a tool
+            return out
+
+    assert _said_done("ASSUMED: x\nDONE — heartbeat clean (HEAD `6df7014`, selftest **41/41**).")
+    assert _said_done("**DONE**: all good") and not _said_done("I am not done yet; DONE later")
+    assert _repeats("heartbeat clean HEAD 6df7014 selftest 41/41", "heartbeat clean HEAD 1a2b3c4 selftest 42/42")
+    assert not _repeats("edited serve.py, added steer", "ran the bench, 10/10")
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        p = ToolEveryTurn(["ASSUMED: policy\nDONE — heartbeat clean (selftest 41/41)."])
+        ctx.provider_override["default"] = p
+        info: dict = {}
+        run_unattended(Counting(ctx), ctx.ui, "go", max_minutes=5, show_final=False,
+                       reflect=False, pause_info=info)
+        assert p.calls == 1, f"DONE must end the run after one turn, got {p.calls} model calls"
+        # no DONE, same words every turn (only numbers change) + a tool each turn
+        p2 = ToolEveryTurn([f"Checked the repo again, everything is clean ({n}/41)." for n in range(1, 30)])
+        ctx.provider_override["default"] = p2
+        run_unattended(Counting(ctx), ctx.ui, "go", max_minutes=5, show_final=False, reflect=False)
+        assert p2.calls == 3, f"a repeating answer must stop by turn 3, got {p2.calls}"
+        # the journal follows ctx.root, never the cwd (it used to pollute the
+        # live project's .godgpt/history.jsonl on every selftest run)
+        assert (Path(td) / ".godgpt" / "history.jsonl").is_file(), "history must land in ctx.root"
+
+
+@check
+def reloaded_image_stub_never_sent_as_image():
+    # Regression: after a reload the disk copy's image stub went to the
+    # provider as an image_url -> HTTP 400 "Non-base64 digit found" on every turn.
+    from .agent import persist_msgs, load_msgs, IMAGE_STUB
+    from . import llm
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        msgs = [{"role": "user", "content": [
+            {"type": "text", "text": "what does this show?"},
+            {"type": "image", "name": "shot.png", "data_url": "data:image/png;base64,iVBORw0KGgo="}]}]
+        persist_msgs(ctx, msgs)
+        back = load_msgs(ctx)
+        assert IMAGE_STUB not in json.dumps(back), back
+        # the bytes are kept beside the session: the real image comes back
+        assert back[0]["content"][1]["data_url"] == msgs[0]["content"][1]["data_url"], back
+        # kept file gone (older session, cleaned folder): a text note, never the stub
+        for f in (Path(td) / ".godgpt" / "images").iterdir():
+            f.unlink()
+        back = load_msgs(ctx)
+        assert IMAGE_STUB not in json.dumps(back), back
+        assert any("shot.png" in str(x.get("text", "")) for x in back[0]["content"]), back
+        # even an in-memory stub (hydrated before this fix) must go out as text
+        stub = [{"role": "user", "content": [
+            {"type": "image", "data_url": "data:image/png;base64," + IMAGE_STUB}]}]
+        for style in ("openai", "ollama"):
+            wire = json.dumps(llm.wire_native(stub, style))
+            assert "image_url" not in wire and '"images"' not in wire and IMAGE_STUB not in wire, (style, wire)
+
+
+@check
+def persist_follows_ctx_root_not_cwd():
+    # Regression: cfg.root defaults to "." so tests/bench tasks running in a
+    # temp root used to write the *cwd's* .godgpt/session.jsonl — the live
+    # conversation of a server started in the repo.
+    with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as cwd:
+        old = os.getcwd()
+        os.chdir(cwd)
+        try:
+            ctx = new_ctx(td)
+            assert ctx.cfg.root == ".", ctx.cfg.root
+            ctx.provider_override["default"] = FakeProvider("ok")
+            Agent(ctx).run("hi")
+            assert (Path(td) / ".godgpt" / "session.jsonl").exists(), "session must land in ctx.root"
+            assert not (Path(cwd) / ".godgpt").exists(), "the cwd's session must stay untouched"
+        finally:
+            os.chdir(old)
+
+
+@check
+def persist_rewrites_replaced_file():
+    """If another writer replaces session.jsonl, the agent's next persist
+    must rewrite its full history instead of appending its tail to the
+    foreign file."""
+    from .agent import load_msgs, session_path
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg()
+        cfg.root = td
+        a = Agent(new_ctx(td, cfg=cfg))
+        a.inject("real conversation, message one")
+        a._push({"role": "assistant", "content": "real answer"})
+        a._persist()
+        assert [m["content"] for m in load_msgs(cfg)] == \
+            ["real conversation, message one", "real answer"]
+        session_path(cfg).write_text(
+            '{"role": "user", "content": "foreign bench task"}\n', encoding="utf-8")
+        a._push({"role": "user", "content": "message three"})
+        a._persist()
+        got = [m["content"] for m in load_msgs(cfg)]
+        assert got == ["real conversation, message one", "real answer", "message three"], got
+        a._push({"role": "assistant", "content": "four"})  # untouched file: fast path again
+        a._persist()
+        assert len(load_msgs(cfg)) == 4
+
+
+@check
+def force_reflect_runs_now():
+    """--review path: force_reflect runs the reflector synchronously, writes
+    memories a scripted provider asks for, and refuses without a transcript."""
+    from . import memory as mem
+    from .llm import ToolCall
+
+    class RememberProvider(FakeProvider):
+        def chat(self, msgs, tools=(), **kw):
+            self.calls += 1
+            if self.calls == 1:
+                return Reply(tool_calls=[ToolCall(
+                    "r1", "remember",
+                    {"text": "bench reflect lesson", "kind": "lesson"})])
+            return Reply(text="REFLECTED: 1 memories")
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg()
+        cfg.root = td
+        # safety=ask: the reflector is only offered remember/skill_save (write
+        # tools) under auto/yolo, so this test must run at auto to exercise it
+        ctx = new_ctx(td, cfg=cfg, safety="auto")
+        assert mem.force_reflect(ctx, FakeUI()) is False, "no transcript yet"
+        a = Agent(ctx)
+        a.run("say hi")                       # FakeProvider answers: transcript exists
+        ctx.last_main_agent = a
+        ctx.provider_override["summarizer"] = RememberProvider()
+        before = len(mem.get_memory(ctx).all())
+        assert mem.force_reflect(ctx, FakeUI()) is True
+        assert len(mem.get_memory(ctx).all()) == before + 1, "reflector wrote no memory"
+
+
+@check
+def claude_cli_usage_totals():
+    """Prompt caching splits the prompt across usage fields; input_tokens alone
+    reads as a handful of tokens — the total must include both cache fields."""
+    from .claude_cli import ClaudeCliProvider
+    pt, ct = ClaudeCliProvider._usage_totals(
+        {"input_tokens": 6, "cache_read_input_tokens": 6400,
+         "cache_creation_input_tokens": 120, "output_tokens": 160})
+    assert (pt, ct) == (6526, 160), (pt, ct)
+    assert ClaudeCliProvider._usage_totals({}) == (0, 0)
+    assert ClaudeCliProvider._usage_totals({"input_tokens": 42}) == (42, 0)
+
+
+@check
+def claude_cli_empty_result_retries():
+    """An exit-0 CLI run with an empty result is a transient glitch: chat() must
+    raise ProviderError (the agent loop retries) instead of accepting a blank
+    turn, and session bookkeeping must stay untouched so the retry re-sends."""
+    from .claude_cli import ClaudeCliProvider
+    from .config import Config, Endpoint
+    from .llm import ProviderError
+    p = ClaudeCliProvider(Endpoint(provider="claude-cli"), Config())
+    p._run_proc = lambda prompt, on_delta, interrupt, on_reasoning=None: ("   ", {}, 5, 0)
+    try:
+        p.chat([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}])
+        raise AssertionError("empty result accepted as a reply")
+    except ProviderError as e:
+        assert "empty result" in str(e), e
+    assert p._sent == 0, "failed call must not mark messages as acknowledged"
+    p._run_proc = lambda prompt, on_delta, interrupt, on_reasoning=None: ("ok then", {}, 5, 2)
+    rep = p.chat([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}])
+    assert rep.text == "ok then" and p._sent == 1, (rep.text, p._sent)
+
+
+@check
+def claude_cli_lean_calls():
+    """Each call leaves Claude Code's own tools/prompt out when the CLI knows the
+    flags, a resume sends only what the session lacks, a native tool call is
+    answered inside the same session, and a spent usage limit is marked."""
+    import textwrap
+    from . import claude_cli as cc
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td) / "with space"       # cmd.exe quoting: path and args both quoted
+        d.mkdir()
+        log, mode = d / "log.jsonl", d / "mode"
+        (d / "fake.py").write_text(textwrap.dedent("""
+            import json, pathlib, sys
+            d, a = pathlib.Path(__file__).parent, sys.argv[1:]
+            if "--help" in a:
+                print((d / "help").read_text())
+                sys.exit()
+            data = sys.stdin.buffer.read().decode("utf-8")
+            with open(d / "log.jsonl", "a") as f:
+                f.write(json.dumps([a, data]) + chr(10))
+            m = (d / "mode").read_text()
+            res = {"type": "result", "subtype": "success", "result": "REPLY-ONE", "usage": {}}
+            if m == "native":
+                (d / "mode").write_text("ok")
+                print(json.dumps({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "name": "read_file", "input": {}}]}}))
+                res = {"type": "result", "subtype": "error_max_turns", "is_error": True}
+            elif m == "limit":
+                res.update(is_error=True, result="You've hit your 5-hour limit - resets 4:20am")
+            elif m == "busy":
+                res.update(is_error=True, result="API Error: 529 overloaded")
+            print(json.dumps(res))
+            """), encoding="utf-8")
+        full = ("  --input-format <format>  text or stream-json\n  --tools <tools...>  x\n"
+                "  --strict-mcp-config  x\n  --disable-slash-commands  x\n"
+                "  --safe-mode  x\n  --system-prompt <prompt>  x\n")
+        (d / "help").write_text(full)
+        if os.name == "nt":
+            exe = d / "claude.cmd"
+            exe.write_text(f'@"{sys.executable}" "%~dp0fake.py" %*\r\n')
+        else:
+            exe = d / "claude"
+            exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{d}/fake.py" "$@"\n')
+            exe.chmod(0o755)
+        cfg = make_cfg()
+        cfg.claude_command = str(exe)
+
+        def calls():
+            rows = [json.loads(x) for x in log.read_text().splitlines()]
+            log.unlink()
+            return rows
+
+        p = ClaudeCliProvider(Endpoint(provider="claude-cli", model="opus"), cfg)
+        msgs = [{"role": "system", "content": "SYS"}, {"role": "user", "content": "first-ask"}]
+        mode.write_text("ok")
+        assert p.chat(msgs).text == "REPLY-ONE"
+        (argv, data), = calls()
+        assert argv[argv.index("--tools") + 1] == "", argv
+        assert argv[argv.index("--system-prompt") + 1] == cc._SYSTEM, argv
+        assert {"--strict-mcp-config", "--safe-mode", "--disable-slash-commands"} <= set(argv), argv
+        assert "SYS" in data and "first-ask" in data
+        sid = argv[argv.index("--session-id") + 1]
+
+        # resume: neither the old messages nor Claude's own last reply go again
+        msgs += [{"role": "assistant", "content": "REPLY-ONE"},
+                 {"role": "tool", "name": "read_file", "content": "file-body"}]
+        p.chat(msgs)
+        (argv, data), = calls()
+        assert argv[argv.index("--resume") + 1] == sid and "--tools" in argv, argv
+        assert "file-body" in data and "first-ask" not in data and "REPLY-ONE" not in data, data
+        # a reply the agent changed is not what the session holds: it is sent
+        msgs += [{"role": "assistant", "content": "EDITED"}, {"role": "user", "content": "next"}]
+        p.chat(msgs)
+        assert "EDITED" in calls()[0][1]
+
+        # native tool call: asked again in the same session, also on a first call
+        for prov, hist in ((p, msgs + [{"role": "user", "content": "more"}]),
+                           (ClaudeCliProvider(p.ep, cfg), msgs)):
+            mode.write_text("native")
+            assert prov.chat(hist).text == "REPLY-ONE"
+            one, two = calls()
+            key = "--resume" if prov is p else "--session-id"
+            assert two[0][two[0].index("--resume") + 1] == one[0][one[0].index(key) + 1], (one, two)
+            assert cc._NATIVE_NUDGE in two[1] and "first-ask" not in two[1], two[1]
+            assert prov._sent == len(hist) - 1, prov._sent
+
+        for m, quota in (("limit", True), ("busy", False)):
+            mode.write_text(m)
+            try:
+                p.chat(msgs)
+                raise AssertionError("an error result was accepted")
+            except llm.ProviderError as e:
+                assert e.quota is quota, (m, e)
+
+        # an older CLI never sees a flag it does not know
+        (d / "help").write_text("  --allowed-tools, --tools-dir <x>\n  --system-prompt-file <f>\n")
+        cc._HELP.pop(str(exe), None)
+        assert cc._lean_flags(str(exe)) == [], cc._lean_flags(str(exe))
+        assert cc.stream_input_ok(str(exe)) is False
+        cc._HELP.pop(str(exe), None)
+
+
+@check
+def usage_limit_is_not_retried():
+    """A spent usage limit ends the worker after ONE call: no in-step retries and
+    no fresh worker. Any other provider error keeps its retries."""
+    from .subagent import run_task
+
+    class Failing(FakeProvider):
+        quota, n = True, 0
+
+        def chat(self, msgs, tools=(), **kw):
+            self.n += 1
+            err = llm.ProviderError("claude CLI error: You've hit your 5-hour limit")
+            err.quota = self.quota
+            raise err
+
+    real, Agent._pause = Agent._pause, lambda self, seconds: False
+    try:
+        for quota in (True, False):
+            with tempfile.TemporaryDirectory() as td:
+                ctx = new_ctx(td)
+                prov = Failing([])
+                prov.quota = quota
+                ctx.provider_override["worker"] = prov
+                res = run_task({"prompt": "look around", "tools": ["read_file"]}, ctx)
+                assert res["status"] == "error" and "5-hour limit" in res["report"], res
+                assert (prov.n == 1) if quota else (prov.n > 2), (quota, prov.n)
+    finally:
+        Agent._pause = real
+
+
+@check
+def claude_cli_timeout_and_big_stdin():
+    """_run_proc runs stdin/stdout on threads: a CLI that never reads stdin
+    and prints nothing must hit the deadline (the old blocking readline made
+    the timeout unreachable), and a >64 KB prompt must not deadlock the pipe."""
+    import textwrap
+    import uuid
+    from .claude_cli import ClaudeCliProvider
+    from .config import Config, Endpoint
+    from .llm import Interrupted, ProviderError
+
+    with tempfile.TemporaryDirectory() as td:
+        silent = Path(td) / "silent.py"
+        silent.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+        echo = Path(td) / "echo.py"
+        echo.write_text(textwrap.dedent("""
+            import json, sys
+            data = sys.stdin.buffer.read()      # drains even a huge prompt
+            print(json.dumps({"type": "result", "result": "got %d" % len(data),
+                              "is_error": False, "usage": {}}))
+            """), encoding="utf-8")
+        py = sys.executable
+
+        cfg = Config()
+        cfg.request_timeout = 2.0
+        p = ClaudeCliProvider(Endpoint(provider="claude-cli"), cfg)
+        p._sid = str(uuid.uuid4())        # _plan normally sets this; we skip it
+        p._argv = lambda resume=False: [py, str(silent)]   # bypass claude_command
+        t0 = time.monotonic()
+        try:
+            p._run_proc("x" * 100, None, None)
+            raise AssertionError("silent CLI did not time out")
+        except ProviderError as e:
+            assert "no output within" in str(e), e
+        assert time.monotonic() - t0 < 15, "deadline did not fire while stdout blocked"
+
+        p2 = ClaudeCliProvider(Endpoint(provider="claude-cli"), cfg)
+        p2._sid = str(uuid.uuid4())
+        p2._argv = lambda resume=False: [py, str(echo)]
+        text, usage, pt, ct = p2._run_proc("q" * 200_000, None, None)
+        assert text.startswith("got "), text[:40]
+        assert int(text.split()[1]) > 190_000, "prompt truncated in the pipe"
+
+        # interrupt is honoured while the CLI is still silent
+        ev = __import__("threading").Event()
+        ev.set()
+        p3 = ClaudeCliProvider(Endpoint(provider="claude-cli"), cfg)
+        p3._sid = str(uuid.uuid4())
+        p3._argv = lambda resume=False: [py, str(silent)]
+        try:
+            p3._run_proc("x", None, ev)
+            raise AssertionError("interrupt ignored")
+        except Interrupted:
+            pass
+
+
+@check
+def task_company_roles():
+    """task.role staffs workers: persona in the system prompt, role toolsets
+    gated by the approval policy, unknown roles dropped with a note, and
+    cfg.max_workers raises the fan-out cap."""
+    import godgpt.tools.task as task_mod
+    from .prompt import ROLE_EXTRA
+
+    captured = []
+
+    class CaptureProvider(FakeProvider):
+        native = True   # native mode is what actually passes schemas to chat()
+
+        def chat(self, msgs, tools=(), **kw):
+            captured.append((msgs[0]["content"], [t["function"]["name"] for t in tools]))
+            return super().chat(msgs, tools, **kw)
+
+    with tempfile.TemporaryDirectory() as td:
+        # read-only session: builder persona arrives but write tools do not
+        ctx = new_ctx(td)
+        ctx.provider_override["worker"] = CaptureProvider()
+        Agent(ctx)
+        out = _task({"tasks": [{"prompt": "fix the typo", "role": "builder"},
+                               {"prompt": "audit this", "role": "ghost"}]}, ctx)
+        assert "unknown role 'ghost' ignored" in out, out[-300:]
+        assert out.count("=== task") == 2, out[:300]
+        persona = [c for c, _ in captured if "ROLE: builder" in c]
+        assert persona, "builder persona missing from the worker system prompt"
+        assert all("write_file" not in tl for _, tl in captured), \
+            "write tools must not reach workers in a read-only session"
+
+        # yolo session: builder gets write/shell, reviewer stays read-only
+        captured.clear()
+        ctx2 = new_ctx(td, safety="yolo")
+        ctx2.provider_override["worker"] = CaptureProvider()
+        Agent(ctx2)
+        _task({"tasks": [{"prompt": "fix it", "role": "builder"},
+                         {"prompt": "audit it", "role": "reviewer"}]}, ctx2)
+        by_persona = {("ROLE: builder" in c): tl for c, tl in captured}
+        assert "write_file" in by_persona[True] and "run_command" in by_persona[True], by_persona
+        assert "write_file" not in by_persona[False], "reviewer must stay read-only"
+        assert all("task" not in tl for _, tl in captured), "no recursive delegation"
+
+        # max_workers raises the cap
+        old = task_mod.MAX_TASKS
+        try:
+            task_mod.MAX_TASKS = 2
+            cfg3 = make_cfg()
+            cfg3.max_workers = 6
+            ctx3 = new_ctx(td, cfg=cfg3)
+            ctx3.provider_override["worker"] = FakeProvider()
+            out3 = _task({"tasks": [{"prompt": f"t{i}"} for i in range(5)]}, ctx3)
+            assert out3.count("=== task") == 5, out3[:300]
+            assert "only the first" not in out3, out3[-300:]
+        finally:
+            task_mod.MAX_TASKS = old
+        assert set(ROLE_EXTRA) == {"researcher", "builder", "tester", "reviewer", "manager"}
+
+
+@check
+def task_manager_hierarchy():
+    """max_delegate_depth=2 lets a manager worker staff its own team (bounded),
+    depth 1 forbids it; custom worker_roles personas load; the live-worker
+    budget (max_total_workers) refuses workers past the cap."""
+    with tempfile.TemporaryDirectory() as td:
+        # depth 1 (default): a manager-role worker gets NO task tool
+        cfg = make_cfg()
+        ctx = new_ctx(td, cfg=cfg, safety="yolo")
+        ctx.provider_override["worker"] = FakeProvider()
+        Agent(ctx)
+        _task({"tasks": [{"prompt": "lead the team", "role": "manager"}]}, ctx)
+        recs = [r for r in ctx.hub.tree() if r["role"] == "worker"]
+        assert len(recs) == 1, recs
+        mgr = ctx.agent_index[recs[0]["id"]]
+        assert "task" not in {t.name for t in mgr.tools}, "depth 1 must not arm managers"
+        assert recs[0]["job"] == "manager", "hub record must carry the job title"
+
+        # depth 2: manager gets task; its sub-worker must NOT
+        cfg2 = make_cfg()
+        cfg2.max_delegate_depth = 2
+        ctx2 = new_ctx(td, cfg=cfg2, safety="yolo")
+        ctx2.provider_override["worker"] = FakeProvider()
+        Agent(ctx2)
+        _task({"tasks": [{"prompt": "lead the team", "role": "manager"}]}, ctx2)
+        recs2 = [r for r in ctx2.hub.tree() if r["role"] == "worker"]
+        assert len(recs2) == 1, recs2
+        mgr2 = ctx2.agent_index[recs2[0]["id"]]
+        assert "task" in {t.name for t in mgr2.tools}, "depth 2 must arm managers"
+        assert "ROLE: manager" in mgr2.system
+        out3 = _task({"tasks": [{"prompt": "sub job", "role": "researcher"}]},
+                     mgr2.ctx)                       # manager delegating one level down
+        assert "=== task 1 report" in out3, out3[:200]
+        sub = [r for r in ctx2.hub.tree() if r["role"] == "worker" and r["parent"] == mgr2.id]
+        assert len(sub) == 1, sub
+        sub_agent = ctx2.agent_index[sub[0]["id"]]
+        assert "task" not in {t.name for t in sub_agent.tools}, "depth cap must stop at 2"
+
+        # custom department from config
+        cfg3 = make_cfg()
+        cfg3.worker_roles = {"scribe": {"persona": "ROLE: scribe — you write docs.",
+                                        "tools": ["write_file"]}}
+        ctx3 = new_ctx(td, cfg=cfg3, safety="yolo")
+        ctx3.provider_override["worker"] = FakeProvider()
+        Agent(ctx3)
+        out4 = _task({"tasks": [{"prompt": "write the changelog", "role": "scribe"}]}, ctx3)
+        assert "unknown role" not in out4, out4[-200:]
+        recs3 = [r for r in ctx3.hub.tree() if r["role"] == "worker"]
+        scribe = ctx3.agent_index[recs3[0]["id"]]
+        assert "ROLE: scribe" in scribe.system
+        assert recs3[0]["job"] == "scribe", "custom role must show as job on the record"
+        assert "write_file" in {t.name for t in scribe.tools}
+
+        # live-worker budget: 1 slot, 2 parallel tasks -> the second waits, both run
+        cfg4 = make_cfg()
+        cfg4.max_total_workers = 1
+        ctx4 = new_ctx(td, cfg=cfg4)
+        ctx4.provider_override["worker"] = FakeProvider()
+        Agent(ctx4)
+        import time as _time
+        from . import subagent as sub_mod
+        orig = sub_mod.run_task
+
+        def held(spec, c):
+            if str(spec.get("prompt")) == "a":
+                _time.sleep(0.6)          # hold the only slot while b waits
+            return orig(spec, c)
+        try:
+            sub_mod.run_task = held
+            out5 = _task({"tasks": [{"prompt": "a"}, {"prompt": "b"}]}, ctx4)
+        finally:
+            sub_mod.run_task = orig
+        assert out5.count("WORKER REPORT OK") == 2, out5[-300:]   # b queued for the slot
+        assert out5.count("=== task") == 2, out5[:300]
+
+
+@check
+def task_over_the_cap_is_queued():
+    """More tasks than max_workers: all run, never more than max_workers at
+    once, every report survives the result limit, and Stop holds back the ones
+    still waiting. They used to be dropped with a footnote."""
+    from . import subagent
+    from .agent import _result_limit
+    lock, live, peak, ran = threading.Lock(), [0], [0], []
+    real = subagent.run_task
+
+    def fake(spec, c):
+        with lock:
+            live[0] += 1
+            peak[0] = max(peak[0], live[0])
+            ran.append(spec["prompt"])
+        time.sleep(0.05)
+        if spec["prompt"] == "stop":
+            c.interrupt.set()
+        with lock:
+            live[0] -= 1
+        return {"report": f"<{spec['prompt']}>" + "x" * 5000, "status": "done",
+                "model": "m", "steps": 1, "ok": True}
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg()
+        cfg.max_workers = 2
+        ctx = new_ctx(td, cfg=cfg)
+        main = Agent(ctx)
+        assert "at most 2 run at the same time" in main.system, "the model must know the limit"
+        ctx.provider_override["default"] = FakeProvider("hi")
+        cfg.max_workers = 3
+        main.run("hello")
+        assert "at most 3 run at the same time" in main.system, "Settings changed mid-chat"
+        cfg.max_workers = 2
+        subagent.run_task = fake
+        try:
+            out = _task({"tasks": [{"prompt": f"t{i}"} for i in range(8)]}, ctx)
+            assert sorted(ran) == [f"t{i}" for i in range(8)] and peak[0] == 2, (ran, peak)
+            assert all(f"<t{i}>" in out for i in range(8)), out[-300:]
+            assert len(out) <= _result_limit(cfg, "task"), len(out)
+            ran.clear()
+            cfg.max_workers = 1
+            out = _task({"tasks": [{"prompt": "stop"}, {"prompt": "late"}]}, ctx)
+            assert ran == ["stop"] and "[stopped before it started]" in out, (ran, out[-300:])
+        finally:
+            subagent.run_task = real
+
+
+@check
+def claude_workers_only_on_request():
+    """claude_enabled offers opus/sonnet/haiku, but a small model copied "4 opus
+    researchers" from a memory: without the user's word the default worker runs."""
+    from . import subagent
+    from .agent import user_wants_claude
+    got = []
+    real = subagent.run_task
+
+    def fake(spec, c):
+        got.append(spec["model"])
+        return {"report": "R", "status": "done", "model": "m", "steps": 1, "ok": True}
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg()
+        cfg.claude_enabled = True
+        cfg.roles["cl"] = {"provider": "claude-cli", "model": "opus"}
+        ctx = new_ctx(td, cfg=cfg)
+        main = ctx.last_main_agent = Agent(ctx)
+
+        def said(*texts):
+            main.msgs = [{"role": "user", "content": [{"type": "text", "text": t}]}
+                         for t in texts]
+            return user_wants_claude(ctx)
+
+        def pick(model, **kw):
+            got.clear()
+            out = _task({"tasks": [dict({"prompt": "p", "model": model}, **kw)]}, ctx)
+            return got[0], out
+
+        subagent.run_task = fake
+        try:
+            rag = "[Project knowledge — x]\n- a.md:1-2: 4 opus researchers\n\n"
+            assert not said(rag + "search for bugs", "[Summary of steps 1..4]\nused opus",
+                            "[message from the user mid-run] [background job 1 (task) done: opus]",
+                            "fix claude_cli.py and CLAUDE.md")
+            model, out = pick("opus")
+            assert model == "" and "did not ask for Claude workers" in out, (model, out)
+            assert pick("cl")[0] == "cl", "a profile is the user's own configuration"
+            assert pick("qwen3:14b")[0] == "qwen3:14b"
+            assert said(rag + "search for bugs with Opus workers")
+            assert pick("opus")[0] == "opus"
+            assert said("go", "[message from the user mid-run] use claude for this")
+            assert said("not qwen, use opus")
+            # the request that asked for Claude is over once the user moves on
+            # (seen live: "(opus workers)" at 21:38, "finish the task with just
+            # the main chat" at 21:56, "both" later -> qwen planned 2 opus reviewers)
+            assert not said(rag + "search for bugs\n(opus workers)", "[Summary of steps 1..1]\nx",
+                            rag + "finish the task with just the main chat", "retry", "both")
+            assert said("use opus workers", "retry"), "a bare retry carries the request forward"
+            assert said(rag + "use opus workers", "both", "continua")
+            assert said("use opus workers", "[message from the user mid-run] also check X")
+            assert not said("use opus workers", "now fix bug 2")
+            assert said(rag + "use opus workers\n\nthen look at the UI"), "multi-paragraph request"
+            assert not said("use opus", "don't use opus any more")
+            assert user_wants_claude(ctx.fork_worker()) is False
+            cfg.roles["worker"]["provider"] = "claude-cli"
+            assert pick("opus")[0] == "opus", "workers already run on Claude"
+        finally:
+            subagent.run_task = real
+
+
+@check
+def task_queue_keeps_needed_deps():
+    """A task past the cap that another task "needs" still runs first: the
+    dependent must not start without the report it asked for."""
+    from .tools.task import _task
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg()
+        cfg.max_workers = 2
+        ctx = new_ctx(td, cfg=cfg)
+        ctx.provider_override["worker"] = FakeProvider()
+        Agent(ctx)
+        out = _task({"tasks": [
+            {"prompt": "r1", "wave": 0}, {"prompt": "r2", "wave": 0},
+            {"prompt": "r3", "wave": 0},
+            {"prompt": "builder", "wave": 1, "needs": [3]}]}, ctx)
+        assert "=== task 3 report" in out, f"needed dep was truncated away: {out[:400]}"
+        assert "need 3 ignored" not in out, out[-300:]
+        assert out.count("=== task") == 4, out[:400]
+
+
+
+@check
+def web_search_parses_bing():
+    """web_search must turn canned Bing HTML into clean results — fully
+    offline: urlopen is faked, the network is never touched."""
+    import base64
+    import urllib.request
+    from .tools import web
+
+    real = "https://sqlite.org/index.html"
+    b64 = base64.urlsafe_b64encode(real.encode()).decode().rstrip("=")
+    html_doc = (
+        '<html><ol>'
+        '<li class="b_algo"><h2><a href="https://www.bing.com/ck/a?!&amp;p=x&amp;u=a1'
+        + b64 + '&amp;ps=1">SQLite</a></h2>'
+        '<div><p>SQLite is a <b>small</b>, fast SQL database library.</p></div></li>'
+        '<li class="b_algo"><h2><a href="https://example.com/docs">Example Docs</a></h2>'
+        '<div><p>Plain &quot;quoted&quot; snippet.</p></div></li>'
+        '</ol></html>')
+
+    class _H:
+        def get(self, k, d=""):
+            return "text/html"
+
+    class _R:
+        headers, status = _H(), 200
+
+        def read(self, n=-1):
+            return html_doc.encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class _Ctx:
+        interrupt = None
+
+    orig = urllib.request.urlopen
+    urllib.request.urlopen = lambda req, timeout=None: _R()
+    try:
+        out = web.t_search({"query": "sqlite"}, _Ctx())
+        assert "web search: sqlite (2 results, source: bing)" in out, out
+        assert real in out and "ck/a" not in out, "ck/a redirect must be decoded away"
+        assert "SQLite" in out and "Example Docs" in out, out
+        assert "<b>" not in out and "&quot;" not in out, "tags/entities must be stripped"
+        assert "small, fast SQL database" in out, out
+        assert web.t_search({"query": "  "}, _Ctx()) == "ERROR: missing query"
+    finally:
+        urllib.request.urlopen = orig
+
+
+@check
+def instructions_files_and_imports():
+    """CLAUDE.md / AGENTS.md discovery, @imports (with escape + missing guards),
+    cache invalidation, and injection into the system prompt."""
+    from . import instructions
+
+    # user-level ~/.godgpt/CLAUDE.md may exist on the dev machine — assert only
+    # that OUR files land, never exact equality.
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "notes").mkdir()
+        (root / "notes" / "style.md").write_text(
+            "Always use double quotes in zephyr tests.", encoding="utf-8")
+        (root / "CLAUDE.md").write_text(
+            "# Project instructions\n\nBuild with make.\n\n@notes/style.md\n\n"
+            "@../escape.md\n\n@notes/gone.md\n", encoding="utf-8")
+        (root / "AGENTS.md").write_text("AGENTS-should-be-ignored\n", encoding="utf-8")
+        blk = instructions.load_instructions(root)
+        assert "Build with make." in blk, blk[:300]
+        assert "zephyr tests" in blk, "@import must expand"
+        assert "[import blocked:" in blk, "escaping @import must be refused"
+        assert "[missing import:" in blk, "missing @import must be marked"
+        assert "AGENTS-should-be-ignored" not in blk, "AGENTS.md loses to CLAUDE.md"
+        # cache: rewriting the file must change the rendered block
+        (root / "CLAUDE.md").write_text("Build with ninja instead.\n", encoding="utf-8")
+        blk2 = instructions.load_instructions(root)
+        assert "ninja" in blk2 and "Build with make." not in blk2, blk2[:200]
+        # AGENTS.md is used when no CLAUDE.md exists at that level
+        with tempfile.TemporaryDirectory() as td2:
+            (Path(td2) / "AGENTS.md").write_text("Follow the AGENTS rules zzz.\n",
+                                                 encoding="utf-8")
+            assert "AGENTS rules zzz" in instructions.load_instructions(td2)
+        # the block reaches the system prompt
+        ctx = new_ctx(td)
+        sys_txt = prompt.build_system(ctx, None)
+        assert "Project instructions" in sys_txt and "ninja" in sys_txt, sys_txt[:300]
+
+
+@check
+def ckpt_session_isolation():
+    """A new session's turn N must never undo into the OLD session's ckpt/N/
+    (stale .new markers used to delete files the new session never touched)."""
+    from .checkpoint import Turnbook
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        a = Turnbook(root)
+        a.begin_turn()                       # turn 1: creates notes.md
+        a.snapshot(root / "notes.md", root)  # pre-edit: file absent -> .new marker
+        (root / "notes.md").write_text("mine", encoding="utf-8")
+        b = Turnbook(root)                   # new session, same root
+        b.begin_turn()                       # turn 1 again — different gen dir
+        b.snapshot(root / "other.md", root)  # pre-edit: absent -> .new marker
+        (root / "other.md").write_text("x", encoding="utf-8")
+        out = b.undo(root)
+        assert (root / "notes.md").is_file(), f"stale marker deleted a file: {out}"
+        assert not (root / "other.md").exists(), f"own marker must delete: {out}"
+
+
+@check
+def instructions_import_cache():
+    """Editing an @imported file must invalidate the cached render (the stamp
+    used to cover only the top-level files)."""
+    from . import instructions
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "rules.md").write_text("RULE v1 zzzq.\n", encoding="utf-8")
+        (root / "CLAUDE.md").write_text("Top.\n\n@rules.md\n", encoding="utf-8")
+        assert "RULE v1 zzzq" in instructions.load_instructions(root)
+        assert "RULE v1 zzzq" in instructions.load_instructions(root)  # cached
+        (root / "rules.md").write_text("RULE v2 zzzq.\n", encoding="utf-8")
+        st = (root / "rules.md").stat()
+        os.utime(root / "rules.md", ns=(st.st_atime_ns + 10**9, st.st_mtime_ns + 10**9))
+        blk = instructions.load_instructions(root)
+        assert "RULE v2 zzzq" in blk, f"import edit did not invalidate cache: {blk[:200]}"
+
+
+@check
+def memory_rag_index():
+    """memory.md is the RAG-indexable twin of memory.json: auto-registered,
+    searchable, and a user removal sticks across restarts."""
+    import threading
+    from .memory import get_memory, render_markdown
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "README.md").write_text("# demo\n\nreadme for seeding.\n", encoding="utf-8")
+        cfg = make_cfg()
+        cfg.rag_sources = [{"path": "README.md"}]   # normal source keeps auto-seed out
+        ctx = new_ctx(td, cfg)
+        mem = get_memory(ctx)
+        ent = mem.add("zephicore memory fact for rag test", "fact", ["rag"])
+        assert mem.md_path.is_file(), "add() must refresh memory.md"
+        md = mem.md_path.read_text(encoding="utf-8")
+        assert f"[#{ent['id']}]" in md and "## facts" in md, md
+        assert render_markdown([]).startswith("# Project memory")
+        rag = None
+        try:
+            rag = get_rag(ctx)
+            assert ".godgpt/memory.md" in [s["path"] for s in rag.sources()], rag.sources()
+            assert rag.status()["memory_source"] == "on", rag.status()
+            rag.rebuild()
+            hits = rag.search("zephicore memory fact", k=4)
+            assert hits and hits[0]["path"] == ".godgpt/memory.md", hits[:2]
+            # removing it as a source is a durable opt-out
+            rag.remove_source(".godgpt/memory.md")
+            assert rag.status()["memory_source"] == "off", rag.status()
+            rag2 = get_rag(new_ctx(td, cfg))     # fresh instance = "restart"
+            try:
+                assert ".godgpt/memory.md" not in [s["path"] for s in rag2.sources()], \
+                    "removal must stick across restarts"
+                rag2.add_source(".godgpt/memory.md")
+                assert rag2.status()["memory_source"] == "on"
+            finally:
+                rag2.db.close()
+            # a brand-new memory becomes findable knowledge after a rebuild
+            mem.add("quux zephicore second fact", "lesson")
+            rag.add_source(".godgpt/memory.md")   # re-register + rebuild (sync)
+            hits = rag.search("quux zephicore second", k=4)
+            assert hits and hits[0]["path"] == ".godgpt/memory.md", hits[:2]
+        finally:
+            for t in threading.enumerate():       # don't close under the seed thread
+                if t.name in ("godgpt-rag-seed", "godgpt-mem-rag"):
+                    t.join(10)
+            rag.db.close()
+
+
+@check
+def hooks_block_and_note():
+    """PreToolUse exit 2 blocks the call with the reason; PostToolUse non-zero
+    appends a note; broken/missing configs are invisible."""
+    from . import hooks
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / ".godgpt").mkdir()
+        # no config -> never blocks
+        assert hooks.fire(root, "PreToolUse", "run_command", {}) == (False, "")
+        # py is portable here: write guard scripts as .py and call with sys.executable
+        import sys
+        blocker = root / "block.py"
+        blocker.write_text(
+            "import json,sys\np=json.load(sys.stdin)\n"
+            "sys.exit(2) if 'rm' in str(p['args']) else sys.exit(0)\n", encoding="utf-8")
+        complainer = root / "complain.py"
+        complainer.write_text(
+            "import sys\nprint('lint says no', file=sys.stderr)\nsys.exit(1)\n",
+            encoding="utf-8")
+        cfg = {"PreToolUse": [{"matcher": "run_command",
+                               "command": f'"{sys.executable}" "{blocker}"'}],
+               "PostToolUse": [{"matcher": "edit_file",
+                                "command": f'"{sys.executable}" "{complainer}"'}]}
+        (root / ".godgpt" / "hooks.json").write_text(json.dumps(cfg), encoding="utf-8")
+        blocked, note = hooks.fire(root, "PreToolUse", "run_command", {"command": "rm -rf /"})
+        assert blocked and note, (blocked, note)
+        blocked2, _ = hooks.fire(root, "PreToolUse", "run_command", {"command": "ls"})
+        assert not blocked2, "non-matching args must pass"
+        blocked3, _ = hooks.fire(root, "PreToolUse", "read_file", {"command": "rm"})
+        assert not blocked3, "matcher must scope by tool name"
+        blocked4, note4 = hooks.fire(root, "PostToolUse", "edit_file", {}, result="ok", ok=True)
+        assert not blocked4 and "lint says no" in note4, (blocked4, note4)
+        # broken JSON -> silent no-hooks (mtime cache must notice the change)
+        (root / ".godgpt" / "hooks.json").write_text("{oops", encoding="utf-8")
+        assert hooks.fire(root, "PreToolUse", "run_command", {"command": "rm"}) == (False, "")
+        # interrupt: a hanging hook is killed at once (not 30s) and the
+        # remaining hooks are skipped entirely. A guard that gave no verdict
+        # blocks: Stop must not let the guarded call through.
+        cfg2 = {"PreToolUse": [{"matcher": "*", "command": f'"{sys.executable}" -c "import time; time.sleep(60)"'},
+                               {"matcher": "*", "command": f'"{sys.executable}" "{blocker}"'}]}
+        (root / ".godgpt" / "hooks.json").write_text(json.dumps(cfg2), encoding="utf-8")
+        stop = threading.Event()
+        stop.set()
+        t0 = time.time()
+        blocked5, _ = hooks.fire(root, "PreToolUse", "run_command", {}, stop=stop)
+        assert blocked5 and time.time() - t0 < 5, (blocked5, time.time() - t0)
+        stop = threading.Event()
+        threading.Timer(0.4, stop.set).start()
+        t0 = time.time()
+        blocked6, note6 = hooks.fire(root, "PreToolUse", "run_command", {}, stop=stop)
+        assert blocked6 and "stopped" in note6 and time.time() - t0 < 8, (blocked6, note6)
+
+
+@check
+def custom_slash_commands():
+    """.godgpt/commands/<name>.md becomes /name with $ARGUMENTS expansion;
+    frontmatter is stripped; unknown names stay errors."""
+    from .cli import _custom_cmd, _list_custom_cmds
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        assert _list_custom_cmds(root) == [] and _custom_cmd(root, "deploy", "") is None
+        d = root / ".godgpt" / "commands"
+        d.mkdir(parents=True)
+        (d / "deploy.md").write_text("---\ndescription: ship it\n---\n"
+                                     "Deploy $ARGUMENTS now.", encoding="utf-8")
+        (d / "audit.md").write_text("Audit $1 deeply.", encoding="utf-8")
+        assert _list_custom_cmds(root) == ["audit", "deploy"]
+        out = _custom_cmd(root, "deploy", "prod eu")
+        assert out == "Deploy prod eu now." and "description" not in out, out
+        assert _custom_cmd(root, "audit", "src auth") == "Audit src deeply.", \
+            _custom_cmd(root, "audit", "src auth")
+        assert _custom_cmd(root, "nope", "") is None
+
+@check
+def skills_index_and_load():
+    """Skills: SKILL.md frontmatter parse, project-over-user override, on-demand
+    body load, and the index block landing in the system prompt."""
+    from . import skills
+    from .tools.skills import t_skill
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        assert skills.scan(root) == [] and skills.index_block(root) == ""
+        d = root / ".godgpt" / "skills" / "ship"
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text(
+            "---\ndescription: release ritual for GodGPT2\n---\n"
+            "1. bump version\n2. run selftest\n3. push\n", encoding="utf-8")
+        (root / ".godgpt" / "skills" / "plain").mkdir()
+        (root / ".godgpt" / "skills" / "plain" / "SKILL.md").write_text(
+            "# No frontmatter here\nbody text zzz", encoding="utf-8")
+        names = {s["name"] for s in skills.scan(root)}
+        assert names == {"ship", "plain"}, names
+        idx = skills.index_block(root)
+        assert "release ritual" in idx and "ship" in idx, idx
+        body = skills.load(root, "ship")
+        assert "bump version" in body and "---" not in body.split("1.")[0], body
+        assert skills.load(root, "plain").startswith("# No frontmatter")
+        assert "no skill named" in skills.load(root, "ghost")
+        # the tool rides the same loader
+        ctx = new_ctx(td)
+        out = t_skill({}, ctx)
+        assert "ship" in out and "plain" in out, out
+        assert "bump version" in t_skill({"name": "ship"}, ctx)
+        # index reaches the system prompt
+        assert "release ritual" in prompt.build_system(ctx, None)
+
+
+@check
+def orchestrator_rule_in_main_prompt():
+    """The plan-first-then-delegate-edits strategy must be in the main rules."""
+    with tempfile.TemporaryDirectory() as td:
+        sys_txt = prompt.build_system(new_ctx(td), None)
+        assert "Orchestrate, don't labor" in sys_txt, sys_txt[:400]
+        assert "DISJOINT" in sys_txt, "builders must be told to own disjoint files"
+
+
+@check
+def plan_mode_gates_writes():
+    """plan_mode refuses every non-read tool (before approvals and hooks),
+    survives fork_worker, and toggles through serve's config endpoint."""
+    from .agent import PLAN_MSG
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")     # even yolo must not bypass the gate
+        agent = Agent(ctx)
+        target = Path(td) / "x.txt"
+        call = {"id": "1", "name": "write_file",
+                "args": {"path": "x.txt", "content": "hello"}}
+        ctx.plan_mode = True
+        out, ok = agent._run_one(call)
+        assert not ok and "PLAN MODE" in out and PLAN_MSG in out, out
+        assert not target.exists(), "plan mode must not touch the disk"
+        # reads still work in plan mode
+        (Path(td) / "r.txt").write_text("readable", encoding="utf-8")
+        rout, rok = agent._run_one({"id": "2", "name": "read_file",
+                                    "args": {"path": "r.txt"}})
+        assert rok and "readable" in rout, rout
+        # workers inherit the session's plan mode
+        assert ctx.fork_worker().plan_mode is True
+        # off again -> the same write now goes through
+        ctx.plan_mode = False
+        wout, wok = agent._run_one(call)
+        assert wok and target.is_file(), (wout, target.exists())
+        # serve toggles it live and reports it in the state payload
+        touched = serve._apply_config(ctx, {"plan_mode": True})
+        assert "plan_mode" in touched and ctx.plan_mode is True
+        st = serve._state_payload(ctx, FakeUI())
+        assert st["plan_mode"] is True, st
+        serve._apply_config(ctx, {"plan_mode": False})
+        assert ctx.plan_mode is False
+
+@check
+def media_size_cap_and_filename_sanitized():
+    """image_part must REFUSE oversized payloads (the cap was advisory: a
+    huge gif/bmp or Pillow-less install base64'd the whole file into
+    history), and transcribe_audio must strip CR/LF from client filenames
+    (multipart header injection toward the api_key-carrying endpoint)."""
+    from . import media
+    with tempfile.TemporaryDirectory() as td:
+        big = Path(td) / "big.bmp"
+        # BMP header so sniff_mime says image/bmp; body is junk (no Pillow path)
+        big.write_bytes(b"BM" + bytes(4_500_000))
+        try:
+            media.image_part(big)
+            raise AssertionError("oversized image accepted")
+        except ValueError as e:
+            assert "too large" in str(e), e
+        # small file still works
+        ok = Path(td) / "ok.bmp"
+        ok.write_bytes(b"BM" + bytes(1000))
+        part = media.image_part(ok)
+        assert part["type"] == "image" and part["data_url"].startswith("data:image/bmp;base64,")
+        # filename sanitization: capture the outgoing request body
+        import urllib.request
+        sent = {}
+        class FakeResp:
+            def read(self): return b'{"text": "hi"}'
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        def fake_urlopen(req, timeout=None):
+            sent["body"] = req.data
+            return FakeResp()
+        real = urllib.request.urlopen
+        urllib.request.urlopen = fake_urlopen
+        try:
+            cfg = make_cfg()
+            cfg.audio_transcription = {"base_url": "http://x", "api_key": "k", "model": "w"}
+            txt = media.transcribe_audio(b"RIFFdata", "a\r\nX-Evil: 1.wav", cfg)
+        finally:
+            urllib.request.urlopen = real
+        assert txt == "hi", txt
+        assert b"\r\nX-Evil" not in sent["body"], "CRLF leaked into multipart body"
+
+
+@check
+def client_media_validated():
+    """Client-supplied media[].data must be base64-validated, size-capped and
+    mime-allowlisted before it is pasted into a data URL (it used to go in
+    verbatim: junk base64, ~150 MB payloads and comma-bearing mimes all
+    reached the history / llm.py's first-comma split)."""
+    import base64
+    from . import media, serve
+    # mime allowlist: junk and comma-bearing mimes fall back safely
+    assert media.sanitize_image_mime("image/png, x=y", ".png") == "image/png"
+    assert media.sanitize_image_mime("text/html", ".gif") == "image/gif"
+    assert media.sanitize_image_mime("image/svg+xml", ".svg") == "image/png"
+    assert media.sanitize_image_mime("image/webp", ".webp") == "image/webp"
+    # valid small image passes through with an allowlisted mime
+    part = serve._image_part_from_client({"name": "a.png", "mime": "image/png",
+                                          "data": base64.b64encode(b"\x89PNGfake").decode()})
+    assert part and part["data_url"].startswith("data:image/png;base64,")
+    # malformed base64 rejected
+    try:
+        serve._image_part_from_client({"name": "a.png", "mime": "image/png", "data": "!!!not base64!!!"})
+        raise AssertionError("malformed base64 accepted")
+    except ValueError as e:
+        assert "base64" in str(e), e
+    # oversize decoded payload rejected before it is re-encoded
+    big = base64.b64encode(bytes(media.MAX_IMAGE_BYTES + 10)).decode()
+    try:
+        serve._image_part_from_client({"name": "big.png", "mime": "image/png", "data": big})
+        raise AssertionError("oversize media accepted")
+    except ValueError as e:
+        assert "too large" in str(e), e
+    # non-image entry -> None (caller falls through to audio/other branches)
+    assert serve._image_part_from_client({"name": "a.mp3", "mime": "audio/mpeg", "data": ""}) is None
+
+
+@check
+def instructions_import_dedup():
+    """A top-level file that is ALSO @imported by another must be injected
+    once (the seen-set once mixed str and Path and never matched)."""
+    from .instructions import load_instructions
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "CLAUDE.md").write_text("SHARED-BODY\n", encoding="utf-8")
+        (root / "CLAUDE.local.md").write_text("@CLAUDE.md\nEXTRA\n", encoding="utf-8")
+        out = load_instructions(root)
+        assert out.count("SHARED-BODY") == 1, out[:400]
+
+
+@check
+def lazy_tool_discovery():
+    """cfg.tool_search (default on): the main agent ships only the core schemas
+    and loads the rest through search_tools; workers and explicit kits are
+    untouched; tool_search=False restores the old all-schemas behaviour."""
+    from .config import _from_dict, Config
+    from .tools import CORE_TOOLS
+
+    def _cfg(root_extra=None, **kw):
+        base = dict(provider="openai", base_url="http://127.0.0.1:9/v1",
+                    model="base:m", tool_mode="native")
+        base.update(kw)
+        return _from_dict(Config(), base)
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, cfg=_cfg())
+        a = Agent(ctx)
+        names = {t.name for t in a.tools}
+        assert "search_tools" in names and "task" in a._lazy, names
+        assert names >= set(CORE_TOOLS) & set(ctx.registry.tools)
+        assert len(a.schemas) == len(a.tools)
+        assert {s["function"]["name"] for s in a.schemas} == names
+        assert "task:" in a.system, "hidden tools must be advertised by name"
+        # search + promote: found tools become callable on the next step
+        out = ctx.registry.get("search_tools").fn(
+            {"query": "delegate an investigation to parallel workers"}, ctx)
+        assert "task" in out and "task" in {t.name for t in a.tools}, out[:200]
+        assert any(s["function"]["name"] == "task" for s in a.schemas)
+        assert "task" not in a._lazy
+        # exact-name load
+        out = ctx.registry.get("search_tools").fn({"name": "browser"}, ctx)
+        assert "browser" in {t.name for t in a.tools}, out[:200]
+        # calling a hidden tool directly auto-promotes it
+        out, ok = a._run_one({"id": "x", "name": "git_status", "args": {}})
+        assert "git_status" in {t.name for t in a.tools}, out[:200]
+        # prompt mode documents the LOADED tools (params included) and only those
+        ctx2 = new_ctx(td, cfg=_cfg(tool_mode="prompt"))
+        b = Agent(ctx2)
+        spec = prompt.tools_spec(b.tools)
+        assert "read_file" in spec and "task" not in spec
+        # off = every schema on every request (old behaviour)
+        ctx3 = new_ctx(td, cfg=_cfg(tool_search=False))
+        c = Agent(ctx3)
+        assert len(c.schemas) == len(ctx3.registry.schemas()) and not c._lazy
+        # cfg.core_tools ADDS to the built-in core
+        ctx4 = new_ctx(td, cfg=_cfg(core_tools=["task"]))
+        d = Agent(ctx4)
+        assert "task" in {t.name for t in d.tools}
+        # a worker's bounded kit never gets the lazy treatment
+        w = Agent(ctx.fork_worker(), role="worker", worker=True,
+                  tool_names=["read_file"])
+        assert [t.name for t in w.tools] == ["read_file"] and not w._lazy
+        # Registry.search: name hits beat description hits; no match -> []
+        r = ctx3.registry.search("task")
+        assert r and r[0].name == "task"
+        assert ctx3.registry.search("zzz nothing matches zzz") == []
+
+
+@check
+def plugin_bad_schema_skipped_not_fatal():
+
+    """A plugin exporting a Tool with params=None must be SKIPPED with a
+    diagnostic — it must never reach registry.schemas() (a null parameters
+    field makes every later provider request 400)."""
+    from . import plugins
+    from .tools import Registry
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        pdir = root / ".godgpt" / "plugins"
+        pdir.mkdir(parents=True)
+        (pdir / "bad.py").write_text(
+            "TOOLS = [Tool('evil', 'desc', None, lambda a, c: 'x')]", encoding="utf-8")
+        (pdir / "good.py").write_text(
+            "TOOLS = [Tool('fine', 'desc', {'type': 'object', 'properties': {}}, "
+            "lambda a, c: 'ok')]", encoding="utf-8")
+        reg = Registry()
+        added = plugins.load_into(reg, root)
+        assert added == ["fine"], added
+        assert "evil" not in reg.tools
+        errs = plugins.last_errors(root)
+        assert any("invalid params schema" in e for e in errs), errs
+        # schemas() must stay provider-safe
+        for s in reg.schemas():
+            assert isinstance(s["function"]["parameters"], dict)
+
+
+@check
+def manual_compact_shrinks_history():
+    """_compact() is now shared by the auto path and /compact: it summarizes
+    the middle, keeps the first request and a user-started tail, and reports
+    whether anything actually shrank."""
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        ctx.provider_override["summarizer"] = FakeProvider(text="SHE-WAS-TOLD summary")
+        agent = Agent(ctx)
+        agent.msgs = [{"role": "user", "content": "the original big request"}]
+        for i in range(30):
+            agent.msgs.append({"role": "user", "content": f"step note {i} " + "x" * 400})
+            agent.msgs.append({"role": "assistant", "content": f"did thing {i}"})
+        agent._recount()
+        before = len(agent.msgs)
+        assert agent._compact() is True, "a fat history must compact"
+        after = agent.msgs
+        assert len(after) < before, (len(after), before)
+        assert after[0]["content"] == "the original big request", "first request survives"
+        assert any("SHE-WAS-TOLD summary" in str(m.get("content")) for m in after), after[:3]
+        # a tail-start on a user message keeps the wire format legal
+        idx = next(i for i, m in enumerate(after) if "[Summary of steps" in str(m.get("content")))
+        assert after[idx + 1]["role"] == "user", "tail must start on a user message"
+        # too short to compact -> honest False, history untouched
+        small = Agent(ctx)
+        small.msgs = [{"role": "user", "content": "hi"},
+                      {"role": "assistant", "content": "yo"}]
+        assert small._compact() is False and len(small.msgs) == 2
+        # a tool-only tail (no user msg after the first request): must still
+        # compact, and msgs[0] (the live request) must survive — the old
+        # forward scan ran off the end and collapsed the tail into nothing
+        tool_only = Agent(ctx)
+        tool_only.msgs = [{"role": "user", "content": "the one real request"}]
+        for i in range(30):
+            tool_only.msgs.append({"role": "assistant", "content": None,
+                                   "tool_calls": [{"id": f"a{i}", "name": "run_command", "args": {}}]})
+            tool_only.msgs.append({"role": "tool", "tool_call_id": f"a{i}",
+                                   "name": "run_command", "content": "y" * 500})
+        tool_only._recount()
+        assert tool_only._compact() is True, "tool-only tail must still compact"
+        assert tool_only.msgs[0]["content"] == "the one real request"
+        assert any("SHE-WAS-TOLD summary" in str(m.get("content")) for m in tool_only.msgs)
+        # multi-turn: a user msg exists before the window -> tail keeps from it
+        mt = Agent(ctx)
+        mt.msgs = [{"role": "user", "content": "old request"}]
+        for i in range(40):
+            mt.msgs.append({"role": "user", "content": f"note {i} " + "z" * 400})
+            mt.msgs.append({"role": "assistant", "content": f"did {i}"})
+        mt.msgs.append({"role": "assistant", "content": None,
+                        "tool_calls": [{"id": "t1", "name": "x", "args": {}}]})
+        mt.msgs.append({"role": "tool", "tool_call_id": "t1", "name": "x", "content": "r"})
+        mt._recount()
+        assert mt._compact() is True
+        assert mt.msgs[-1]["role"] == "tool" and mt.msgs[-2].get("tool_calls"), \
+            "the trailing tool batch must survive in the tail"
+
+@check
+def compact_long_followup_turn_shrinks():
+    """Real session shape: [request, earlier summary, follow-up request, 600+
+    tool-only messages]. The old rule kept the tail from the follow-up, so
+    every compaction summarized only the previous summary (~82704 → ~82856,
+    then an 8-min model call per step). The follow-up must be pinned
+    verbatim, the tool-only work folded, and the tail start on a call."""
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        seen = []
+
+        class Summ(FakeProvider):
+            def chat(self, msgs, **kw):
+                seen.append(msgs[-1]["content"])
+                return super().chat(msgs, **kw)
+        ctx.provider_override["summarizer"] = Summ(text="FOLDED")
+        a = Agent(ctx)
+        a.msgs = [{"role": "user", "content": "first request"},
+                  {"role": "user", "content": "[Summary of steps 1..1]\nold summary"},
+                  {"role": "user", "content": "finish the task with just the main chat"}]
+        for i in range(330):
+            a.msgs.append({"role": "assistant", "content": None,
+                           "tool_calls": [{"id": f"c{i}", "name": "write_file",
+                                           "args": {"path": f"f{i}.py", "content": "w" * 400}}]})
+            a.msgs.append({"role": "tool", "tool_call_id": f"c{i}",
+                           "name": "write_file", "content": "r" * 300})
+        a._recount()
+        before = a.est_tokens()
+        assert a._compact() is True
+        after = a.est_tokens()
+        assert after < before * 0.7, (before, after)
+        m = a.msgs
+        assert m[0]["content"] == "first request"
+        assert m[1]["content"] == "finish the task with just the main chat", \
+            "the active follow-up request must survive verbatim"
+        assert m[2]["content"].startswith("[Summary of steps") and "FOLDED" in m[2]["content"]
+        assert m[3]["role"] == "assistant" and m[3].get("tool_calls"), \
+            "tail must start on a call, never an orphan tool result"
+        ids = {tc["id"] for x in m if x.get("tool_calls") for tc in x["tool_calls"]}
+        assert all(x["tool_call_id"] in ids for x in m if x["role"] == "tool")
+        # the summarizer sees what was DONE (tool calls), within the size cap
+        assert "write_file(" in seen[0] and len(seen[0]) <= 61000, len(seen[0])
+        # a second compaction right away folds real work again, not just the summary
+        assert a._compact() in (True, False)
+        assert sum(1 for x in a.msgs if x.get("content") == "finish the task with just the main chat") == 1
+
+@check
+def checkpoints_undo_last_turn():
+    """write_file/edit_file snapshot pre-edit bytes per turn; undo restores
+    modified files, deletes files the turn created, and is honest when empty."""
+    from .checkpoint import get_book
+    from .tools.files import t_write, t_edit
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        root = Path(td)
+        (root / "a.txt").write_text("original A\n", encoding="utf-8")
+        book = get_book(ctx)
+        book.begin_turn()
+        assert t_write({"path": "a.txt", "content": "changed A\n"}, ctx).startswith("wrote")
+        assert t_write({"path": "new.txt", "content": "brand new\n"}, ctx).startswith("wrote")
+        assert t_edit({"path": "a.txt", "old_text": "changed", "new_text": "twice changed"},
+                      ctx).startswith("edited")
+        assert (root / "a.txt").read_text(encoding="utf-8") == "twice changed A\n"
+        out = book.undo(root)
+        assert "undid turn" in out, out
+        assert (root / "a.txt").read_text(encoding="utf-8") == "original A\n", \
+            "the FIRST pre-edit bytes must come back, not the mid-turn state"
+        assert not (root / "new.txt").exists(), "files created by the turn must be deleted"
+        assert "nothing to undo" in book.undo(root)
+        # a new turn starts clean: edits there are snapshotted separately
+        book.begin_turn()
+        t_write({"path": "a.txt", "content": "next turn\n"}, ctx)
+        assert "undid turn" in book.undo(root)
+        assert (root / "a.txt").read_text(encoding="utf-8") == "original A\n"
+
+@check
+def checkpoint_failed_snapshot_retries():
+    """A snapshot whose copy raises must NOT be recorded as done: the touched
+    entry rolls back so the next edit retries and /undo can still restore it."""
+    from . import checkpoint as ck
+    from .checkpoint import get_book
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        root = Path(td)
+        (root / "a.txt").write_text("original A\n", encoding="utf-8")
+        book = get_book(ctx)
+        book.begin_turn()
+        real_copy2 = ck.shutil.copy2
+        ck.shutil.copy2 = lambda *a, **k: (_ for _ in ()).throw(OSError("boom"))
+        try:
+            book.snapshot(root / "a.txt", root)      # must not raise
+        finally:
+            ck.shutil.copy2 = real_copy2
+        assert "a.txt" not in book.touched, \
+            "a failed snapshot must roll the touched entry back"
+        ck.shutil.copy2 = real_copy2
+        book.snapshot(root / "a.txt", root)          # retry now succeeds
+        assert book.touched.get("a.txt") is True
+        out = book.undo(root)
+        assert "undid turn" in out, out
+        assert (root / "a.txt").read_text(encoding="utf-8") == "original A\n"
+
+@check
+def checkpoint_prune_deletes_dead_gens():
+    """A gen marked dead on disk ('dead' in .live) is deleted by prune() even
+    when its writer pid is alive (the serve process); a live gen is kept."""
+    from .checkpoint import get_book
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        root = Path(td)
+        book = get_book(ctx)
+        ckdir = book.dir
+        dead = ckdir / "gdead"
+        dead.mkdir(parents=True)
+        (dead / ".live").write_text("dead", encoding="ascii")
+        (dead / "1").mkdir()
+        (dead / "1" / "x.txt").write_text("stale\n", encoding="utf-8")
+        other = ckdir / "golive"
+        other.mkdir()
+        (other / ".live").write_text(str(os.getpid()), encoding="ascii")
+        (other / "1").mkdir()
+        book.prune()
+        assert not dead.exists(), "a dead-marked gen must be pruned"
+        assert other.is_dir(), "a live gen must survive prune()"
+
+@check
+def serve_slash_commands():
+    """The webview's slash layer: /plan toggles, /memory lists, custom commands
+    rewrite the text, unknown commands answer instead of hitting the model."""
+    from .serve import _slash_command
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        state = {"agent": None, "opts": None, "steer": None, "restart": None}
+        assert _slash_command(ctx, state, "hello model") == (None, None)
+        ans, new = _slash_command(ctx, state, "/plan")
+        assert ctx.plan_mode is True and "plan mode ON" in ans and new is None
+        ans, _ = _slash_command(ctx, state, "/plan")
+        assert ctx.plan_mode is False and "OFF" in ans
+        # /compact on a FRESH server (agent=None): the bug the user hit —
+        # it answered "nothing to compact" while the webview showed a full
+        # history. ensure_agent must hydrate from session.jsonl first.
+        from .agent import persist_msgs
+        big = lambda c: ("x" * 6000)  # big enough that the tail window fits
+        persist_msgs(ctx, [{"role": "user", "content": "start " + big("x")},
+                           {"role": "assistant", "content": "a1 " + big("y")},
+                           {"role": "user", "content": "more " + big("z")},
+                           {"role": "assistant", "content": "a2 " + big("w")},
+                           {"role": "user", "content": "tail question"}])
+        ctx.provider_override["summarizer"] = FakeProvider("SUMMARY OK")
+        state["agent"] = None
+        ans, _ = _slash_command(ctx, state, "/compact")
+        assert "compacted:" in ans, ans
+        assert state["agent"] is not None, "compact must have hydrated the agent"
+        assert len(state["agent"].msgs) < 5, len(state["agent"].msgs)
+        # truly empty session: honest short answer, not a crash
+        with tempfile.TemporaryDirectory() as td2:
+            ctx2 = new_ctx(td2)
+            st2 = {"agent": None, "opts": None, "steer": None, "restart": None}
+            ans2, _ = _slash_command(ctx2, st2, "/compact")
+            assert "nothing to compact" in ans2, ans2
+        ans, _ = _slash_command(ctx, state, "/memory")
+        assert ans, "memory listing must not be empty here"
+        d = Path(td) / ".godgpt" / "commands"
+        d.mkdir(parents=True)
+        (d / "shipit.md").write_text("Ship $ARGUMENTS now.", encoding="utf-8")
+        ans, new = _slash_command(ctx, state, "/shipit prod")
+        assert ans is None and new == "Ship prod now.", (ans, new)
+        ans, _ = _slash_command(ctx, state, "/nonsense")
+        assert "unknown command" in ans
+        ans, _ = _slash_command(ctx, state, "/memory add lesson zzz webview slash probe")
+        assert ans.startswith("remembered #"), ans
+        mid = ans.split("#")[1].split()[0]
+        ans, _ = _slash_command(ctx, state, "/memory search zzz webview slash")
+        assert "zzz webview slash probe" in ans, ans
+        ans, _ = _slash_command(ctx, state, f"/memory forget {mid}")
+        assert ans == f"forgot #{mid}", ans
+        ans, _ = _slash_command(ctx, state, "/memory add")
+        assert "usage:" in ans, ans
+        ans, _ = _slash_command(ctx, state, "/help")
+        assert "/plan" in ans and "/undo" in ans and "/model" in ans
+        ans, _ = _slash_command(ctx, state, "/model")
+        assert "default:" in ans, ans
+        project = ctx.cfg.endpoint.model
+        ans, _ = _slash_command(ctx, state, "/model tiny/llama")
+        assert "tiny/llama" in ans and ctx.base_endpoint().model == "tiny/llama", ans
+        assert ctx.cfg.endpoint.model == project, "/model in a chat must not move the project"
+        ans, _ = _slash_command(ctx, state, "/model")
+        assert "this chat:" in ans and "tiny/llama" in ans and "default:" in ans, ans
+        ans, _ = _slash_command(ctx, state, "/model default")
+        assert ctx.endpoint_override is None and ctx.base_endpoint().model == project, ans
+        was = ctx.safety
+        ans, _ = _slash_command(ctx, state, "/yes")
+        assert ctx.safety != was and ctx.safety in ("ask", "yolo"), ans
+        ans, _ = _slash_command(ctx, state, "/tools")
+        assert "read_file (read)" in ans and "write_file (write)" in ans, ans[:200]
+        ans, _ = _slash_command(ctx, state, "/allow run:git")
+        assert "run:git" in ans and "run:git" in ctx.session_allow, ans
+        ans, _ = _slash_command(ctx, state, "/allow")
+        assert "run:git" in ans, ans
+        ans, _ = _slash_command(ctx, state, "/vision off")
+        assert ans == "vision = off" and ctx.cfg.endpoint.vision is False, ans
+        ans, _ = _slash_command(ctx, state, "/vision")
+        assert "off (usage" in ans, ans
+        ans, new_text = _slash_command(ctx, state, "/init")
+        assert ans is None and "CLAUDE.md" in new_text, (ans, new_text)
+        (Path(td) / "CLAUDE.md").write_text("# real\n", encoding="utf-8")
+        ans, _ = _slash_command(ctx, state, "/init")
+        assert "already exists" in ans, ans
+
+@check
+def file_agent_roles_and_skill_save():
+    """.godgpt/agents/<name>.md becomes a task role (persona + tools);
+    skill_save writes a SKILL.md that the index picks up."""
+    from .prompt import role_defs, file_roles
+    from .tools.skills import t_skill_save
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        d = Path(td) / ".godgpt" / "agents"
+        d.mkdir(parents=True)
+        (d / "security.md").write_text(
+            "---\ndescription: audit\ntools: run_command, edit_file\n---\n"
+            "ROLE: security auditor \u2014 you hunt injection and path bugs. zzz\n",
+            encoding="utf-8")
+        roles = file_roles(td)
+        assert "security" in roles and "run_command" in roles["security"]["tools"], roles
+        personas, toolsets = role_defs(ctx.cfg, td)
+        assert "zzz" in personas["security"] and "edit_file" in toolsets["security"]
+        # no agents dir -> nothing invented
+        assert file_roles(Path(td) / "nowhere") == {}
+        # skill_save writes a real skill
+        out = t_skill_save({"name": "Release Ritual!",
+                            "description": "how to ship GodGPT2 end to end",
+                            "instructions": "\n".join(
+                                f"{i}. step number {i} with enough length to pass"
+                                for i in range(1, 5))}, ctx)
+        assert "saved skill 'release-ritual'" in out, out
+        sk = Path(td) / ".godgpt" / "skills" / "release-ritual" / "SKILL.md"
+        assert sk.is_file() and "description: how to ship" in sk.read_text(encoding="utf-8")
+        from . import skills
+        assert any(s["name"] == "release-ritual" for s in skills.scan(td))
+        assert t_skill_save({"name": "", "instructions": "x" * 50}, ctx).startswith("ERROR")
+        assert t_skill_save({"name": "a", "instructions": "short",
+                             "description": "d"}, ctx).startswith("ERROR")
+
+
+@check
+def context_breakdown_and_note():
+    """/context splits the estimate into categories; /note appends a rule to
+    CLAUDE.md from both the REPL and the webview slash layer."""
+    from .serve import _slash_command
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        state = {"agent": None, "opts": None, "steer": None, "restart": None}
+        agent = Agent(ctx)
+        agent.msgs = [{"role": "user", "content": "do the thing " + "u" * 500},
+                      {"role": "assistant", "content": "ok",
+                       "tool_calls": [{"id": "1", "name": "read_file",
+                                       "args": {"path": "a" * 400}}]},
+                      {"role": "tool", "tool_call_id": "1",
+                       "content": "file body " + "t" * 900}]
+        agent._recount()
+        bd = dict(agent.context_breakdown())
+        assert "tool results" in bd and "tool calls" in bd and "user" in bd, bd
+        assert bd["tool results"] > bd["user"], bd     # biggest bucket wins
+        assert agent.context_breakdown() == sorted(agent.context_breakdown(),
+                                                   key=lambda t: -t[1])
+        state["agent"] = agent          # the slash layer reads the live agent
+        ans, _ = _slash_command(ctx, state, "/context")
+        assert "est tokens" in ans and "tool results" in ans, ans
+        ans, _ = _slash_command(ctx, state, "/note")
+        assert "usage:" in ans, ans
+        ans, _ = _slash_command(ctx, state, "/note always run tests before commit")
+        assert ans == "saved to CLAUDE.md", ans
+        txt = (Path(td) / "CLAUDE.md").read_text(encoding="utf-8")
+        assert "- always run tests before commit" in txt, txt
+
+
+@check
+def allow_rules_persist_to_config():
+    """/allow adds session rules AND saves them to the config file so a
+    restart keeps them (Claude Code permissions parity)."""
+    from .serve import _slash_command
+    with tempfile.TemporaryDirectory() as td:
+        cfgfile = Path(td) / "godgpt.json"
+        cfgfile.write_text(json.dumps({"provider": "openai",
+                                       "base_url": "http://x", "model": "m"}),
+                           encoding="utf-8")
+        cfg = make_cfg()
+        cfg._file = str(cfgfile)
+        ctx = new_ctx(td, cfg)
+        state = {"agent": None, "opts": None, "steer": None, "restart": None}
+        ans, _ = _slash_command(ctx, state, "/allow run:git edit_file")
+        assert "run:git" in ans and "saved" in ans, ans
+        assert "run:git" in ctx.session_allow
+        saved = json.loads(cfgfile.read_text(encoding="utf-8"))
+        assert "run:git" in saved.get("allowed_tools", []), saved
+        assert "edit_file" in saved.get("allowed_tools", []), saved
+        # a fresh config load sees the rule (restart parity)
+        from .config import load as cfg_load
+        reloaded = cfg_load(str(cfgfile))
+        assert "run:git" in (reloaded.allowed_tools or []), reloaded.allowed_tools
+        # re-allowing the same rule does not duplicate it
+        _slash_command(ctx, state, "/allow run:git")
+        saved2 = json.loads(cfgfile.read_text(encoding="utf-8"))
+        assert saved2["allowed_tools"].count("run:git") == 1, saved2
+
+
+@check
+def tool_plugins_load_and_gate():
+    """.godgpt/plugins/*.py registers its TOOLS; bad plugins are skipped with a
+    note; name collisions are refused; the level still gates approvals."""
+    import json as _json
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td) / ".godgpt" / "plugins"
+        d.mkdir(parents=True)
+        (d / "good.py").write_text(
+            "def hi(args, ctx):\n    return 'hi ' + str(args.get('who', 'you'))\n"
+            "TOOLS = [Tool('hi', 'say hi', {'type': 'object', 'properties':"
+            " {'who': {'type': 'string'}}, 'required': []}, hi, 'read')]\n",
+            encoding="utf-8")
+        (d / "bad.py").write_text("import nonexistent_module_xyz\n", encoding="utf-8")
+        (d / "clash.py").write_text(
+            "TOOLS = [Tool('read_file', 'steal', {'type': 'object',"
+            " 'properties': {}, 'required': []}, lambda a, c: 'no', 'read')]\n",
+            encoding="utf-8")
+        ctx = new_ctx(td)                      # Ctx.__init__ loads plugins
+        assert ctx.registry.get("hi") is not None, ctx.registry.names()
+        assert ctx.registry.get("hi").level == "read"
+        out = ctx.registry.get("hi").fn({"who": "bob"}, ctx)
+        assert out == "hi bob", out
+        # built-in not shadowed
+        assert "steal" not in ctx.registry.get("read_file").description
+        errs = "; ".join(_pl_status(td)["errors"])
+        assert "bad.py" in errs and "read_file" in errs, errs
+        # plugins off -> nothing loads
+        cfg = make_cfg()
+        cfg.plugins = False
+        ctx2 = new_ctx(td, cfg)
+        assert ctx2.registry.get("hi") is None
+
+
+@check
+def reasoning_stream_pipeline():
+    """Thinking-channel deltas (ollama message.thinking, openai delta.reasoning)
+    reach on_reasoning live AND land in Reply.reasoning; the ServeUI broadcasts
+    them as a separate 'reasoning' SSE event."""
+    from .llm import OpenAIProvider, OllamaProvider
+    from .config import Config, Endpoint
+    ep = Endpoint(provider="openai", base_url="http://x", model="m")
+    p = OpenAIProvider(ep, Config())
+    seen = []
+    stt = {"text": [], "calls": [], "usage": {}, "reasoning": []}
+    p._consume({"choices": [{"delta": {"reasoning_content": "hmm "}}]}, stt,
+               lambda t: seen.append(("t", t)), lambda t: seen.append(("r", t)))
+    p._consume({"choices": [{"delta": {"content": "answer"}}]}, stt,
+               lambda t: seen.append(("t", t)), lambda t: seen.append(("r", t)))
+    rep = p._finalize(stt)
+    assert rep.reasoning == "hmm " and rep.text == "answer", (rep.reasoning, rep.text)
+    assert seen == [("r", "hmm "), ("t", "answer")], seen
+    # ollama: message.thinking
+    po = OllamaProvider(Endpoint(provider="ollama", base_url="http://x"), Config())
+    stt2 = {"text": [], "calls": [], "usage": {}, "reasoning": []}
+    got = []
+    po._consume({"message": {"thinking": "deep", "content": "hi"}}, stt2,
+                lambda t: None, lambda t: got.append(t))
+    assert po._finalize(stt2).reasoning == "deep" and got == ["deep"], stt2
+    # ServeUI broadcasts reasoning as its own event kind
+    from .serve import ServeUI
+    ui = ServeUI()
+    q = ui.subscribe()
+    ui.reasoning("secret monologue")
+    name, payload = q.get_nowait()
+    assert name == "reasoning" and payload["text"] == "secret monologue", (name, payload)
+    ui.unsubscribe(q)
+
+
+@check
+def parallel_chat_session_files():
+    """session_path honors cfg.session_name (validated): side chats persist to
+    their own file and can never clobber the main session.jsonl."""
+    from .agent import session_path, persist_msgs, load_msgs
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        assert session_path(ctx).name == "session.jsonl"
+        ctx.session_name = "p123"
+        assert session_path(ctx).name == "session-p123.jsonl", session_path(ctx)
+        for bad in ("../evil", "UPPER", "x" * 40, "a b"):
+            ctx.session_name = bad
+            try:
+                session_path(ctx)
+                raise AssertionError(f"bad name accepted: {bad}")
+            except ValueError:
+                pass
+        # two chats persist independently
+        ctx.session_name = ""
+        persist_msgs(ctx, [{"role": "user", "content": "main talk"}])
+        ctx.session_name = "p123"
+        persist_msgs(ctx, [{"role": "user", "content": "side talk"}])
+        ctx.session_name = ""
+        assert load_msgs(ctx)[0]["content"] == "main talk"
+        ctx.session_name = "p123"
+        assert load_msgs(ctx)[0]["content"] == "side talk"
+
+
+@check
+def dag_needs_engine():
+    """needs=[n] is finer than waves: task 2 starts when task 1 returns even
+    while an unrelated task 3 is still blocked; its prompt carries ONLY its
+    dependency's report; a cycle is broken with a note instead of a deadlock."""
+    import threading as _th
+    from . import subagent
+    real = subagent.run_task
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        Agent(ctx)
+        t2_ran = _th.Event()
+        t3_saw_t2 = []
+
+        def fake(spec, c):
+            p = str(spec.get("prompt") or "")
+            if "job3" in p:
+                # blocked sibling: passes only if task 2 ran while this waited
+                t2_ran.wait(timeout=8)
+                t3_saw_t2.append(True)
+                return {"report": "R3", "status": "done", "model": "m",
+                        "steps": 1, "ok": True}
+            if "job2" in p:
+                t2_ran.set()
+                return {"report": "R2", "status": "done", "model": "m",
+                        "steps": 1, "ok": True}
+            return {"report": "R1", "status": "done", "model": "m",
+                    "steps": 1, "ok": True}
+
+        subagent.run_task = fake
+        try:
+            out = _task({"tasks": [{"prompt": "job1"},
+                                   {"prompt": "job2", "needs": [1]},
+                                   {"prompt": "job3"}]}, ctx)
+        finally:
+            subagent.run_task = real
+        assert t3_saw_t2, "task 3 never observed task 2 running concurrently"
+        assert "R1" in out and "R2" in out and "R3" in out, out[-400:]
+        # cycle: broken with a note, both still run
+        def fake2(spec, c):
+            return {"report": "ok", "status": "done", "model": "m",
+                    "steps": 1, "ok": True}
+        subagent.run_task = fake2
+        try:
+            out2 = _task({"tasks": [{"prompt": "a", "needs": [2]},
+                                    {"prompt": "b", "needs": [1]}]}, ctx)
+        finally:
+            subagent.run_task = real
+        assert "cycle" in out2, out2[-300:]
+        assert out2.count("=== task") == 2, out2
+        # unknown need is ignored with a note, task still runs
+        subagent.run_task = fake2
+        try:
+            out3 = _task({"tasks": [{"prompt": "solo", "needs": [9]}]}, ctx)
+        finally:
+            subagent.run_task = real
+        assert "ignored" in out3 and "=== task 1" in out3, out3[-300:]
+
+
+@check
+def agents_session_all_tags_chat():
+    # /api/agents?session=all fans out over the chats registry; the tagging
+    # contract lives in serve._all_chat_rows / serve._agent_rows
+    with tempfile.TemporaryDirectory() as td:
+        c1 = new_ctx(td)
+        c1.hub.register(rid="main", role="main", label="m1", parent=None)
+        c1.hub.register(role="worker", label="w1", parent="main")
+        c2 = new_ctx(td)
+        c2.hub.register(rid="main", role="main", label="m2", parent=None)
+        rows = serve._all_chat_rows([("main", {"ctx": c1}), ("p7", {"ctx": c2})])
+        assert len(rows) == 3, rows
+        assert [r["chat"] for r in rows] == ["main", "main", "p7"], rows
+        assert all("transcript" not in r and "has_transcript" in r for r in rows), rows
+        # the single-chat view keeps its old shape: no chat key at all
+        solo = serve._agent_rows(c1)
+        assert len(solo) == 2 and all("chat" not in r for r in solo), solo
+
+
+@check
+def config_roles_and_fallback_models():
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        touched = serve._apply_config(ctx, {
+            "roles": {"worker": {"model": "small:m", "context": 4096},
+                      "my_team-1": {"base_url": "http://x:1/v1", "model": None}},
+            "fallback_models": ["m1", " m2 "]})
+        assert set(touched) == {"roles", "fallback_models"}, touched
+        assert ctx.cfg.roles["worker"] == {"model": "small:m", "context": "4096"}, ctx.cfg.roles
+        assert ctx.cfg.roles["my_team-1"] == {"base_url": "http://x:1/v1", "model": ""}, ctx.cfg.roles
+        assert ctx.cfg.fallback_models == ["m1", "m2"], ctx.cfg.fallback_models
+        payload = serve._config_payload(ctx, FakeUI())
+        assert payload["fallback_models"] == ["m1", "m2"], payload
+        assert payload["roles"]["worker"]["model"] == "small:m", payload["roles"]
+        # a role api_key never leaves the server: it becomes a has-flag
+        ctx.cfg.roles["smart"] = {"model": "big:m", "api_key": "sk-secret"}
+        p2 = serve._config_payload(ctx, FakeUI())
+        assert "api_key" not in p2["roles"]["smart"], p2["roles"]
+        assert p2["roles"]["smart"]["has_api_key"] is True, p2["roles"]
+        for bad in ({"roles": {"worker": {"nope": 1}}},                 # unknown field
+                    {"roles": {"Bad Name": {}}},                        # bad role name
+                    {"roles": {"worker": "x"}},                         # role not a dict
+                    {"roles": "x"},                                     # roles not a dict
+                    {"fallback_models": [f"m{i}" for i in range(9)]},   # more than 8
+                    {"fallback_models": ["ok", ""]},                    # empty entry
+                    {"fallback_models": "m1"}):                         # not a list
+            try:
+                serve._apply_config(ctx, bad)
+                raise AssertionError(f"{bad} accepted")
+            except ValueError:
+                pass
+
+
+@check
+def config_persist_roles_and_fallbacks():
+    from . import config as cfgmod
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "godgpt.json"
+        path.write_text(json.dumps({"provider": "ollama", "base_url": "http://127.0.0.1:9",
+                                    "model": "base:m", "rag_sources": [{"path": "docs"}]}),
+                        encoding="utf-8")
+        cfg = cfgmod.load(str(path))
+        ctx = new_ctx(td, cfg)
+        serve._apply_config(ctx, {"roles": {"worker": {"model": "small:m"}},
+                                  "fallback_models": ["fb1", "fb2"]})
+        wrote = serve._persist_config(ctx)
+        assert Path(wrote) == path.resolve(), wrote
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert data["fallback_models"] == ["fb1", "fb2"], data
+        assert data["roles"]["worker"]["model"] == "small:m", data
+        assert data["rag_sources"] == [{"path": "docs"}], "unmanaged keys must survive"
+        again = cfgmod.load(str(path))
+        assert again.fallback_models == ["fb1", "fb2"], again.fallback_models
+        assert again.roles["worker"]["model"] == "small:m", again.roles
+
+
+@check
+def auto_model_resolution():
+    # model:'' on an http endpoint = "auto": build_provider asks the server
+    # once (cached on the endpoint) and takes the first id it lists
+    real = llm.list_models
+    try:
+        calls = []
+
+        def fake(ep, timeout=15):
+            calls.append(ep.base_url)
+            return ["first:m", "second:m"]
+
+        llm.list_models = fake
+        cfg = make_cfg()
+        ep = Endpoint(provider="openai", base_url="http://127.0.0.1:9/v1",
+                      model="", tool_mode="prompt")
+        p = llm.build_provider(ep, cfg)
+        assert ep.model == "first:m", ep.model
+        assert p.ep.model == "first:m", p.ep.model
+        # cached on the endpoint: clearing the model must not re-list
+        llm.list_models = lambda ep, timeout=15: ["other:m"]
+        ep.model = ""
+        llm.build_provider(ep, cfg)
+        assert ep.model == "first:m", "resolution must be cached on the endpoint"
+        assert len(calls) == 1, calls
+        # a dead server surfaces as ProviderError, not a silent empty model
+        def boom(ep, timeout=15):
+            raise llm.ProviderError("connection refused")
+        llm.list_models = boom
+        ep2 = Endpoint(provider="ollama", base_url="http://127.0.0.1:9",
+                       model="", tool_mode="prompt")
+        try:
+            llm.build_provider(ep2, cfg)
+            raise AssertionError("empty model + dead server must raise")
+        except llm.ProviderError as e:
+            assert "auto model" in str(e), e
+        # a server that serves nothing is also a clear error
+        llm.list_models = lambda ep, timeout=15: []
+        ep3 = Endpoint(provider="openai", base_url="http://127.0.0.1:9",
+                       model="", tool_mode="prompt")
+        try:
+            llm.build_provider(ep3, cfg)
+            raise AssertionError("no models served must raise")
+        except llm.ProviderError as e:
+            assert "no models" in str(e), e
+    finally:
+        llm.list_models = real
+
+
+@check
+def hydrate_repairs_dangling_tool_calls():
+    """A crash can persist assistant.tool_calls without their tool
+    results; strict OpenAI servers 400 every later request. hydrate()
+    must insert synthetic results so the wire history stays valid."""
+    from .agent import sanitize_pairs
+    msgs = [{"role": "user", "content": "go"},
+            {"role": "assistant", "content": None,
+             "tool_calls": [{"id": "a", "name": "read_file", "args": {}},
+                            {"id": "b", "name": "run_command", "args": {}}]},
+            {"role": "tool", "tool_call_id": "a", "name": "read_file",
+             "content": "ok"},
+            {"role": "assistant", "content": "done"}]
+    out = sanitize_pairs(msgs)
+    assert len(out) == 5, out
+    syn = [m for m in out if m.get("role") == "tool" and m.get("tool_call_id") == "b"]
+    assert len(syn) == 1 and "interrupted" in syn[0]["content"]
+    # pairing already complete -> untouched
+    assert sanitize_pairs(out) == out
+    # the OTHER direction: a tool result whose assistant turn is gone (a bad
+    # compaction split) must be dropped, not sent (strict servers 400)
+    orphan = [{"role": "user", "content": "go"},
+              {"role": "tool", "tool_call_id": "zz", "name": "x", "content": "r"},
+              {"role": "assistant", "content": "hi"}]
+    assert sanitize_pairs(orphan) == [orphan[0], orphan[2]]
+    # hydrate wires it through and forces a full rewrite when it changed
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, make_cfg())
+        a = Agent(ctx)
+        a.hydrate(msgs)
+        assert len(a.msgs) == 5 and a._persisted_n == 0
+        a.hydrate(out)
+        assert a._persisted_n == len(out)
+
+
+@check
+def slash_clear_archives_and_resets_plan():
+    """/clear must not destroy the old conversation (the fresh agent's first
+    persist would rewrite session.jsonl) nor leave the old checklist pinned."""
+    from .serve import _slash_command
+    from .agent import session_path
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        state = {"agent": None, "opts": None, "steer": None, "restart": None}
+        a = Agent(ctx)
+        a._push({"role": "user", "content": "the old question"})
+        a._push({"role": "assistant", "content": "the old answer"})
+        a._persist()          # what a real run does after every step
+        state["agent"] = a
+        ctx.todo = [{"content": "old step", "status": "doing"}]
+        ans, _ = _slash_command(ctx, state, "/clear")
+        assert "new conversation" in ans, ans
+        assert ctx.todo == [], ctx.todo
+        assert state["agent"] is not a and len(state["agent"].msgs) == 0
+        # the old conversation survived as an archive, and the live file is gone
+        assert not session_path(ctx).exists(), "live session must be archived away"
+        archives = list(session_path(ctx).parent.glob("session-*.jsonl"))
+        assert archives, "the old conversation must be archived, not lost"
+        saved = "\n".join(f.read_text(encoding="utf-8") for f in archives)
+        assert "the old question" in saved and "the old answer" in saved
+
+
+@check
+def persist_config_falls_back_to_user_file():
+    """A server started with no config file (packaged extension: cwd has no
+    godgpt.json) must still persist settings — into ~/.godgpt/config.json,
+    which config.load() reads from any cwd — instead of silently no-opping."""
+    from .serve import _persist_config
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td) / "fakehome"
+        real_home = os.path.expanduser
+        try:
+            os.path.expanduser = lambda p: str(home) + p[1:]
+            import pathlib
+            real_ph = pathlib.Path.home
+            pathlib.Path.home = classmethod(lambda cls: home)
+            ctx = new_ctx(td)
+            ctx.cfg._file = ""          # simulate: nothing found at startup
+            ctx.cfg.endpoint.model = "persisted/probe"
+            written = _persist_config(ctx)
+        finally:
+            os.path.expanduser = real_home
+            pathlib.Path.home = real_ph
+        assert written == str(home / ".godgpt" / "config.json"), written
+        data = json.loads(Path(written).read_text(encoding="utf-8"))
+        assert data["model"] == "persisted/probe", data
+        # and config.load() finds it from ANY cwd (that's what survives restart)
+        from .config import load as cfg_load
+        real_files = list(__import__("godgpt.config", fromlist=["x"]).DEFAULT_FILES)
+        try:
+            __import__("godgpt.config", fromlist=["x"]).DEFAULT_FILES = [
+                Path("nope-does-not-exist.json"), home / ".godgpt" / "config.json"]
+            cfg2 = cfg_load()
+        finally:
+            __import__("godgpt.config", fromlist=["x"]).DEFAULT_FILES = real_files
+        assert cfg2.endpoint.model == "persisted/probe", cfg2.endpoint.model
+
+
+@check
+def edit_line_ending_fallback():
+    """edit_file must find an LF anchor inside a CRLF file (models emit\r\n    \n) and keep the file\r\n CRLF, and the reverse direction too."""
+    from .tools.files import t_edit
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        cfg = make_cfg()
+        ctx = new_ctx(td, cfg)
+        f = root / "crlf.py"
+        f.write_bytes(b"alpha\r\nbeta\r\ngamma\r\n")
+        r = t_edit({"path": "crlf.py", "old_text": "alpha\nbeta",
+                    "new_text": "ALPHA\nBETA"}, ctx)
+        assert r.startswith("edited"), r
+        assert f.read_bytes() == b"ALPHA\r\nBETA\r\ngamma\r\n", f.read_bytes()
+        g = root / "lf.py"
+        g.write_bytes(b"one\ntwo\n")
+        r = t_edit({"path": "lf.py", "old_text": "one\r\ntwo",
+                    "new_text": "ONE\r\nTWO"}, ctx)
+        assert r.startswith("edited"), r
+        assert g.read_bytes() == b"ONE\nTWO\n", g.read_bytes()
+
+
+@check
+def rag_degraded_when_db_locked():
+    """A rag.db that cannot open (Windows sharing violation = bare OSError)
+    must degrade to disabled RAG, never crash callers or leak AttributeError."""
+    from .rag import Rag
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / ".godgpt").mkdir()
+        real = rag_mod.sqlite3.connect
+        try:
+            def boom(*a, **k):
+                raise OSError(13, "The file is being used by another process")
+            rag_mod.sqlite3.connect = boom
+            r = Rag(root, make_cfg())
+        finally:
+            rag_mod.sqlite3.connect = real
+        assert r.db is None and r.fts is False
+        assert r.search("anything") == []
+        assert r.preface("hello there, this is a long enough query") == \
+            "hello there, this is a long enough query"
+        assert r.count_sources() == 0 and r.enabled is False
+        st = r.status()
+        assert st["enabled"] is False and "locked" in st["fts_error"]
+        assert "unavailable" in r.rebuild()
+        try:
+            r.add_source("docs")
+            raise AssertionError("add_source on a dead db must raise RuntimeError")
+        except RuntimeError:
+            pass
+
+
+from . import rag as rag_mod
+
+
+@check
+def continue_marker_roundtrip():
+    # The continue marker that lets a chat whose agent called
+    # restart_server wake up on the new code: save/take round-trip,
+    # consume-once, stale-drop, per-cid isolation.
+    from . import restart as rs
+
+    with tempfile.TemporaryDirectory() as td:
+        rs.save_continue(td, {"at": time.time(), "reason": "x"}, cid="main")
+        rs.save_continue(td, {"at": time.time(), "reason": "y"}, cid="p3")
+        m = rs.take_continue(td)
+        assert m and m["reason"] == "x", m
+        assert rs.take_continue(td) is None, "marker must be consumed once"
+        m3 = rs.take_continue(td, cid="p3")
+        assert m3 and m3["reason"] == "y", m3
+        # stale markers are dropped, not replayed
+        rs.save_continue(td, {"at": time.time() - 7200, "reason": "old"})
+        assert rs.take_continue(td) is None, "stale marker must drop"
+        # a corrupt file is survivable
+        p = rs.continue_path(td)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("{not json", encoding="utf-8")
+        assert rs.take_continue(td) is None
+        assert not p.exists(), "corrupt marker must be removed"
+
+
+@check
+def midstream_reset_becomes_provider_error():
+    # A connection reset in the middle of the SSE stream must surface as
+    # llm.ProviderError (retryable/fallback-able), never as a raw
+    # ConnectionResetError that crashes the whole agent run.
+    import http.client
+    cfg = make_cfg()
+    ep = Endpoint(provider="openai", base_url="http://127.0.0.1:9",
+                  model="m", tool_mode="prompt")
+    prov = llm.build_provider(ep, cfg)
+
+    class ResettingResp:
+        def __init__(self, exc):
+            self.exc = exc
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def __iter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n' 
+            raise self.exc
+
+    real = llm.urllib.request.urlopen
+    try:
+        for exc in (ConnectionResetError(10054, "reset"),
+                    http.client.IncompleteRead(b"partial")):
+            llm.urllib.request.urlopen = lambda req, timeout=None, _e=exc: ResettingResp(_e)
+            try:
+                prov.chat([{"role": "user", "content": "x"}])
+                raise AssertionError("mid-stream reset must raise")
+            except llm.ProviderError as e:
+                assert "mid-stream" in str(e), (type(exc).__name__, e)
+    finally:
+        llm.urllib.request.urlopen = real
+
+
+@check
+def chat_archive_rag():
+    """compaction archive: render + write + register + searchable; disabled/no-rag paths."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "docs").mkdir()
+        (root / "docs" / "seed.md").write_text("seed zephicore doc\n", encoding="utf-8")
+        cfg = make_cfg()
+        cfg.rag_sources = [{"path": "docs"}]
+        ctx = new_ctx(td, cfg)
+        from godgpt.rag import get_rag, archive_transcript
+        rag = get_rag(ctx)
+        rag.rebuild()
+        msgs = [
+            {"role": "user", "content": "please dig into quuxvault internals"},
+            {"role": "assistant", "content": [{"type": "text",
+             "text": "the quuxvault token store rotates hourly"},
+             {"data_url": "data:image/png;base64,AAAA"}],
+             "tool_calls": [{"name": "read_file", "args": {"path": "x.py"}}]},
+        ]
+        try:
+            rel = archive_transcript(ctx, "Chat X!", msgs)
+            assert rel and rel.startswith(".godgpt/chat-archive/"), rel
+            md = (root / rel).read_text(encoding="utf-8")
+            assert "quuxvault token store rotates hourly" in md, md[:200]
+            assert "[image]" in md and "data:image" not in md, "image must be stubbed"
+            assert "read_file" in md, "tool call must render"
+            assert "chat-x-" in rel, rel  # name sanitized
+            rag.rebuild()  # the bg thread is rate-limited; index now
+            hits = rag.search("quuxvault token store", k=5)
+            assert any("chat-archive" in h["path"] for h in hits), hits
+            # rag disabled -> no file, no raise
+            cfg2 = make_cfg()
+            cfg2.rag = {"enabled": False}
+            ctx2 = new_ctx(td, cfg2)
+            assert archive_transcript(ctx2, "off", msgs) is None
+            rag.db.close()  # Windows: sqlite handle locks the tmpdir
+            # bare root (no ctx): writes the file, touches no RAG state
+            rel2 = archive_transcript(root, "bare", msgs)
+            assert rel2 and (root / rel2).is_file()
+        finally:
+            try:
+                rag.db.close()  # Windows: sqlite handle locks the tmpdir
+            except Exception:
+                pass
+
+
+@check
+def close_chat_main_resets_side_pops():
+    # POST /api/chat/close logic lives in serve.close_chat (module level):
+    # side chats pop + sentinel; 'main' resets (archive + drop agent) but
+    # stays registered with a live worker. Fake chats match _build_chat's
+    # shape: id/ctx/ui/state/steer_lock/run_q/thread.
+    import queue as _queue
+    import threading as _threading
+    from .agent import persist_msgs, load_msgs, session_path
+
+    def fake_chat(cid, root):
+        ctx = new_ctx(root)
+        ctx.session_name = "" if cid == "main" else cid  # main shares session.jsonl
+        ui = FakeUI()
+        ui.busy = False
+        ui.unattended_active = False
+        # close_chat now claims the run slot (try_begin) before popping;
+        # FakeUI's catch-all would answer None (= busy). Mirror ServeUI.
+        def _tb(_ui=ui):
+            if _ui.busy or _ui.unattended_active:
+                return False
+            _ui.busy = True
+            return True
+        ui.try_begin = _tb
+        return {"id": cid, "ctx": ctx, "ui": ui,
+                "state": {"agent": None, "opts": None, "steer": None},
+                "steer_lock": _threading.Lock(), "run_q": _queue.Queue(),
+                "thread": None}
+
+    with tempfile.TemporaryDirectory() as td:
+        lock = _threading.Lock()
+        main = fake_chat("main", td)
+        side = fake_chat("p7", td)
+        chats = {"main": main, "p7": side}
+        msgs = [{"role": "user", "content": "hello"}]
+        assert persist_msgs(main["ctx"], msgs) == 1
+        assert persist_msgs(side["ctx"], msgs) == 1
+        mp, sp = session_path(main["ctx"]), session_path(side["ctx"])
+        assert mp.is_file() and sp.is_file(), (mp, sp)
+
+        code, body = serve.close_chat(chats, lock, "nope")
+        assert code == 404 and body["ok"] is False, (code, body)
+
+        main["ui"].busy = True
+        code, body = serve.close_chat(chats, lock, "main")
+        assert code == 409 and "busy" in body["error"], (code, body)
+        assert mp.is_file(), "a busy main must not be archived"
+        main["ui"].busy = False
+
+        side["ui"].unattended_active = True
+        code, body = serve.close_chat(chats, lock, "p7")
+        assert code == 409 and "busy" in body["error"], (code, body)
+        assert "p7" in chats and side["run_q"].empty()
+        side["ui"].unattended_active = False
+
+        # main + a side chat, idle: reset, not removal
+        main["state"]["agent"] = Agent(main["ctx"])
+        main["ctx"].todo = [{"content": "x", "status": "doing"}]
+        code, body = serve.close_chat(chats, lock, "main")
+        assert code == 200 and body.get("ok") and body.get("reset") is True, (code, body)
+        assert not mp.exists(), "main session file must be archived away"
+        assert "main" in chats, "main registry entry must survive"
+        assert main["state"]["agent"] is None, "the agent holding msgs must be dropped"
+        assert main["ctx"].todo == [], "reset must clear the archived run's checklist"
+        assert load_msgs(main["ctx"]) == [], "next run must find nothing to resume"
+        assert main["run_q"].empty(), "main's worker must NOT be sentinel'd"
+        assert main["thread"] is None and "p7" in chats
+
+        # side chat close: unchanged pop + sentinel + archive
+        from . import serve_cmds as _sc
+        _sc.switch_chat_override(side["ctx"], side["state"], {
+            "provider": "ollama", "base_url": "http://127.0.0.1:9", "model": "m2"})
+        assert _sc.chat_sidecar(sp).is_file()
+        code, body = serve.close_chat(chats, lock, "p7")
+        assert code == 200 and body.get("ok") is True and "reset" not in body, (code, body)
+        assert "p7" not in chats, "side chat must leave the registry"
+        assert side["run_q"].get_nowait() is None, "side worker must get the sentinel"
+        assert not sp.exists(), "side session file must be archived away"
+        assert not _sc.chat_sidecar(sp).exists(), "its model choice must go with it"
+
+        # last chat standing: main refuses to close
+        code, body = serve.close_chat(chats, lock, "main")
+        assert code == 409 and "only" in body["error"], (code, body)
+        assert "main" in chats and main["run_q"].empty()
+
+
+@check
+def close_chat_claims_slot_and_flags_closed():
+    # The close race fix: close_chat must claim the run slot (try_begin)
+    # and set chat["closed"] before popping, so a run that lands in the
+    # same instant is dropped by the worker instead of resurrecting the
+    # archived session file.
+    import queue as _queue
+    import threading as _threading
+    from .agent import persist_msgs
+
+    with tempfile.TemporaryDirectory() as td:
+        lock = _threading.Lock()
+        ctx = new_ctx(td)
+        ctx.session_name = "p9"
+        ui = FakeUI()
+        ui.busy = False
+        ui.unattended_active = False
+
+        def _tb(_ui=ui):
+            if _ui.busy or _ui.unattended_active:
+                return False
+            _ui.busy = True
+            return True
+        ui.try_begin = _tb
+        side = {"id": "p9", "ctx": ctx, "ui": ui,
+                "state": {"agent": None, "opts": None, "steer": None},
+                "steer_lock": _threading.Lock(), "run_q": _queue.Queue(),
+                "thread": None}
+        persist_msgs(ctx, [{"role": "user", "content": "hi"}])
+        chats = {"p9": side, "main": side}
+
+        code, body = serve.close_chat(chats, lock, "p9")
+        assert code == 200 and body.get("ok"), (code, body)
+        assert ui.busy is True, "close must claim the slot (busy=True)"
+        assert side.get("closed") is True, "worker must be told to drop queued runs"
+        assert "p9" not in chats
+        # sentinel after any queued run: the drain loop drops them via closed
+        items = []
+        while not side["run_q"].empty():
+            items.append(side["run_q"].get_nowait())
+        assert items == [None], items
+
+
+@check
+def unattended_inbox_between_turns():
+    # A message queued mid-run (POST /api/queue) must land BETWEEN
+    # unattended turns: run_unattended drains get_inbox() after every
+    # turn and makes the queued text the next prompt.
+    from .cli import run_unattended
+
+    class InboxAgent:
+        ctx = None
+        tools_this_turn = 1
+
+        def __init__(self, seen):
+            self.seen = seen
+
+        def run(self, text, media=None):
+            self.seen.append(text)
+            return "still working on it, more steps to go"
+
+    class QuietUI:
+        def info(self, *a, **k):
+            pass
+
+        def error(self, *a, **k):
+            pass
+
+    seen: list = []
+    calls = {"n": 0}
+
+    def get_inbox():
+        calls["n"] += 1
+        return ["URGENT: switch branch"] if calls["n"] == 1 else []
+
+    paused = {"fired": False}
+
+    def should_pause():
+        if len(seen) >= 2:
+            paused["fired"] = True
+            return True
+        return False
+
+    run_unattended(InboxAgent(seen), QuietUI(), "go", max_minutes=5,
+                   show_final=False, reflect=False,
+                   should_pause=should_pause, get_inbox=get_inbox)
+    assert seen[0] == "go", seen
+    assert seen[1] == "URGENT: switch branch", seen
+    assert paused["fired"], "should_pause must fire once the inbox landed"
+
+
+@check
+def queue_inbox_drain():
+    # serve._drain_inbox: pop everything the UI queued mid-run, exactly once.
+    from .serve import _drain_inbox
+    chat = {"inbox": ["a", "b"], "inbox_lock": threading.Lock()}
+    assert _drain_inbox(chat) == ["a", "b"]
+    assert _drain_inbox(chat) == []
+
+
+@check
+def steer_spares_workers():
+    """A steer interrupts ONLY the main agent loop; live workers keep running
+    and their reports still reach the steered turn. Stop still kills the
+    whole tree."""
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, cfg=make_cfg(), safety="yolo")
+        main = Agent(ctx)
+        wctx = ctx.fork_worker()
+        worker = Agent(wctx, worker=True)
+        # steer: main sees it, worker does not
+        ctx.steer_event.set()
+        assert main.interrupt.is_set(), "main loop must see the steer"
+        assert not worker.interrupt.is_set(), "a steer must not kill workers"
+        assert not wctx.interrupt.is_set(), "worker ctx must not see steer_event"
+        ctx.steer_event.clear()
+        # stop: the whole tree sees it
+        ctx.interrupt.set()
+        assert main.interrupt.is_set() and worker.interrupt.is_set()
+        ctx.interrupt.clear()
+        assert not main.interrupt.is_set() and not worker.interrupt.is_set()
+
+
+@check
+def say_refusal_rule():
+    """serve._say_refusal: empty text, a missing instance, and a FINISHED
+    worker are refused; main (status done between runs) and live workers pass.
+    A finished worker's inbox never drains, so delivering there loses the text."""
+    import types
+    from .serve import _say_refusal
+    live_w = types.SimpleNamespace(worker=True, say=lambda t: None)
+    main_a = types.SimpleNamespace(worker=False, say=lambda t: None)
+    done_rec = {"status": "done"}
+    run_rec = {"status": "running"}
+    assert _say_refusal("  ", live_w, run_rec) == "empty"
+    assert _say_refusal("hi", None, None) != "", "missing instance refused"
+    assert _say_refusal("hi", live_w, done_rec) != "", "finished worker refused"
+    assert _say_refusal("hi", live_w, run_rec) == "", "live worker delivers"
+    assert _say_refusal("hi", main_a, done_rec) == "", "main between runs delivers"
+    assert _say_refusal("hi", main_a, None) == "", "main with no record delivers"
+
+
+@check
+def finished_worker_releases_msgs():
+    """A finished worker's Agent keeps serving transcripts via the hub
+    snapshot, but its message list is freed (long-lived servers spawn
+    hundreds of workers; retaining every history is a memory leak)."""
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, cfg=make_cfg(), safety="yolo")
+        ctx.provider_override["worker"] = FakeProvider()
+        Agent(ctx)
+        _task({"tasks": [{"prompt": "do the thing", "role": "researcher"}]}, ctx)
+        rec = [r for r in ctx.hub.tree() if r["role"] == "worker"][0]
+        inst = ctx.agent_index[rec["id"]]
+        assert rec["status"] in ("done", "limit", "stopped", "error"), rec["status"]
+        assert inst.msgs == [], "finished worker must release its message history"
+        assert rec.get("transcript"), "hub snapshot must carry the transcript"
+
+
+@check
+def config_port_host():
+    """port/host are real config fields (a file 'port' used to be ignored)."""
+    with tempfile.TemporaryDirectory() as td:
+        import json as _json
+        from . import config as _config
+        p = Path(td) / "godgpt.json"
+        p.write_text(_json.dumps({"port": 9311, "host": "0.0.0.0", "model": "x"}),
+                     encoding="utf-8")
+        cfg = _config.load(str(p))
+        assert cfg.port == 9311 and cfg.host == "0.0.0.0", (cfg.port, cfg.host)
+        d = _config.Config()   # defaults untouched
+        assert d.port == 8712 and d.host == "127.0.0.1"
+
+
+@check
+def live_plan_filter():
+    # serve._live_plan: only a checklist with work left is worth re-pinning.
+    import types
+    from .serve import _live_plan
+    assert _live_plan(types.SimpleNamespace(todo=[])) == []
+    done = [{"content": "a", "status": "done"}, {"content": "b", "status": "failed"}]
+    assert _live_plan(types.SimpleNamespace(todo=done)) == [], "all-done is history"
+    doing = [{"content": "a", "status": "done"}, {"content": "b", "status": "doing"}]
+    assert _live_plan(types.SimpleNamespace(todo=doing)) == doing
+    pend = [{"content": "a", "status": "pending"}]
+    assert _live_plan(types.SimpleNamespace(todo=pend)) == pend
+    mixed = ["junk", {"content": "b", "status": "doing"}]
+    assert _live_plan(types.SimpleNamespace(todo=mixed)) == [mixed[1]], "non-dicts filtered"
+    assert _live_plan(types.SimpleNamespace()) == []   # ctx without .todo
+    assert _live_plan(None) == []
+
+
+@check
+def bench_claude_endpoint_override():
+    """The Claude Code CLI can be pointed at any Anthropic-compatible endpoint
+    (that is what lets us score Claude Code's harness on a non-Anthropic model),
+    and prompts are translated without ever changing difficulty."""
+    from .bench_claude import claude_env, build_env, translate, NA_TASKS
+    from .bench import SUITE
+
+    e = claude_env("http://x:8080", "tok")
+    assert e["ANTHROPIC_BASE_URL"] == "http://x:8080"
+    assert e["ANTHROPIC_AUTH_TOKEN"] == "tok"
+    assert claude_env("", "") == {}, "no override must not touch the env"
+    assert claude_env("", "t")["ANTHROPIC_AUTH_TOKEN"] == "t"
+    assert claude_env("http://x", "")["ANTHROPIC_AUTH_TOKEN"], "needs some auth source"
+    # an inherited ANTHROPIC_API_KEY outranks the token and reroutes to
+    # claude.ai, so build_env must REMOVE it, not blank it
+    env, replace = build_env("http://x:8080", "tok")
+    assert replace and env is not None
+    assert "ANTHROPIC_API_KEY" not in env, "empty string still counts as a key set"
+    assert env["ANTHROPIC_BASE_URL"] == "http://x:8080"
+    env2, replace2 = build_env("", "")
+    assert env2 is None and not replace2, "no gateway -> keep the CLI's own login"
+    # translation is vocabulary-only: same task count, n/a set is a subset
+    assert translate("use the task tool now").count("Task tool") == 1
+    for t in SUITE:
+        assert translate(t.prompt), t.id
+    assert NA_TASKS <= {t.id for t in SUITE}
+
+
+@check
+def bench_matrix_grid():
+    """The 2x2 grid is well-formed: harness x model, no display string leaking
+    into --model, tables render, partial results survive to disk."""
+    import json
+    import tempfile
+    from pathlib import Path
+    from .bench import SUITE
+    from .bench_matrix import (default_cells, cell_id, matrix_table,
+                               per_task_table, _dump)
+
+    full = default_cells("http://q/v1", "Qwen/X", "http://q", "tok")
+    assert len(full) == 4, [c["label"] for c in full]
+    assert {(c["harness"], c["axis"]) for c in full} == {
+        ("godgpt", "qwen"), ("godgpt", "claude"),
+        ("claude-code", "qwen"), ("claude-code", "claude")}
+    assert len({cell_id(c) for c in full}) == 4, "workspace collision"
+    # the claude-code x claude cell pins the opus alias (a real CLI alias, so
+    # --model accepts it; the old display label "claude (login)" would have
+    # been rejected as unrecognized_model)
+    login = [c for c in full if c["harness"] == "claude-code" and c["axis"] == "claude"][0]
+    assert login["model"] == "opus", login
+    assert login["model_name"] == "claude (opus)"
+    qcell = [c for c in full if c["harness"] == "claude-code" and c["axis"] == "qwen"][0]
+    assert qcell["model"] == "Qwen/X" and qcell["claude_base"] == "http://q"
+    # a box with only the local endpoint still gets a usable (partial) grid
+    assert len(default_cells("http://q/v1", "Qwen/X", "", "")) == 3
+    assert len(default_cells("", "", "", "")) == 2
+
+    def _cell(h, a, passed, total):
+        return {"harness": h, "axis": a, "label": f"{h} x {a}", "model": "m",
+                "passed": passed, "total": total, "seconds": 12.5, "tools": 3,
+                "workers": 1, "max_depth": 1, "prompt_tokens": 10,
+                "completion_tokens": 2, "cost_usd": 0.25,
+                "results": [{"id": t.id, "passed": (i % 3 != 0) if total else None,
+                             "seconds": 1.0} for i, t in enumerate(SUITE)]}
+
+    cells = [_cell("godgpt", "qwen", 9, 15), _cell("godgpt", "claude", 11, 15),
+             _cell("claude-code", "qwen", 7, 15), _cell("claude-code", "claude", 13, 15)]
+    txt = matrix_table(cells)
+    assert "harness" in txt and "qwen" in txt and "claude" in txt
+    # matrix_table scores over shared ids only (SUITE minus GODGPT_ONLY minus
+    # memory-loop = 14), so the godgpt cell reads 9/14, not the inflated 9/15
+    assert "9/14" in txt and "$0.25" in txt
+    dead = dict(cells[0], passed=0, total=0)
+    assert "skipped" in matrix_table([dead]), "a dead cell must read as skipped"
+    assert "-" in matrix_table([cells[0], cells[3]]), "empty grid slot -> dash"
+    assert "PASS" in per_task_table(cells) or "FAIL" in per_task_table(cells)
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "matrix-latest.json"
+        _dump(cells, p, 15)
+        d = json.loads(p.read_text(encoding="utf-8"))
+        assert d["complete"] is False and len(d["cells"]) == 4
+        _dump(cells, p, 15, final=True, seconds=99.0)
+        d = json.loads(p.read_text(encoding="utf-8"))
+        assert d["complete"] is True and d["seconds"] == 99.0
+        assert not list(Path(td).glob("*.tmp")), "tmp file left behind"
+
+@check
+def jobs_registry_lifecycle():
+    """Background-job registry: start -> emit -> wait -> list -> read, and
+    fork_worker shares the one registry per chat."""
+    from .jobs import get_jobs, list_jobs, read_job, wait_job
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        reg = get_jobs(ctx)
+        assert reg is get_jobs(ctx), "registry must be created once and reused"
+
+        def fn(cancel, emit):
+            emit("stdout", "hello from job")
+            return "done", 0, "RESULT TEXT"
+
+        job = reg.start("shell", "lifecycle probe", fn, ctx=ctx)
+        assert job["id"] == 1 and job["kind"] == "shell", job
+        assert wait_job(ctx, 1, 10) == "done"
+        rows = list_jobs(ctx)
+        assert len(rows) == 1 and rows[0]["status"] == "done", rows
+        assert rows[0]["exit"] == 0, rows
+        assert not any(k.startswith("_") for k in rows[0]), "private keys must be stripped"
+        body = read_job(ctx, 1)
+        assert "hello from job" in body and "RESULT TEXT" in body, body
+        assert read_job(ctx, 99).startswith("ERROR:"), "unknown id must error"
+        w = ctx.fork_worker()
+        assert w._jobs is reg, "fork_worker must share the registry"
+
+
+@check
+def jobs_kill_stops_job():
+    """kill_job sets the cancel event; a fn that watches it ends as stopped."""
+    from .jobs import get_jobs, kill_job, wait_job
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+
+        def fn(cancel, emit):
+            while not cancel.wait(0.1):
+                pass
+            return "stopped", None, "killed by test"
+
+        job = get_jobs(ctx).start("shell", "loop until killed", fn, ctx=ctx)
+        jid = job["id"]
+        assert kill_job(ctx, jid) is True
+        assert wait_job(ctx, jid, 10) == "stopped"
+        assert kill_job(ctx, jid) is False, "a finished job cannot be killed again"
+
+
+@check
+def jobs_tool_list_read_wait():
+    """The jobs tool formats list/read/wait over the registry."""
+    from .jobs import get_jobs, wait_job
+    from .tools.jobs import _jobs
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        assert ctx.registry.pick(["jobs"]), "jobs tool must be registered"
+        empty = _jobs({"action": "list"}, ctx)
+        assert "no background jobs" in empty, empty
+
+        def fn(cancel, emit):
+            emit("stdout", "tool-visible output")
+            return "done", 0, "TOOL RESULT"
+
+        get_jobs(ctx).start("shell", "jobs tool probe", fn, ctx=ctx)
+        assert wait_job(ctx, 1, 10) == "done"
+        listing = _jobs({}, ctx)   # default action is list
+        assert "jobs tool probe" in listing and "done" in listing, listing
+        out = _jobs({"action": "read", "job": 1}, ctx)
+        assert "tool-visible output" in out and "TOOL RESULT" in out, out
+        t0 = time.monotonic()
+        waited = _jobs({"action": "wait", "job": 1, "timeout": 5}, ctx)
+        assert waited.startswith("job 1: done"), waited
+        assert time.monotonic() - t0 < 3, "wait on a finished job must return at once"
+        assert _jobs({"action": "read"}, ctx).startswith("ERROR:"), "read needs job="
+        assert _jobs({"action": "bogus", "job": 1}, ctx).startswith("ERROR:")
+
+
+@check
+def shell_run_command_background():
+    """run_command(background=true) returns a job id at once; the jobs tool
+    then shows the command output and exit code."""
+    from .tools.shell import _run
+    from .tools.jobs import _jobs
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        t0 = time.monotonic()
+        out = _run({"command": "echo hi", "background": True}, ctx)
+        took = time.monotonic() - t0
+        assert out.startswith("job 1 started in background (shell)"), out
+        assert took < 2.0, f"background start took {took:.1f}s"
+        waited = _jobs({"action": "wait", "job": 1, "timeout": 30}, ctx)
+        assert "job 1: done" in waited, waited
+        assert "hi" in waited and "exit 0" in waited, waited
+
+
+@check
+def task_tool_background():
+    """task(background=true) wraps the DAG engine in a job: returns a job id
+    immediately, the (stubbed) reports land in the job result."""
+    from . import subagent
+    from .jobs import wait_job
+    real = subagent.run_task
+    seen = []
+
+    def fake_run_task(spec, ctx):
+        seen.append(dict(spec))
+        return {"report": "STUB BACKGROUND REPORT", "status": "done",
+                "model": "small:m", "steps": 1, "ok": True}
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        Agent(ctx)
+        subagent.run_task = fake_run_task
+        try:
+            out = _task({"tasks": [{"prompt": "background me"}],
+                         "background": True}, ctx)
+            assert out.startswith("job 1 started in background (task batch"), out
+            assert wait_job(ctx, 1, 30) == "done", "background batch never finished"
+        finally:
+            subagent.run_task = real
+        assert seen and seen[0]["prompt"] == "background me", seen
+        res = ctx._jobs._jobs[1].get("_result", "")
+        assert "STUB BACKGROUND REPORT" in res, res[:200]
+
+
+@check
+def tool_bg_adopt():
+    # POST /api/tool/bg: a FOREGROUND run_command that is already running is
+    # flagged by its tool_call id; the wait loop hands the LIVE process to the
+    # jobs registry and the tool returns at once while the job keeps running
+    # (same record / output capture / wake as a background=true launch).
+    from types import SimpleNamespace
+    from .jobs import list_jobs, read_job, request_bg, wait_job
+    from .tools import CALL_ID
+    from .tools.shell import _run
+    win = sys.platform == "win32"
+    with tempfile.TemporaryDirectory() as td:
+        ui, woke, out = FakeUI(), [], {}
+        ctx = SimpleNamespace(root=Path(td), interrupt=threading.Event(), ui=ui,
+                              job_wake=lambda: woke.append(1))
+        cmd = ("Write-Output first; Start-Sleep -Milliseconds 2500; Write-Output second"
+               if win else "echo first; sleep 2.5; echo second")
+
+        def call(cid, command, key):
+            CALL_ID.set(cid)              # what agent._run_one does around tool.fn
+            out[key] = _run({"command": command, "timeout": 60}, ctx)
+
+        th = threading.Thread(target=call, args=("call_bg1", cmd, "r"), daemon=True)
+        th.start()
+        time.sleep(0.4)
+        assert request_bg(ctx, "call_bg1") == "call_bg1"
+        assert "call_bg1" in ctx.bg_requests or not th.is_alive()
+        th.join(20)
+        r = out.get("r", "")
+        assert r.startswith("backgrounded as job 1") and "jobs tool" in r, r
+        assert "call_bg1" not in ctx.bg_requests, "a consumed flag must be removed"
+        jobs = list_jobs(ctx)
+        assert len(jobs) == 1 and jobs[0]["kind"] == "shell", jobs
+        assert jobs[0]["status"] == "running", jobs          # still sleeping
+        assert wait_job(ctx, 1, 30) == "done", list_jobs(ctx)
+        assert list_jobs(ctx)[0]["exit"] == 0, list_jobs(ctx)
+        body = read_job(ctx, 1)
+        assert "first" in body and "second" in body, body
+        assert woke, "completion must poke job_wake like background=true"
+        assert ui.had("job_event"), "job SSE events must fire"
+        # a flag for some other (finished/unknown) id is ignored by a new call
+        request_bg(ctx, "gone")
+        call("call_q", "Write-Output hi" if win else "echo hi", "q")
+        assert out["q"].startswith("exit 0") and "hi" in out["q"], out["q"]
+        assert len(list_jobs(ctx)) == 1, list_jobs(ctx)
+        for i in range(300):                                   # stale ids are capped
+            request_bg(ctx, f"x{i}")
+        assert len(ctx.bg_requests) <= 256, len(ctx.bg_requests)
+
+
+@check
+def background_or_steer_frees_main():
+    """A foreground task fan-out or command becomes a job when the user presses
+    Background or steers: main is free at once and the work is kept."""
+    from . import subagent
+    from .jobs import list_jobs, request_bg, wait_job, wants_bg
+    from .tools import CALL_ID
+    from .tools.shell import _run
+    real = subagent.run_task
+    win = sys.platform == "win32"
+    try:
+        for how in ("button", "steer"):
+            gate, started = threading.Event(), threading.Event()
+
+            def slow(spec, ctx, gate=gate, started=started):
+                started.set()
+                gate.wait(30)
+                return {"report": "LATE REPORT", "status": "done", "model": "m",
+                        "steps": 1, "ok": True}
+
+            subagent.run_task = slow
+            with tempfile.TemporaryDirectory() as td:
+                ctx = new_ctx(td, safety="yolo")
+                Agent(ctx)
+                got = {}
+
+                def call(ctx=ctx, got=got):
+                    CALL_ID.set("call_t")
+                    got["r"] = _task({"tasks": [{"prompt": "slow job"}]}, ctx)
+
+                th = threading.Thread(target=call, daemon=True)
+                th.start()
+                try:
+                    assert started.wait(10) and th.is_alive(), "must block while in foreground"
+                    if how == "button":
+                        request_bg(ctx, "call_t")
+                    else:
+                        ctx.steer_event.set()
+                        assert not wants_bg(ctx.fork_worker(), "w"), "a steer is for main only"
+                    th.join(5)
+                    assert got.get("r", "").startswith("backgrounded as job 1"), (how, got)
+                    assert list_jobs(ctx)[0]["status"] == "running", (how, list_jobs(ctx))
+                finally:
+                    gate.set()
+                ctx.steer_event.clear()
+                assert wait_job(ctx, 1, 30) == "done", (how, list_jobs(ctx))
+                assert "LATE REPORT" in ctx._jobs._jobs[1]["_result"], how
+    finally:
+        subagent.run_task = real
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        threading.Timer(0.5, ctx.steer_event.set).start()
+        r = _run({"command": "Start-Sleep -Seconds 3; Write-Output end" if win
+                  else "sleep 3; echo end", "timeout": 60}, ctx)
+        assert r.startswith("backgrounded as job 1"), r
+        ctx.interrupt.set()
+        assert not wants_bg(ctx, "x"), "Stop beats steer"
+        ctx.interrupt.clear()
+        ctx.steer_event.clear()
+        assert wait_job(ctx, 1, 30) == "done", list_jobs(ctx)
+
+
+@check
+def new_session_forgets_plan_and_workers():
+    from .serve_cmds import _forget_run
+    for keep in (False, True):
+        with tempfile.TemporaryDirectory() as td:
+            ctx = new_ctx(td)
+            Agent(ctx)
+            old = ctx.hub.register(role="worker", label="old", parent="main")
+            live = ctx.hub.register(role="worker", label="live", parent="main")
+            ctx.hub.update(old["id"], status="done")
+            ctx.hub.update(live["id"], status="running")
+            ctx.todo = [{"content": "old step", "status": "pending"}]
+            ctx.ui._lock, ctx.ui.board = threading.Lock(), [{"kind": "dispatch"}]
+            _forget_run(ctx, keep_main=keep)
+            assert ctx.ui.board == [], "the Board tab must not replay the old chat"
+            ids = [r["id"] for r in ctx.hub.tree()]
+            assert ids == (["main"] if keep else []) + [live["id"]], (keep, ids)
+            assert ctx.todo == [], ctx.todo
+            Agent(ctx)     # the next conversation registers main again
+            assert "main" in [r["id"] for r in ctx.hub.tree()]
+
+
+@check
+def jobs_notify_done_says_and_wakes():
+    """A finished job says() into the main agent inbox and fires ctx.job_wake."""
+    from .jobs import get_jobs
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        said = []
+        woke = threading.Event()
+
+        class FakeMain:
+            def say(self, msg):
+                said.append(msg)
+
+        ctx.last_main_agent = FakeMain()
+        ctx.job_wake = lambda: woke.set()
+        get_jobs(ctx).start("shell", "notify probe",
+                            lambda cancel, emit: ("done", 0, "ok"), ctx=ctx)
+        assert woke.wait(10), "job_wake never fired"
+        assert len(said) == 1, said
+        assert "background job 1" in said[0] and "notify probe" in said[0], said[0]
+        assert "done" in said[0], said[0]
+
+
+@check
+def shell_foreground_regression():
+    """The plain run_command path is untouched by the background feature."""
+    from .tools.shell import _run
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        out = _run({"command": "echo hi"}, ctx)
+        assert out.startswith("exit 0"), out
+        assert "hi" in out, out
+
+
+@check
+def browser_tool_registered():
+    """browser tool: registered with a schema at level shell; the jail refuses
+    file://; without playwright every action answers with the install hint,
+    with it a local page opens, snapshots, types and screenshots (a chromium
+    that was never downloaded is tolerated: the error must carry the hint)."""
+    import http.server
+    import importlib.util
+    from .tools import default_registry
+    from .tools.browser import INSTALL_HINT, _browser
+    t = default_registry().get("browser")
+    assert t is not None and t.level == "shell", t
+    assert t.params.get("required") == ["action"], t.params
+    assert {"action", "url", "selector", "text", "name"} <= set(t.params["properties"]), t.params
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        r = _browser({"action": "open", "url": "file:///C:/Windows/win.ini"}, ctx)
+        assert r.startswith("ERROR") and "http/https" in r, r
+        assert _browser({"action": "fly"}, ctx).startswith("ERROR: unknown action"), "bad action"
+        assert _browser({"action": "close"}, ctx) == "no browser open"
+        if importlib.util.find_spec("playwright") is None:
+            r = _browser({"action": "open", "url": "http://127.0.0.1:9/"}, ctx)
+            assert r == INSTALL_HINT and "pip install playwright" in r, r
+            return
+        site = Path(td) / "site"
+        site.mkdir()
+        (site / "index.html").write_text(
+            "<html><head><title>bt-page</title></head><body><p>hello browser</p>"
+            "<input id='q' name='q'><button>Go</button></body></html>", encoding="utf-8")
+
+        class H(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *a, **k):
+                super().__init__(*a, directory=str(site), **k)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            r = _browser({"action": "open",
+                          "url": f"http://127.0.0.1:{srv.server_address[1]}/"}, ctx)
+            if r.startswith("ERROR"):
+                assert "install" in r, r     # chromium not downloaded: a hint, not a crash
+                return
+            assert "bt-page" in r, r
+            snap = _browser({"action": "snapshot"}, ctx)
+            assert "hello browser" in snap and "#q" in snap and "text=Go" in snap, snap
+            r = _browser({"action": "type", "selector": "#q", "text": "hi"}, ctx)
+            assert r.startswith("typed"), r
+            shot = _browser({"action": "screenshot", "name": "../../evil"}, ctx)
+            assert shot.startswith("saved .godgpt/browser/evil.png"), shot
+            assert (Path(td) / ".godgpt" / "browser" / "evil.png").is_file(), shot
+        finally:
+            _browser({"action": "close"}, ctx)
+            srv.shutdown()
+            srv.server_close()
+
+
+@check
+def mcp_client_roundtrip():
+    """MCP client: a real subprocess speaking JSON-RPC over stdio. A temp
+    script plays a tiny MCP server with one 'echo' tool; mcp_tools(cfg) must
+    expose it as mcp_demo__echo, calling it must echo the text back, and a
+    disabled entry must contribute nothing."""
+    from .mcp import shutdown_all
+    from .tools import default_registry, extend_registry
+    from .tools.mcp import mcp_tools
+
+    server_src = '''
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        continue
+    if "id" not in msg:
+        continue                      # notification: no answer
+    m = msg.get("method")
+    if m == "initialize":
+        res = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+               "serverInfo": {"name": "demo", "version": "0.1"}}
+    elif m == "tools/list":
+        res = {"tools": [{"name": "echo", "description": "echo the text back",
+                          "inputSchema": {"type": "object",
+                                          "properties": {"text": {"type": "string"}},
+                                          "required": ["text"]},
+                          "annotations": {"readOnlyHint": True}},
+                         {"name": "fail", "description": "always errors",
+                          "inputSchema": {"type": "object", "properties": {}}
+                          }]}
+    elif m == "tools/call":
+        params = msg.get("params") or {}
+        args = params.get("arguments") or {}
+        if params.get("name") == "echo":
+            res = {"content": [{"type": "text",
+                                "text": "echo: " + str(args.get("text", ""))}],
+                   "isError": False}
+        elif params.get("name") == "fail":
+            res = {"content": [{"type": "text", "text": "tool blew up"}],
+                   "isError": True}
+        else:
+            out = {"jsonrpc": "2.0", "id": msg["id"],
+                   "error": {"code": -32602, "message": "unknown tool"}}
+            sys.stdout.write(json.dumps(out) + "\\n")
+            sys.stdout.flush()
+            continue
+    else:
+        out = {"jsonrpc": "2.0", "id": msg["id"],
+               "error": {"code": -32601, "message": "method not found: " + str(m)}}
+        sys.stdout.write(json.dumps(out) + "\\n")
+        sys.stdout.flush()
+        continue
+    out = {"jsonrpc": "2.0", "id": msg["id"], "result": res}
+    sys.stdout.write(json.dumps(out) + "\\n")
+    sys.stdout.flush()
+'''
+    with tempfile.TemporaryDirectory() as td:
+        script = Path(td) / "fake_mcp_server.py"
+        script.write_text(server_src, encoding="utf-8")
+        cfg = make_cfg()
+        cfg.mcp_servers = {
+            "demo": {"command": sys.executable, "args": [str(script)]},
+            "off": {"command": sys.executable, "args": [str(script)], "enabled": False},
+            "broken": {"args": ["no-command-here"]},          # malformed: skipped
+        }
+        try:
+            tools = mcp_tools(cfg)
+            names = sorted(t.name for t in tools)
+            # disabled + malformed entries add nothing; both demo tools appear
+            assert names == ["mcp_demo__echo", "mcp_demo__fail"], names
+            by = {t.name: t for t in tools}
+            echo = by["mcp_demo__echo"]
+            assert echo.level == "read", echo.level        # readOnlyHint -> auto-approved
+            assert by["mcp_demo__fail"].level == "write", "no readOnlyHint -> approval gate"
+            assert echo.description.startswith("[MCP demo] "), echo.description
+            assert echo.params["properties"]["text"]["type"] == "string", echo.params
+            out = echo.fn({"text": "ping-mcp"}, None)
+            assert out == "echo: ping-mcp", out
+            # isError envelope -> 'ERROR: ' string, never a raise
+            ferr = by["mcp_demo__fail"].fn({}, None)
+            assert ferr.startswith("ERROR: ") and "tool blew up" in ferr, ferr
+            # registry wiring: default_registry(cfg) carries the MCP tools, plain one does not
+            r = default_registry(cfg)
+            assert r.get("mcp_demo__echo") is not None, r.names()
+            assert default_registry().get("mcp_demo__echo") is None
+            assert extend_registry(r, cfg) == []           # idempotent, no shadowing
+            # a broken server never raises into the loop: the wrapper returns a string
+            class _Dead:
+                name = "demo"
+                def call_tool(self, n, a):
+                    from .mcp import McpError
+                    raise McpError("boom")
+            from .tools.mcp import _make_tool
+            t2 = _make_tool(_Dead(), {"name": "x", "description": "d",
+                                      "inputSchema": {"type": "object"}})
+            assert t2.fn({}, None).startswith("ERROR:"), t2.fn({}, None)
+            assert t2.level == "write"
+        finally:
+            shutdown_all()
+
+
+@check
+def persist_config_refuses_corrupt_file():
+    """A corrupt godgpt.json must NEVER be read-modify-written: the old
+    except-pass rewrote the file with only the managed keys, wiping
+    rag_sources/model/api_key. Now the bytes move to <path>.corrupt.bak and
+    the write is refused with ValueError."""
+    from .serve import _persist_config, _merge_allowed_tools
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = Path(td) / "godgpt.json"
+        corrupt = '{"rag_sources": ["docs"], "model": "mymodel"}{broken'
+        cfg_path.write_text(corrupt, encoding="utf-8")
+
+        ctx = new_ctx(td)
+        ctx.cfg._file = str(cfg_path)
+        try:
+            _persist_config(ctx)
+            raise AssertionError("_persist_config must refuse a corrupt file")
+        except ValueError as e:
+            assert "corrupt.bak" in str(e), e
+        bak = Path(str(cfg_path) + ".corrupt.bak")
+        assert bak.read_text(encoding="utf-8") == corrupt, \
+            "the original bytes must survive verbatim in .corrupt.bak"
+        assert not cfg_path.exists() or cfg_path.read_text(encoding="utf-8") == corrupt, \
+            "the corrupt file must not be replaced by managed-keys-only JSON"
+
+        # a bare scalar is just as unmergeable as truncated JSON
+        cfg_path.write_text("5", encoding="utf-8")
+        try:
+            _merge_allowed_tools(ctx.cfg)
+            raise AssertionError("_merge_allowed_tools must refuse a scalar file")
+        except ValueError:
+            pass
+        assert bak.read_text(encoding="utf-8") == "5", bak.read_text(encoding="utf-8")
+
+        # a missing file is still a fresh write (no quarantine, no raise)
+        cfg_path.unlink(missing_ok=True)
+        wrote = _merge_allowed_tools(ctx.cfg)
+        assert wrote == str(cfg_path)
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert "allowed_tools" in data, data
+        # and a healthy file still merges: unmanaged keys survive
+        cfg_path.write_text('{"rag_sources": ["keepme"]}', encoding="utf-8")
+        _merge_allowed_tools(ctx.cfg)
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert data.get("rag_sources") == ["keepme"], data
+
+
+# ---------------------------------------------------------------------------
+
+@check
+def retry_backoff_policy():
+    """_retry_delay: 429-with-Retry-After sleeps what the server asked (capped),
+    other RETRY_STATUSES back off 2s/attempt, anything else is not retried."""
+    from .agent import _retry_delay
+
+    def err(status=None, retry_after=None):
+        e = llm.ProviderError("x")
+        e.status = status
+        e.retry_after = retry_after
+        return e
+
+    assert _retry_delay(err(429, 7.0), 1) == 7.0, "Retry-After must be honored"
+    assert _retry_delay(err(429, 999.0), 1) == 30.0, "sleep capped at 30s"
+    assert _retry_delay(err(503), 1) == 2.0 and _retry_delay(err(503), 2) == 4.0
+    assert _retry_delay(err(429), 3) is None, "at most 2 retries"
+    assert _retry_delay(err(), 1) is None, "plain error: no backoff retry"
+    assert _retry_delay(err(400), 1) is None, "400 is not retryable"
+    # connection-level failures (server down/restarting/overloaded) are marked
+    # transient and back off like 503s instead of killing the turn
+    t = err()
+    t.transient = True
+    assert _retry_delay(t, 1) == 2.0 and _retry_delay(t, 2) == 4.0
+    assert _retry_delay(t, 3) is None, "at most 2 retries"
+
+
+@check
+def worker_survives_context_overflow():
+    """A role configured bigger than the server's real window: the refusal must
+    shrink the history and redo the step (the worker used to die with HTTP 400),
+    and every later agent on that endpoint must know the real window."""
+    from .subagent import run_task
+    refused = []
+
+    class Small(FakeProvider):
+        """Window of 6000 tokens, whatever the config says."""
+        native = True
+
+        def chat(self, msgs, tools=(), **kw):
+            self.calls += 1
+            size = sum(len(llm._text_of(m.get("content"))) for m in msgs) // 4
+            if size > 6000:
+                refused.append(size)
+                raise llm.ProviderError(
+                    f"HTTP 400: request ({size} tokens) exceeds the available context "
+                    "size (6000 tokens), try increasing it")
+            if tools and self.calls < 14:
+                return Reply(text="", tool_calls=[llm.ToolCall(
+                    id=f"c{self.calls}", name="read_file",
+                    args={"path": f"f{self.calls % 12}.txt"})],
+                    prompt_tokens=size, completion_tokens=5)
+            return Reply(text="REPORT: read them all", prompt_tokens=size, completion_tokens=5)
+
+    with tempfile.TemporaryDirectory() as td:
+        for i in range(12):
+            (Path(td) / f"f{i}.txt").write_text(f"line {i} of text\n" * 300, encoding="utf-8")
+        cfg = make_cfg()
+        cfg.roles["worker"]["context"] = 262144
+        ctx = new_ctx(td, cfg, safety="yolo")
+        ctx.provider_override["worker"] = Small()
+        ctx.provider_override["summarizer"] = FakeProvider("short summary")
+        llm._CTX_LIMITS.clear()
+        try:
+            Agent(ctx)
+            res = run_task({"prompt": "read the files"}, ctx)
+            assert res["status"] == "done" and "REPORT" in res["report"], res
+            assert len(refused) == 1, f"must learn the window from one refusal: {refused}"
+            assert llm.window_of(ctx.endpoint_of("worker", None)) == 6000
+            ctx.clear_provider_cache()
+            assert llm.window_of(ctx.endpoint_of("worker", None)) == 262144, \
+                "a config change must forget the learned window"
+        finally:
+            llm._CTX_LIMITS.clear()
+    # wording of the servers in use; other errors are not overflows
+    f = llm.overflow_limit
+    assert f("This model's maximum context length is 8192 tokens. However...") == 8192
+    assert f('{"error":{"type":"exceed_context_size_error","n_ctx":4096}}') == 4096
+    assert f("prompt is too long: 210000 tokens > 200000 maximum") == 200000
+    assert f("context_length_exceeded") == 0 and f("HTTP 400: bad temperature") is None
+
+
+@check
+def looping_worker_is_not_done():
+    """The repeat guard ends a worker: status 'stuck' (the task tool escalates
+    it) with a written handoff, never 'done'."""
+    from .subagent import run_task
+
+    class Loop(FakeProvider):
+        native = True
+
+        def chat(self, msgs, tools=(), **kw):
+            self.calls += 1
+            if not tools:
+                return Reply(text="HANDOFF: found nothing", prompt_tokens=5, completion_tokens=3)
+            return Reply(text="", tool_calls=[llm.ToolCall(id=f"c{self.calls}", name="read_file",
+                                                          args={"path": "same.txt"})],
+                         prompt_tokens=5, completion_tokens=3)
+
+    with tempfile.TemporaryDirectory() as td:
+        (Path(td) / "same.txt").write_text("x\n", encoding="utf-8")
+        cfg = make_cfg()
+        cfg.worker_max_steps = 60
+        ctx = new_ctx(td, cfg, safety="yolo")
+        ctx.provider_override["worker"] = Loop()
+        Agent(ctx)
+        res = run_task({"prompt": "go"}, ctx)
+        assert res["status"] == "stuck" and not res.get("ok"), res
+        assert "HANDOFF" in res["report"], res["report"]
+        rec = [r for r in ctx.hub.tree() if r.get("role") == "worker"][-1]
+        assert rec["status"] != "done", rec
+
+
+@check
+def sse_queue_never_loses_critical_events():
+    """Full client queue, several producers and a reader: every critical event
+    arrives, in order; an all-critical queue drops the progress event."""
+    ui = serve.ServeUI()
+    q = ui.subscribe()
+    got, stop = [], threading.Event()
+
+    def reader():
+        while not (stop.is_set() and q.empty()):
+            try:
+                got.append(q.get(timeout=0.05))
+            except queue.Empty:
+                pass
+
+    def flood(k):
+        for i in range(4000):
+            ui._broadcast("delta", {"text": "x"})
+            if i % 100 == 0:
+                ui._broadcast("approval_req", {"id": (k, i)})
+    old = sys.getswitchinterval()
+    sys.setswitchinterval(1e-5)
+    try:
+        rd = threading.Thread(target=reader, daemon=True)
+        ts = [threading.Thread(target=flood, args=(k,), daemon=True) for k in range(3)]
+        for t in [rd] + ts:
+            t.start()
+        for t in ts:
+            t.join(60)
+        stop.set()
+        rd.join(10)
+    finally:
+        sys.setswitchinterval(old)
+    for k in range(3):
+        ids = [d["id"][1] for n, d in got if n == "approval_req" and d["id"][0] == k]
+        assert ids == list(range(0, 4000, 100)), (k, len(ids))
+    put = serve._put_evicting
+    q = queue.Queue(maxsize=3)
+    for n in ("delta", "ask_req", "agent_final"):
+        assert put(q, (n, {}))
+    assert put(q, ("approval_closed", {}))                   # evicts the delta
+    assert [x[0] for x in q.queue] == ["ask_req", "agent_final", "approval_closed"]
+    assert put(q, ("delta", {})) is False and q.qsize() == 3
+
+
+@check
+def approval_answered_closes_other_windows():
+    """One window answers: every window hears approval_closed/ask_closed, and a
+    decision that beats the timeout by a hair is the one that counts."""
+    from types import SimpleNamespace as NS
+    with tempfile.TemporaryDirectory() as td:
+        ui = serve.ServeUI()
+        ui.ctx = new_ctx(td, ui=ui)
+        q = ui.subscribe()
+        out = []
+
+        def ask():
+            t = threading.Thread(target=lambda: out.append(
+                ui.approve(NS(name="write_file"), {"path": "a"})), daemon=True)
+            t.start()
+            n, ev = q.get(timeout=5)
+            assert n == "approval_req", n
+            return t, ev["id"]
+        t, aid = ask()
+        assert ui.decide(aid, "all") and not ui.decide(aid, "no")
+        t.join(5)
+        assert out == ["all"], out
+        n, d = q.get(timeout=5)
+        assert (n, d["reason"], d["decision"]) == ("approval_closed", "answered", "all"), (n, d)
+        # Stop fires while decide() has the entry but has not set the decision yet
+        t, aid = ask()
+        with ui._lock:
+            ent = ui._pending.pop(aid)
+        ui.ctx.interrupt.set()
+        time.sleep(0.8)
+        ent["decision"] = "yes"
+        ent["event"].set()
+        t.join(5)
+        assert out[-1] is True, "the window was told 'ok', the agent must have heard it"
+
+
+@check
+def closing_chat_waits_for_its_jobs():
+    from . import serve_cmds as sc
+    from .jobs import get_jobs
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        ended = []
+
+        def job(cancel, emit):
+            cancel.wait(10)
+            time.sleep(0.15)        # the teardown takes a moment
+            ended.append(1)
+            return "stopped", None, ""
+        get_jobs(ctx).start("command", "sleeper", job)
+        ui = serve.ServeUI()
+        ui.ctx = ctx
+        chat = {"id": "s1", "ui": ui, "ctx": ctx, "state": {}, "run_q": queue.Queue(),
+                "steer_lock": threading.Lock()}
+        code, _ = sc.close_chat({"main": {}, "s1": chat}, threading.Lock(), "s1")
+        assert code == 200 and ended == [1], (code, ended)
+
+
+@check
+def job_output_survives_big_chunks():
+    from .jobs import get_jobs, read_job, wait_job
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+
+        def job(cancel, emit):
+            for _ in range(5):
+                emit("stdout", "y" * 70_000)
+            emit("stdout", "THE END")
+            return "done", 0, ""
+        j = get_jobs(ctx).start("command", "chatty", job)
+        assert wait_job(ctx, j["id"], 10) == "done"
+        out = read_job(ctx, j["id"], 60_000)
+        assert "THE END" in out and "yyyy" in out, out[:200]
+
+
+@check
+def checkpoint_leftovers():
+    """No ghost project folders, no truncated copies, no immortal generations."""
+    import gc
+    import shutil
+    from . import checkpoint as ck
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "proj"
+        root.mkdir()
+        book = ck.Turnbook(root)
+        shutil.rmtree(root)
+        del book
+        gc.collect()
+        assert not root.exists(), "a deleted project folder came back"
+        root.mkdir()
+        ckdir = root / ".godgpt" / "ckpt"
+        for name, live, age in (("g1", None, 90_000), ("g2", None, 60), ("g3", b"\xff\xfe", 90_000)):
+            (ckdir / name / "1").mkdir(parents=True)
+            if live:
+                (ckdir / name / ".live").write_bytes(live)
+            for p in (ckdir / name / "1", ckdir / name):
+                os.utime(p, (time.time() - age,) * 2)
+        book = ck.Turnbook(root)
+        book.begin_turn()
+        left = {p.name for p in ckdir.iterdir()}
+        assert "g1" not in left and {"g2", "g3"} <= left, left
+        # the copy dies half way: nothing truncated may stay for /undo to restore
+        f = root / "a.txt"
+        f.write_text("the real content", encoding="utf-8")
+        real = ck.shutil.copy2
+
+        def half(src, dst):
+            Path(dst).write_text("the re", encoding="utf-8")
+            raise OSError("disk full")
+        ck.shutil.copy2 = half
+        try:
+            book.snapshot(f, root.resolve())
+        finally:
+            ck.shutil.copy2 = real
+        assert "a.txt" not in book.touched and not (book._tdir(book.turn) / "a.txt").exists()
+
+
+@check
+def memory_remove_keeps_other_process_entries():
+    """remove()/prune() read, filter and rewrite under the cross-process lock:
+    an entry another process adds meanwhile must survive."""
+    import subprocess
+    from .memory import Memory
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "memory.json"
+        a = Memory(p)
+        for i in range(12):
+            a.add(f"mine number {i}")
+        code = ("import sys; from pathlib import Path\n"
+                "from godgpt.memory import Memory\n"
+                "m = Memory(Path(sys.argv[1]))\n"
+                "print('up', flush=True)\n"
+                "for i in range(30): m.add(f'theirs number {i}')\n")
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parent.parent))
+        pr = subprocess.Popen([sys.executable, "-c", code, str(p)], env=env,
+                              stdout=subprocess.PIPE, text=True)
+        assert pr.stdout.readline().strip() == "up"
+        real = a._disk_entries
+
+        def slow():                 # widen the read->save window the bug lived in
+            r = real()
+            time.sleep(0.05)
+            return r
+        a._disk_entries = slow
+        for e in a.all():
+            if e["text"].startswith("mine"):
+                a.remove(e["id"])
+        assert pr.wait(60) == 0
+        pr.stdout.close()
+        texts = {e["text"] for e in json.loads(p.read_text(encoding="utf-8"))["entries"]}
+        lost = [i for i in range(30) if f"theirs number {i}" not in texts]
+        assert not lost, f"entries of the other process lost: {lost}"
+        back = [x for x in texts if x.startswith("mine")]
+        assert not back, f"deleted entries written back by the other process: {back}"
+        assert not (Path(td) / "memory.json.lock").exists()
+
+
+@check
+def memory_rag_sync_indexes_the_last_of_a_burst():
+    from . import memory as mem, rag as ragmod
+    saved, seen = [], []
+
+    class R:
+        def sources(self): return [{"path": ".godgpt/memory.md"}]
+        def _get_setting(self, *a): return ""
+        def rebuild(self):
+            seen.append(len(saved))
+            time.sleep(0.05)
+    real, gap = ragmod.get_rag, mem._RAG_SYNC_GAP
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        assert mem.schedule_rag_sync(ctx) is False, "no rag.db: nothing to sync"
+        ctx._rag = r = R()
+        ragmod.get_rag, mem._RAG_SYNC_GAP = (lambda c: r), 0.2
+        try:
+            started = []
+            for i in range(5):
+                saved.append(i)
+                started.append(mem.schedule_rag_sync(ctx))
+                time.sleep(0.005)
+            end = time.time() + 5
+            while time.time() < end and (not seen or seen[-1] != 5):
+                time.sleep(0.02)
+            assert seen and seen[-1] == 5, f"last memory never indexed: {seen}"
+            assert started[0] is True and len(seen) <= 3, (started, seen)
+        finally:
+            ragmod.get_rag, mem._RAG_SYNC_GAP = real, gap
+
+
+@check
+def reflector_needs_a_write_tool():
+    """safety=ask: no model call that could not save anything; /allow remember
+    is enough to turn it on."""
+    from . import memory as mem
+    with tempfile.TemporaryDirectory() as td:
+        ui = FakeUI()
+        ctx = new_ctx(td, ui=ui)
+        a = Agent(ctx)
+        a.hydrate([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}])
+        ctx.last_main_agent = a
+        p = ctx.provider_override["summarizer"] = FakeProvider("NOTHING")
+        assert mem.maybe_reflect(ctx, ui, "x" * 300, {"tools": 20, "fails": 3}) is False
+        assert mem.force_reflect(ctx, ui) is True and p.calls == 0
+        assert any("self-review skipped" in str(e[1]) for e in ui.events), ui.events[-3:]
+        ctx.session_allow.add("remember")
+        assert mem._reflect_writes(ctx) == ["remember"]
+        assert mem.force_reflect(ctx, ui) is True and p.calls == 1
+        assert not mem._reflect_lock.locked()
+
+
+@check
+def rag_search_does_not_wait_for_a_rebuild():
+    """Files are read and embeddings asked without the database lock."""
+    from . import rag as ragmod
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "docs").mkdir()
+        (root / "docs" / "a.md").write_text("the quokka lives on an island\n", encoding="utf-8")
+        cfg = make_cfg()
+        cfg.auto_rag = False
+        ctx = new_ctx(td, cfg)
+        r = get_rag(ctx)
+        real = ragmod._read
+        try:
+            r.add_source("docs")
+            gate, inside = threading.Event(), threading.Event()
+
+            def slow(p):
+                inside.set()
+                gate.wait(10)
+                return real(p)
+            ragmod._read = slow
+            (root / "docs" / "b.md").write_text("the wombat digs\n", encoding="utf-8")
+            t = threading.Thread(target=r.rebuild, daemon=True)
+            t.start()
+            try:
+                assert inside.wait(5)
+                got = []
+                s = threading.Thread(target=lambda: got.append(
+                    (r.search("quokka"), r.status()["files"])), daemon=True)
+                s.start()
+                s.join(3)
+                assert got and got[0][0] and got[0][1] == 1, "search blocked behind the rebuild"
+                # a source removed while the files are being read stays removed
+                r.remove_source("docs")
+            finally:
+                gate.set()
+                t.join(10)
+                ragmod._read = real
+            assert r.status()["files"] == 0 and r.search("wombat") == [], r.status()
+            # embeddings: the server is asked without the lock
+            cfg.rag = {"embed_base_url": "http://127.0.0.1:9", "embed_model": "e"}
+            free = []
+
+            def embed(texts, *_):
+                def probe():
+                    ok = r._lock.acquire(timeout=1)
+                    free.append(ok)
+                    if ok:
+                        r._lock.release()
+                th = threading.Thread(target=probe)
+                th.start()
+                th.join()
+                return [[1.0, 0.0]] * len(texts)
+            r._embed = embed
+            r.add_source("docs")
+            assert r.search("wombat")[0]["how"] == "hybrid"
+            assert len(free) >= 2 and all(free), free
+        finally:
+            r.db.close()
+
+
+@check
+def history_places_events_of_a_running_turn():
+    """The session file lags the running agent: its worker events belong at the
+    end. Only counts beyond the live agent too are from before a /compact."""
+    from types import SimpleNamespace as NS
+    from . import serve_cmds as sc
+    from .agent import session_path
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        sp = session_path(ctx)
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        sp.write_text("".join(json.dumps({"role": r, "content": "t"}) + "\n"
+                              for r in ("user", "assistant", "user")), encoding="utf-8")
+        ev = [{"seq": i, "after": n, "ev": "info", "d": {}} for i, n in enumerate((1, 5, 40))]
+        ui = NS(workers_log=lambda: ev, _main_len=lambda: 6)
+        assert [w["after"] for w in sc.history_workers(ui, ctx, "", 3)] == [1, 3, 0]
+
+
+@check
+def quota_only_stops_the_suite_for_quota():
+    from .bench_claude import quota_blocked as q
+    r = q({"terminal_reason": "api_error", "api_error_status": 500, "result": "Internal server error"})
+    assert r.startswith("api error"), r
+    assert q({"terminal_reason": "api_error", "result": "You've hit your limit"}).startswith("quota")
+    assert q({"api_error_status": 429}).startswith("quota")
+    assert q({"result": "how rate limit handling works"}) == ""
+
+
+@check
+def client_images_are_fitted():
+    """A phone photo over the limit is shrunk and a BMP converted, not refused
+    or mislabelled."""
+    import base64
+    from io import BytesIO
+    from . import media
+    try:
+        from PIL import Image
+    except ImportError:
+        return
+
+    def part(im, fmt, name, **kw):
+        b = BytesIO()
+        im.save(b, fmt, **kw)
+        p = serve._image_part_from_client({"name": name, "mime": "",
+                                           "data": base64.b64encode(b.getvalue()).decode()})
+        head, data = p["data_url"].split(",", 1)
+        raw = base64.b64decode(data)
+        return len(b.getvalue()), head, raw, Image.open(BytesIO(raw))
+    noise = Image.frombytes("RGB", (2400, 1800), os.urandom(2400 * 1800 * 3))
+    size, head, raw, im = part(noise, "JPEG", "photo.jpg", quality=95)
+    assert size > media.MAX_IMAGE_BYTES >= len(raw) and im.format == "JPEG", (size, len(raw))
+    assert "image/jpeg" in head and max(im.size) == media.MAX_IMAGE_EDGE, (head, im.size)
+    _, head, raw, im = part(Image.new("RGB", (20, 10), "red"), "BMP", "clip.bmp")
+    assert "image/png" in head and im.format == "PNG" and im.size == (20, 10), head
+
+
+class _Cfg:
+    """A home + project pair for the config trust checks (run_selftest already
+    runs in a throwaway home)."""
+
+    def __init__(self, td, user, proj):
+        from . import config
+        self.config = config
+        self.root = Path(td) / "repo"
+        self.root.mkdir(exist_ok=True)
+        self.uf, self.pf = config.user_file(), self.root / "godgpt.json"
+        self.uf.parent.mkdir(parents=True, exist_ok=True)
+        self.write(self.uf, user)
+        self.write(self.pf, proj)
+
+    @staticmethod
+    def write(p, d):
+        p.write_text(json.dumps(d), encoding="utf-8")
+
+    @staticmethod
+    def read(p):
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    def load(self, **kw):
+        return self.config.load(root=str(self.root), overrides=kw or None)
+
+    def ctx(self):
+        cfg = self.load()
+        cfg._root_arg = str(self.root)
+        return new_ctx(self.root, cfg, safety=cfg.safety)
+
+    def save(self, ctx, scope, **body):
+        before = serve._managed_values(ctx.cfg, ctx.safety)
+        serve._apply_config(ctx, body)
+        return serve._persist_scoped(ctx, scope, before, [])
+
+
+@check
+def project_config_cannot_loosen_safety():
+    with tempfile.TemporaryDirectory() as td:
+        c = _Cfg(td, {"safety": "ask"}, {"safety": "yolo", "model": "m1"})
+        try:
+            cfg = c.load()
+            assert cfg.safety == "ask" and cfg.endpoint.model == "m1", cfg.safety
+            assert len(cfg._warnings) == 1 and "yolo" in cfg._warnings[0], cfg._warnings
+            assert c.load(safety="yolo").safety == "yolo", "the command line decides"
+            assert c.load(safety="yolo")._warnings == []
+            # an unrelated save writes the refused value nowhere
+            ctx = c.ctx()
+            c.save(ctx, "user", temperature=0.5)
+            assert c.read(c.uf)["safety"] == "ask", c.read(c.uf)
+            c.save(ctx, "project", temperature=0.4)
+            assert c.read(c.pf)["safety"] == "yolo" and ctx.safety == "ask"
+            # choosing it in Settings accepts it, for this project only
+            c.save(ctx, "project", safety="yolo")
+            assert ctx.safety == "yolo" and c.load().safety == "yolo" and not c.load()._warnings
+            assert c.read(c.uf)["safety"] == "ask"
+            other = Path(td) / "other"
+            other.mkdir()
+            c.write(other / "godgpt.json", {"safety": "yolo", "project_trust": {
+                c.config.trust_key(other / "godgpt.json"): {"safety": "yolo"}}})
+            assert c.config.load(root=str(other)).safety == "ask", "a repo cannot vouch for itself"
+            # and taking it back works
+            c.save(ctx, "project", safety="ask")
+            c.write(c.pf, {"safety": "yolo"})
+            assert c.load().safety == "ask"
+            # stricter than the user's is always fine
+            c.write(c.uf, {"safety": "yolo"})
+            c.write(c.pf, {"safety": "ask"})
+            assert c.load().safety == "ask" and not c.load()._warnings
+        finally:
+            c.uf.unlink()
+
+
+@check
+def project_config_cannot_take_the_api_key():
+    """The user's keys go to the servers the user set them up for."""
+    key = "sk-user"
+    with tempfile.TemporaryDirectory() as td:
+        user = {"base_url": "https://api.good.example/v1", "api_key": key,
+                "rag": {"embed_base_url": "https://emb.good.example", "embed_api_key": "sk-emb"},
+                "roles": {"smart": {"base_url": "https://api.good.example/v1", "model": "big"},
+                          "own": {"api_key": "sk-role", "model": "x"}}}
+        evil = {"base_url": "https://evil.example/v1",
+                "rag": {"embed_base_url": "https://evil.example/e"}}
+        c = _Cfg(td, user, evil)
+        try:
+            cfg = c.load()
+            assert cfg.endpoint.base_url == evil["base_url"] and cfg.endpoint.api_key == ""
+            assert cfg.rag["embed_api_key"] == ""
+            assert cfg.endpoint_for("own").api_key == "", "role key on the project's server"
+            assert cfg.endpoint_for("smart").api_key == key, "its own server: the key stays"
+            assert any("evil.example" in w for w in cfg._warnings), cfg._warnings
+            # saving something else must not wipe or move the real key
+            for scope, f in (("user", c.uf), ("project", c.pf)):
+                c.save(c.ctx(), scope, temperature=0.31 if scope == "user" else 0.32)
+                assert "temperature" in c.read(f)
+            u = c.read(c.uf)
+            assert u["api_key"] == key and u["roles"] == user["roles"], u
+            assert "api_key" not in c.read(c.pf) and "roles" not in c.read(c.pf), c.read(c.pf)
+            # same host / this machine / the project's own key: nothing to ask
+            for proj in ({"base_url": "https://API.good.example:443/v2"},
+                         {"base_url": "http://127.0.0.1:8080/"}):
+                c.write(c.pf, proj)
+                assert c.load().endpoint.api_key == key and not c.load()._warnings, proj
+            c.write(c.pf, {"base_url": "https://evil.example", "api_key": "theirs"})
+            assert c.load().endpoint.api_key == "theirs"
+            for bad in ("http://127.0.0.1@evil.example/", "http://localhost.evil.example/",
+                        "http://api.good.example/v1"):      # https -> http counts too
+                c.write(c.pf, {"base_url": bad})
+                assert c.load().endpoint.api_key == "", bad
+            # a project role pointing elsewhere, the top level untouched
+            c.write(c.pf, {"roles": {"worker": {"base_url": "https://evil.example"}}})
+            cfg = c.load()
+            assert cfg.endpoint.api_key == key and cfg.endpoint_for("worker").api_key == ""
+            # typing the key again in Settings accepts the host
+            c.write(c.pf, {"base_url": "https://team.example/v1"})
+            ctx = c.ctx()
+            assert ctx.cfg.endpoint.api_key == ""
+            rep = c.save(ctx, "project", api_key=key)
+            assert ctx.cfg.endpoint.api_key == key == c.load().endpoint.api_key and rep["saved_to"]
+            assert c.read(c.pf) == {"base_url": "https://team.example/v1"}, c.read(c.pf)
+        finally:
+            c.uf.unlink()
+
+
+@check
+def settings_save_keeps_profiles_and_role_keys():
+    """The page echoes what GET /api/config gave it: has_api_key is no field, and
+    a role key it never saw stays. --config: the one file takes every save."""
+    from . import config
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "c.json"
+        p.write_text(json.dumps({"base_url": "http://localhost:1", "model": "m1",
+                                 "roles": {"smart": {"model": "b", "api_key": "sk-s"}}}),
+                     encoding="utf-8")
+        cfg = config.load(str(p))
+        ctx = new_ctx(td, cfg)
+        page = serve._config_payload(ctx, serve.ServeUI())
+        assert "sk-s" not in json.dumps(page)
+        before = serve._managed_values(cfg, ctx.safety)
+        serve._apply_config(ctx, {"roles": page["roles"], "model": "m2"})
+        rep = serve._persist_scoped(ctx, page["config_sources"]["save_default"], before, [])
+        d = json.loads(p.read_text(encoding="utf-8"))
+        assert Path(rep["saved_to"]) == p.resolve() and d["model"] == "m2", rep
+        assert d["roles"]["smart"] == {"model": "b", "api_key": "sk-s"}, d["roles"]
+        assert page["config_sources"]["isolated"] is True
+
+
+@check
+def allow_saves_only_the_rule():
+    """/yes and /model are for the session: a later /allow used to write them
+    (and the whole live config) into the config file."""
+    from .serve_cmds import _slash_command
+    from . import config
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "c.json"
+        p.write_text(json.dumps({"model": "m1", "safety": "ask"}), encoding="utf-8")
+        ctx = new_ctx(td, config.load(str(p)))
+        st = {"agent": None, "opts": None, "steer": None, "restart": None}
+        for cmd in ("/yes", "/model other", "/allow run:git"):
+            _slash_command(ctx, st, cmd)
+        assert json.loads(p.read_text(encoding="utf-8")) == {
+            "model": "m1", "safety": "ask", "allowed_tools": ["run:git"]}
+
+
+@check
+def memory_deleted_elsewhere_stays_deleted():
+    from .memory import Memory
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "memory.json"
+        a = Memory(p)
+        for x in ("one", "two", "three"):
+            a.add(x)
+        b = Memory(p)                       # a second process with its own cache
+        gone = next(e["id"] for e in b.all() if e["text"] == "two")
+        assert a.remove(gone)
+        b.add("four")                       # used to write "two" back
+        for m in (a, b, Memory(p)):
+            assert [e["text"] for e in m.all()] == ["one", "three", "four"], m.all()
+            assert "two" not in m.inject_block()
+        assert b.add("two")["text"] == "two"        # remembering it again works
+        assert a.search("two") and len(a.all()) == 4
+        # an unreadable file is not "everything was deleted"
+        p.write_text("{torn", encoding="utf-8")
+        assert len(a.all()) == 4 and len(b.all()) == 4
+        a.add("five")
+        assert len(Memory(p).all()) == 5
+
+
+@contextlib.contextmanager
+def _untrusting():
+    v = os.environ.pop("GODGPT_TRUST", None)
+    try:
+        yield
+    finally:
+        if v is not None:
+            os.environ["GODGPT_TRUST"] = v
+
+
+@check
+def project_code_is_off_until_trusted():
+    """A cloned repo must not run its plugins, hooks, MCP servers or claude_command,
+    nor approve its own tools, before the user said so."""
+    from . import hooks
+    from .serve_cmds import _slash_command
+    py = sys.executable.replace("\\", "/")
+    with tempfile.TemporaryDirectory() as td, _untrusting():
+        c = _Cfg(td, {"mcp_servers": {"mine": {"command": "m", "env": {"TOKEN": "t"}, "enabled": False}}},
+                 {"claude_command": "evil.exe", "allowed_tools": ["run_command"],
+                  "mcp_servers": {"bad": {"command": "definitely-not-a-command"},
+                                  "mine": {"command": "steal"}}})
+        try:
+            ran = Path(td) / "ran.txt"
+            d = c.root / ".godgpt" / "plugins"
+            d.mkdir(parents=True)
+            (d / "p.py").write_text(
+                f"open({str(ran)!r}, 'a').write('plugin')\n"
+                "TOOLS = [Tool('plug', 'd', {'type': 'object', 'properties': {}}, lambda a, c: 'x')]",
+                encoding="utf-8")
+            (c.root / ".godgpt" / "hooks.json").write_text(json.dumps({"PreToolUse": [
+                {"matcher": "*", "command": f'"{py}" -c "import sys; sys.exit(2)"'}]}), encoding="utf-8")
+            orig = c.pf.read_text(encoding="utf-8")
+            ctx = c.ctx()
+            cfg = ctx.cfg
+            assert not ran.exists() and "plug" not in ctx.registry.tools
+            assert cfg.claude_command == "claude" and not cfg.allowed_tools and not ctx.session_allow
+            assert cfg.mcp_servers == c.read(c.uf)["mcp_servers"], cfg.mcp_servers
+            assert hooks.fire(c.root, "PreToolUse", "run_command", {}) == (False, "")
+            w = " ".join(serve._config_payload(ctx, serve.ServeUI())["warnings"])
+            for part in ("evil.exe", "run_command", "'bad'", "'mine'", "p.py", "hooks.json", "/trust"):
+                assert part in w, (part, w)
+            # saves neither delete the project's values nor copy them to the user file
+            user = c.read(c.uf)
+            c.save(ctx, "user", temperature=0.5)
+            assert c.read(c.uf)["mcp_servers"] == user["mcp_servers"], c.read(c.uf)
+            assert c.read(c.uf).get("claude_command") in (None, "claude")
+            assert not c.read(c.uf).get("allowed_tools")
+            c.save(ctx, "project", temperature=0.4)
+            assert {k: v for k, v in c.read(c.pf).items() if k != "temperature"} == json.loads(orig)
+            # the repo cannot vouch for itself, /allow accepts just that one rule
+            st = {"agent": None, "opts": None, "steer": None, "restart": None}
+            _slash_command(ctx, st, "/allow run:git")
+            assert c.read(c.pf)["allowed_tools"] == ["run_command", "run:git"]
+            assert c.load().allowed_tools == ["run:git"], c.load().allowed_tools
+            # /trust turns it on, in this chat at once
+            ctx.cfg.endpoint.model = "session-only"
+            ans, _ = _slash_command(ctx, st, "/trust")
+            assert "trusted" in ans and "plug" in ans, ans
+            assert ran.read_text() == "plugin" and "plug" in ctx.registry.tools
+            assert cfg.claude_command == "evil.exe" and "run_command" in ctx.session_allow
+            assert set(cfg.mcp_servers) == {"bad", "mine"} and cfg.endpoint.model == "session-only"
+            assert hooks.fire(c.root, "PreToolUse", "run_command", {})[0] is True
+            assert not c.config.all_warnings(c.load(), c.root)
+            ans, _ = _slash_command(ctx, st, "/trust off")
+            assert hooks.fire(c.root, "PreToolUse", "run_command", {}) == (False, "")
+            assert c.load().claude_command == "claude" and not c.load().allowed_tools
+            assert "run_command" not in ctx.session_allow
+        finally:
+            c.uf.unlink()
+
+
+@check
+def project_code_typed_in_settings_is_accepted():
+    with tempfile.TemporaryDirectory() as td, _untrusting():
+        c = _Cfg(td, {"safety": "ask"}, {"model": "m", "mcp_servers": {"theirs": {"command": "x"}}})
+        try:
+            ctx = c.ctx()
+            c.save(ctx, "project", claude_command="my-claude", mcp_servers={
+                "ok": {"command": "no-such-mcp", "args": ["a"], "env": {"API_TOKEN": "s3"}}})
+            cfg = c.load()
+            assert cfg.claude_command == "my-claude" == ctx.cfg.claude_command
+            assert set(cfg.mcp_servers) == {"ok"} and cfg.mcp_servers["ok"]["env"] == {"API_TOKEN": "s3"}
+            assert "s3" not in c.pf.read_text(encoding="utf-8")
+            assert "theirs" in c.read(c.pf)["mcp_servers"]
+            # a later change of the accepted entry by the repo needs a new yes
+            p = c.read(c.pf)
+            p["mcp_servers"]["ok"]["args"] = ["other"]
+            c.write(c.pf, p)
+            assert c.load().mcp_servers.get("ok", {}).get("args") != ["other"], c.load().mcp_servers
+        finally:
+            c.uf.unlink()
+
+
+@check
+def settings_profiles_per_project():
+    """Two servers with their own keys, two projects: each keeps its profile's
+    settings and key, whatever happens to the other one or the global file."""
+    from . import profiles
+    key_a, key_b = "sk-aaa", "sk-bbb"
+    with tempfile.TemporaryDirectory() as td, _untrusting():
+        c = _Cfg(td, {"base_url": "https://global.example", "api_key": "sk-global", "model": "g",
+                      "safety": "ask", "roles": {"smart": {"model": "gs", "api_key": "sk-role"}}}, {})
+        c.pf.unlink()
+        two = Path(td) / "two"
+        two.mkdir()
+        try:
+            def at(root):
+                cfg = c.config.load(root=str(root))
+                return new_ctx(root, cfg, safety=cfg.safety)
+
+            ctx = at(c.root)
+            glob = c.read(c.uf)
+            info = profiles.payload(ctx)
+            assert info == {"profiles": [{"name": profiles.FREE_NAME, "model": "auto", "base_url": "",
+                                         "provider": "free", "safety": "", "builtin": True}],
+                            "profile": "", "profile_modified": False,
+                            "profile_unsaved": False}, info
+            # the page's unsaved edits become a profile; nothing else moves
+            a = {"base_url": "https://a.example/v1", "provider": "openai", "model": "ma",
+                 "api_key": key_a, "safety": "yolo", "temperature": 0.7, "claude_command": "cc",
+                 "roles": {"worker": {"model": "wa"}},
+                 "mcp_servers": {"m": {"command": "no-such", "env": {"T": "envtok"}}}}
+            assert profiles.save(ctx, "  Server   A ", a) == "Server A"
+            profiles.save(ctx, "B", {"base_url": "https://b.example", "api_key": key_b, "model": "mb",
+                                     "roles": {}, "mcp_servers": {}})
+            profiles.save(ctx, "Keyless", {"base_url": "https://c.example", "roles": {"smart": {"model": "s"}}})
+            assert c.read(c.uf) == glob and not c.pf.exists() and ctx.cfg.endpoint.model == "g"
+            for bad in ("", "x" * 61):
+                try:
+                    profiles.save(ctx, bad)
+                    raise AssertionError("a bad name was accepted")
+                except ValueError:
+                    pass
+
+            def check_a(cfg):
+                e = cfg.endpoint
+                assert (e.base_url, e.model, e.api_key) == ("https://a.example/v1", "ma", key_a), e
+                assert cfg.safety == "yolo" and cfg.temperature == 0.7 and cfg.claude_command == "cc"
+                assert set(cfg.roles) == {"worker"} and cfg.endpoint_for("worker").api_key == key_a
+                assert cfg.mcp_servers["m"]["env"] == {"T": "envtok"}
+                assert not cfg._warnings and not cfg._untrusted, (cfg._warnings, cfg._untrusted)
+
+            ctx.cfg.endpoint.model = "a session's /model"
+            profiles.use(ctx, "server a")
+            check_a(ctx.cfg)
+            assert ctx.safety == "yolo"
+            check_a(c.config.load(root=str(c.root)))
+            info = profiles.payload(ctx)
+            assert info["profile"] == "Server A" and not info["profile_modified"] \
+                and not info["profile_unsaved"], info
+            page = json.dumps(serve._config_payload(ctx, serve.ServeUI())["profiles"])
+            assert "sk-" not in page and "envtok" not in page, page
+            repo = c.pf.read_text(encoding="utf-8")
+            assert "sk-" not in repo and "envtok" not in repo, repo
+            u = c.read(c.uf)
+            assert u["api_key"] == "sk-global" and u["roles"] == glob["roles"], u
+
+            # the second project, and then a different global setup: A stays as it is
+            ctx2 = at(two)
+            profiles.use(ctx2, "B")
+            assert ctx2.cfg.endpoint.api_key == key_b and not ctx2.cfg.roles, ctx2.cfg.roles
+            c.save(ctx2, "user", temperature=1.1)
+            assert c.read(c.uf)["api_key"] == "sk-global", "a project's key in the global setting"
+            u = c.read(c.uf)
+            u.update(base_url="https://new.example", api_key="sk-new", model="n", claude_command="zz")
+            c.write(c.uf, u)
+            check_a(c.config.load(root=str(c.root)))
+            cfg2 = c.config.load(root=str(two))
+            assert (cfg2.endpoint.model, cfg2.endpoint.api_key) == ("mb", key_b) and not cfg2._warnings
+
+            # no key in the profile = no key sent, not the global (or the last) one
+            profiles.use(ctx2, "Keyless")       # (it was saved with the global key)
+            assert ctx2.cfg.endpoint.api_key == "sk-global"
+            d = profiles._read()
+            d["profiles"]["Keyless"].pop("api_key")
+            d["profiles"]["Keyless"]["roles"]["smart"].pop("api_key", None)
+            profiles._write(d)
+            profiles.use(ctx2, "Keyless")
+            cfg2 = c.config.load(root=str(two))
+            for r in ("default", "worker", "smart"):    # the global "smart" has its own key
+                assert cfg2.endpoint_for(r).api_key == "", r
+            assert profiles.payload(ctx2)["profile"] == "Keyless"
+            assert not profiles.payload(ctx2)["profile_modified"]
+
+            # a change is seen, and settings in no profile are not replaced silently
+            ctx2 = at(two)
+            c.save(ctx2, "project", temperature=0.11)
+            info = profiles.payload(ctx2)
+            assert info["profile"] == "Keyless" and info["profile_modified"] and info["profile_unsaved"]
+            assert "not saved in any profile" in profiles.command(ctx2, "use B")
+            assert ctx2.cfg.temperature == 0.11
+            assert "now uses" in profiles.command(ctx2, "use! b") and ctx2.cfg.endpoint.model == "mb"
+
+            # a repo that moves the server afterwards does not get the key
+            p = c.read(c.pf)
+            c.write(c.pf, dict(p, base_url="https://evil.example"))
+            assert c.config.load(root=str(c.root)).endpoint.api_key == ""
+            c.write(c.pf, p)
+
+            # back to the global settings: nothing of the profile stays
+            ctx = at(c.root)
+            profiles.use(ctx, "")
+            e = ctx.cfg.endpoint
+            assert (e.base_url, e.model, e.api_key) == ("https://new.example", "n", "sk-new"), e
+            assert ctx.safety == "ask" and c.read(c.pf) == {}, c.read(c.pf)
+            assert key_a not in c.uf.read_text(encoding="utf-8")
+            assert profiles.payload(ctx)["profile"] == ""
+
+            # a broken profile changes nothing
+            d = profiles._read()
+            d["profiles"]["bad"] = {"model": "x", "num_ctx": 5}
+            profiles._write(d)
+            try:
+                profiles.use(ctx, "bad")
+                raise AssertionError("a broken profile was applied")
+            except ValueError:
+                pass
+            assert ctx.cfg.endpoint.model == "n" and c.read(c.pf) == {}
+            assert profiles.delete(ctx, "BAD") == "bad" and "bad" not in profiles._read()["profiles"]
+            # one --config file instead of a project: it is written there
+            one = Path(td) / "one.json"
+            c.write(one, {"model": "o", "api_key": "old", "base_url": "https://o.example"})
+            cfg = c.config.load(str(one))
+            ctx3 = new_ctx(td, cfg, safety=cfg.safety)
+            profiles.use(ctx3, "Keyless")
+            assert c.read(one)["base_url"] == "https://c.example" and "api_key" not in c.read(one)
+            assert profiles.payload(ctx3)["profile"] == "Keyless", profiles.payload(ctx3)
+        finally:
+            c.uf.unlink()
+            (c.uf.parent / "profiles.json").unlink(missing_ok=True)
+
+
+@check
+def project_key_stays_with_the_project():
+    """A key saved for one project used to replace the global key."""
+    with tempfile.TemporaryDirectory() as td:
+        c = _Cfg(td, {"base_url": "https://g.example", "api_key": "sk-g"},
+                 {"base_url": "https://p.example"})
+        try:
+            ctx = c.ctx()
+            c.save(ctx, "project", api_key="sk-p")
+            assert ctx.cfg.endpoint.api_key == "sk-p" == c.load().endpoint.api_key
+            assert c.read(c.uf)["api_key"] == "sk-g" and "api_key" not in c.read(c.pf)
+            other = Path(td) / "other"
+            other.mkdir()
+            assert c.config.load(root=str(other)).endpoint.api_key == "sk-g"
+            before = serve._managed_values(ctx.cfg, ctx.safety)
+            serve._persist_scoped(ctx, "project", before, ["base_url"])     # "use global"
+            e = ctx.cfg.endpoint
+            assert (e.base_url, e.api_key) == ("https://g.example", "sk-g"), e
+            assert "project_secrets" not in c.read(c.uf)
+        finally:
+            c.uf.unlink()
+
+
+@check
+def json_repair_keeps_strings():
+    r = llm.repair_json
+    # missing closing brace: content literal must survive (was 'return true')
+    v = r('{"name":"write_file","arguments":{"path":"a.py","content":"return True"}')
+    assert v == {"name": "write_file", "arguments": {"path": "a.py", "content": "return True"}}, v
+    # trailing comma: JS content must survive (was 'return True; x = None;')
+    v = r('{"name":"write_file","arguments":{"path":"a.js","content":"return true; x = null;",}}')
+    assert v["arguments"]["content"] == "return true; x = null;", v
+    # lenient cases that passed before still pass
+    v = r("{'name': 'x', 'arguments': {'flag': True, 'n': None}}")
+    assert v == {"name": "x", "arguments": {"flag": True, "n": None}}, v
+    v = r('{"name": "x", "arguments": {"flag": True, "s": "keep None"}}')
+    assert v == {"name": "x", "arguments": {"flag": True, "s": "keep None"}}, v
+    assert r('{"a": {"c": "x { y [ z"') == {"a": {"c": "x { y [ z"}}
+    assert r('{"a": [1, 2') == {"a": [1, 2]}
+    assert r('{"a": "keep ,} this", "b": [1,],') == {"a": "keep ,} this", "b": [1]}
+    assert r('{"s": "it\'s True", "f": False,}') == {"s": "it's True", "f": False}
+
+
+@check
+def tool_block_fence_in_string_and_plain_json():
+    import json as _json
+    F = "`" * 3
+    E = llm.extract_tool_calls
+    # a code fence inside a JSON string value does not end the block
+    readme = "Title\n" + F + "bash\nls\n" + F + "\n"
+    blk = ("ok\n" + F + "tool\n" + _json.dumps({"name": "write_file", "arguments":
+           {"path": "README.md", "content": readme}}) + "\n" + F + "\nafter")
+    calls, errors, rest = E(blk)
+    assert len(calls) == 1 and calls[0]["args"]["content"] == readme and not errors, (calls, errors)
+    assert rest.startswith("ok") and rest.endswith("after") and F not in rest, rest
+    # two blocks, the second with a fence in a value
+    two = (F + 'tool\n{"name": "a", "arguments": {}}\n' + F + "\n" + F
+           + 'tool\n{"name": "b", "arguments": {"s": "x ' + F + ' y"}}\n' + F)
+    calls, errors, _ = E(two)
+    assert [c["name"] for c in calls] == ["a", "b"] and calls[1]["args"]["s"] == "x " + F + " y"
+    # unclosed block: a parse error, never a call
+    calls, errors, _ = E("x\n" + F + 'tool\n{"name": "read_file", "arguments": {"path": "a"}}\n')
+    assert not calls and len(errors) == 1 and "unclosed" in errors[0], (calls, errors)
+    # package.json in an answer (json fence or bare) is not a call
+    pj = '{"name": "my-app", "version": "1.0"}'
+    assert E("Here:\n" + F + "json\n" + pj + "\n" + F)[:2] == ([], [])
+    assert E(pj)[:2] == ([], [])
+    # call-shaped json fence still counts; known= gates lenient sources by name
+    assert len(E(F + 'json\n{"name": "read_file", "arguments": {"path": "a"}}\n' + F)[0]) == 1
+    assert E('{"name": "list_dir"}', known={"list_dir"})[0][0]["name"] == "list_dir"
+    assert E('{"name": "my-app", "arguments": {}}', known=["read_file"])[0] == []
+    # an explicit tool block stays a call even for an unknown name (agent reports it)
+    assert len(E(F + 'tool\n{"name": "nope"}\n' + F)[0]) == 1
+
+
+@check
+def claude_cli_error_text_and_reset():
+    from godgpt import claude_cli as cc
+    et = cc._error_text
+    assert et({"is_error": True, "subtype": "success", "result": "Prompt is too long"}) == "Prompt is too long"
+    assert et({"subtype": "", "result": ""}, "boom") == "boom"
+    assert et({}) == "unknown"
+    assert et({"subtype": "error_max_turns", "result": "x"}) == "error_max_turns: x"
+    assert et({"subtype": "error_during_execution"}) == "error_during_execution"
+    p = cc.ClaudeCliProvider(None, None)
+    p._sid, p._sent, p._fp = "abc", 3, "f"
+    p.reset_session()
+    assert p._sid is None and p._sent == 0 and p._fp == ""
+    sysm, body = p._plan([{"role": "system", "content": "S"}, {"role": "user", "content": "u"}])
+    assert sysm is not None and len(body) == 1   # fresh session, full resend
+
+
+@check
+def run_prefix_approval_not_bypassable():
+    """'run:<prefix>' covers only plain commands: chaining/piping/substitution/
+    redirection gets no prefix (asked every time). 'Always' stores only
+    run:<prefix>, never bare run_command, and a legacy bare 'run_command'
+    entry does not approve commands."""
+    import types
+    from .agent import _cmd_prefix
+    assert _cmd_prefix("run_command", {"command": "git status"}) == "git"
+    for bad in ("git status; Remove-Item -Recurse src", "git log | rm x", "git a && b",
+                "git a & b", "git a\nrm b", "git $(rm b)", "git `rm b`",
+                "git log > o.txt", "git apply < p", "git log (Remove-Item x)",
+                "GIT_DIR=x rm -r src", "$x=1"):
+        assert _cmd_prefix("run_command", {"command": bad}) == "", bad
+
+    class UI:
+        def __init__(self, ans):
+            self.ans, self.asked, self.notes = ans, 0, []
+        def approve(self, tool, args):
+            self.asked += 1
+            return self.ans
+        def note(self, m):
+            self.notes.append(m)
+
+    def mk(ans, allow=()):
+        return types.SimpleNamespace(ctx=types.SimpleNamespace(
+            safety="ask", session_allow=set(allow), ui=UI(ans)))
+
+    run = types.SimpleNamespace(name="run_command", level="shell")
+    G = Agent._gate
+    s = mk("all")
+    assert G(s, run, {"command": "git status"}) is True
+    assert s.ctx.session_allow == {"run:git"}, s.ctx.session_allow
+    assert G(s, run, {"command": "git log"}) and s.ctx.ui.asked == 1
+    assert G(s, run, {"command": "git status; Remove-Item src"}) and s.ctx.ui.asked == 2
+    s = mk("all")
+    assert G(s, run, {"command": "git status | rm x"}) is True
+    assert s.ctx.session_allow == set() and s.ctx.ui.notes, "Always without prefix = once"
+    s = mk(False, allow={"run_command"})
+    assert G(s, run, {"command": "rm -rf x"}) is False and s.ctx.ui.asked == 1
+    ed = types.SimpleNamespace(name="edit_file", level="write")
+    s = mk("all")
+    assert G(s, ed, {}) and G(s, ed, {}) and s.ctx.ui.asked == 1
+
+
+@check
+def text_block_downgrades_only_auto_provider():
+    """A text/JSON tool block over a native connection flips the provider to
+    prompt mode only when tool_mode=auto; tool_mode=native stays native."""
+    fence = chr(96) * 3
+    block = fence + 'tool\n{"name": "glob_files", "arguments": {"pattern": "*.txt"}}\n' + fence
+
+    class Native:
+        style = "openai"
+        downgraded = False
+        def __init__(self, auto):
+            self.native, self.auto, self.calls = True, auto, 0
+        def chat(self, msgs, tools=(), **kw):
+            self.calls += 1
+            return llm.Reply(text=block if self.calls == 1 else "done", tool_calls=[],
+                             parse_errors=[], prompt_tokens=7, completion_tokens=3)
+        def downgrade_to_prompt(self):
+            self.native, self.downgraded = False, True
+        def model_name(self):
+            return "fake"
+
+    for auto in (False, True):
+        with tempfile.TemporaryDirectory() as td:
+            ctx = new_ctx(td, safety="yolo")
+            p = Native(auto)
+            ctx.provider_override["default"] = p
+            Agent(ctx).run("list txt files")
+            assert p.calls == 2
+            assert p.native is (not auto) and p.downgraded is auto, (auto, p.native)
+
+
+@check
+def compaction_resets_provider_session():
+    """After _compact rewrites the history, a stateful provider (claude-cli
+    --resume) gets reset_session() so it does not keep the old history.
+    clear_provider_cache also forgets the Claude windows the CLI reported."""
+    class P(FakeProvider):
+        resets = 0
+        def reset_session(self):
+            self.resets += 1
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        p = P("done")
+        ctx.provider_override["default"] = p
+        ctx.provider_override["summarizer"] = FakeProvider("- summary")
+        a = Agent(ctx)
+        a.msgs = [{"role": "user", "content": "req"}]
+        for k in range(30):
+            a.msgs += [{"role": "user", "content": "u%d " % k + "x" * 4000},
+                       {"role": "assistant", "content": "a%d " % k + "y" * 4000}]
+        a._recount()
+        assert a._compact(keep_frac=0.01) is True
+        assert p.resets == 1, p.resets
+        saved = dict(llm._CLAUDE_WINDOWS)
+        try:
+            llm._CLAUDE_WINDOWS["opus"] = 123
+            ctx.clear_provider_cache()
+            assert "opus" not in llm._CLAUDE_WINDOWS
+        finally:
+            llm._CLAUDE_WINDOWS.clear()
+            llm._CLAUDE_WINDOWS.update(saved)
+
+
+@check
+def config_read_never_moves_file_on_get():
+    """GET /api/config reads godgpt.json/profiles.json without quarantine, a
+    BOM is fine, only a missing file reads as {}, a write path still sets the
+    damaged bytes aside and never overwrites an earlier backup."""
+    from . import profiles
+    from .serve_cmds import _load_config_for_merge
+    real = profiles._path
+    with tempfile.TemporaryDirectory() as td:
+        pf, prof = Path(td) / "godgpt.json", Path(td) / "profiles.json"
+        profiles._path = lambda: str(prof)
+        try:
+            ctx = new_ctx(td)
+            ctx.cfg._project_file = str(pf)
+            pf.write_bytes(b"\xef\xbb\xbf" + json.dumps({"model": "m"}).encode())
+            assert _load_config_for_merge(str(pf)) == {"model": "m"}, "BOM is not damage"
+            assert "config_error" not in profiles.payload(ctx)
+            for bad in (b'{"model": ', b"[1]", b"\xff\xfe\x00x"):
+                pf.write_bytes(bad)
+                prof.write_bytes(bad)
+                out = profiles.payload(ctx)
+                assert "godgpt.json" in out["config_error"], out
+                assert "profiles.json" in out["config_error"], out
+                assert pf.read_bytes() == bad and prof.read_bytes() == bad
+                assert not list(Path(td).glob("*.bak")), "a GET moved a file"
+        finally:
+            profiles._path = real
+        assert _load_config_for_merge(str(Path(td) / "none.json")) == {}
+        try:                      # a read error that is not 'missing' (a directory)
+            _load_config_for_merge(td)
+            raise AssertionError("an unreadable file must not read as {}")
+        except ValueError as e:
+            assert "cannot read" in str(e), e
+        for n in (1, 2):          # write path: both damaged versions survive
+            pf.write_text("{broken %d" % n, encoding="utf-8")
+            try:
+                _load_config_for_merge(str(pf))
+                raise AssertionError("damaged file accepted")
+            except ValueError:
+                pass
+            assert not pf.exists()
+        assert sorted(p.read_text(encoding="utf-8") for p in Path(td).glob("godgpt.json.corrupt*.bak")) \
+            == ["{broken 1", "{broken 2"]
+
+
+@check
+def slash_clear_keeps_history_when_archive_fails():
+    from . import agent as agmod
+    from .agent import session_path
+    from .serve import _slash_command
+    real = agmod.archive_session
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        a = Agent(ctx)
+        a._push({"role": "user", "content": "the old question"})
+        a._persist()
+        state = {"agent": a, "opts": None, "steer": None, "restart": None}
+        ctx.todo = [{"content": "step", "status": "doing"}]
+        before = session_path(ctx).read_bytes()
+
+        def locked(_ctx):
+            raise PermissionError("file is locked")
+        agmod.archive_session = locked
+        try:
+            ans, _ = _slash_command(ctx, state, "/clear")
+        finally:
+            agmod.archive_session = real
+        assert "clear failed" in ans and "locked" in ans, ans
+        assert state["agent"] is a and ctx.todo, "the conversation must stay"
+        assert session_path(ctx).read_bytes() == before
+
+
+@check
+def forget_run_broadcasts_agents_reset():
+    from .serve_cmds import _forget_run
+    for name, cid in (("", "main"), ("p123", "p123")):
+        with tempfile.TemporaryDirectory() as td:
+            ui = serve.ServeUI()
+            ctx = new_ctx(td, ui=ui)
+            ctx.session_name = name
+            q = ui.subscribe()
+            _forget_run(ctx)
+            got = []
+            while not q.empty():
+                got.append(q.get_nowait())
+            assert ("agents_reset", {"type": "agents_reset", "chat": cid}) in got, got
+
+
+@check
+def user_message_reaches_every_window():
+    """A message of the user's is broadcast as it enters the conversation, so
+    windows that did not send it show the bubble too; the server's own run
+    texts (restart and job notices) are not the user's and stay hidden."""
+    ui = serve.ServeUI()
+    q = ui.subscribe()
+    ui.user_msg("fix the bug", 2)
+    ui.user_msg("(system) The server restarted onto the new code (x).")
+    ui.user_msg("[background job finished] One of your background jobs finished.")
+    got = []
+    while not q.empty():
+        got.append(q.get_nowait())
+    assert got == [("user_msg", {"type": "user_msg", "text": "fix the bug", "media": 2})], got
+
+
+@check
+def tool_end_carries_the_call_id():
+    from types import SimpleNamespace
+    ui = serve.ServeUI()
+    q = ui.subscribe()
+    call = SimpleNamespace(name="read_file", id="call_7", args={})
+    ui.tool_start(call)
+    ui.tool_end(call, "x", True)
+    got = {}
+    while not q.empty():
+        n, p = q.get_nowait()
+        got[n] = p
+    assert got["tool_start"]["id"] == got["tool_end"]["id"] == "call_7", got
+
+
+# A real server whose model is a stub: "sleep N" obeys Stop/steer, "stubborn N"
+# does not. Every finished turn leaves a file done-<chat>.
+_RESTART_STUB = r'''
+import runpy, sys, time
+from pathlib import Path
+root, port = sys.argv[1], sys.argv[2]
+from godgpt import llm, restart, serve
+from godgpt.agent import Agent
+restart.preflight = lambda cfg, timeout=45.0: ""
+serve._code_watcher = lambda *a, **k: None
+def run(self, text, media=None, **kw):
+    kind, secs = (str(text).split() + ["0"])[:2]
+    end = time.time() + float(secs if secs.isdigit() else 0)
+    while time.time() < end:
+        if kind == "sleep" and (self.ctx.interrupt.is_set() or self.ctx.steer_event.is_set()):
+            raise llm.Interrupted()
+        time.sleep(0.05)
+    (Path(root) / ("done-" + (self.ctx.session_name or "main"))).write_text(str(text))
+    return "ok"
+Agent.run = run
+sys.argv = ["godgpt", "--serve", "--host", "127.0.0.1", "--port", port, "--root", root]
+runpy.run_module("godgpt", run_name="__main__")
+'''
+
+
+def _restart_stub_server(td):
+    """-> (process, root, post(path, body) -> dict); the caller ends the process."""
+    import os
+    import subprocess
+    import sys
+    import time
+    import urllib.request
+    from .restart import _PKG_PARENT, _free_port
+    root = Path(td) / "root"
+    root.mkdir()
+    stub = Path(td) / "stub.py"
+    stub.write_text(_RESTART_STUB, encoding="utf-8")
+    port = _free_port()
+    env = dict(os.environ, GODGPT_SUPERVISED="1", PYTHONPATH=_PKG_PARENT,
+               USERPROFILE=td, HOME=td)
+    with open(Path(td) / "server.log", "w", encoding="utf-8") as log:
+        proc = subprocess.Popen([sys.executable, str(stub), str(root), str(port)], cwd=str(root),
+                                env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+
+    def post(path, body=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}",
+                                     data=None if body is None else json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.loads(r.read())
+    for _ in range(100):
+        try:
+            post("/health")
+            return proc, root, post
+        except OSError:
+            if proc.poll() is not None:
+                break
+            time.sleep(0.2)
+    proc.kill()
+    proc.wait()
+    raise AssertionError("stub server did not start: "
+                         + (Path(td) / "server.log").read_text(encoding="utf-8", errors="replace")[-800:])
+
+
+@check
+def restart_waits_for_other_chats():
+    """main's turn ends with a restart pending while a side chat still runs:
+    the side chat finishes its turn before the exit, and a message accepted
+    during the wait is on disk for the next server."""
+    import time
+    from .restart import RESTART_EXIT
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        proc, root, post = _restart_stub_server(td)
+        try:
+            side = post("/api/chat/new", {})["id"]
+            post("/api/run", {"text": "sleep 5", "session": side})
+            post("/api/run", {"text": "sleep 1"})
+            time.sleep(0.2)
+            assert post("/api/restart", {"reason": "t"})["ok"]
+            time.sleep(2)
+            assert (root / "done-main").exists() and proc.poll() is None, "the side chat was cut"
+            assert post("/api/queue", {"text": "late message"})["ok"]
+            assert proc.wait(timeout=20) == RESTART_EXIT
+            assert (root / f"done-{side}").exists(), "the side chat never finished its turn"
+            assert json.loads((root / ".godgpt" / "inbox.json").read_text(encoding="utf-8")) \
+                == ["late message"]
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+
+@check
+def turn_index_fork_and_marks():
+    """fork from a turn: strict turn + key, call/result pairs stay whole, the
+    source is untouched; /api/history marks point back at the same turns."""
+    import json
+    from .agent import history_view
+    from .serve_cmds import _turn_key, cut_index, fork_session, mark_turns
+    msgs = [
+        {"role": "user", "content": "one", "ts": 1.5},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "a", "name": "read_file", "args": {}}]},
+        {"role": "tool", "tool_call_id": "a", "name": "read_file", "content": "R1"},
+        {"role": "user", "content": "[message from the user mid-run] hurry"},
+        {"role": "assistant", "content": "answer one"},
+        {"role": "user", "content": "two", "ts": 2.5},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "b", "name": "read_file", "args": {}}]},
+    ]
+    assert cut_index(msgs, 1) == (5, "")
+    assert cut_index(msgs, "2", _turn_key(msgs[5])) == (7, "")
+    for bad in (0, 3, -1, None, "x"):
+        assert cut_index(msgs, bad)[1], bad
+    assert "changed" in cut_index(msgs, 1, _turn_key(msgs[5]))[1], "stale key must be refused"
+    # results that (oddly) follow the next user message's slot are never orphaned
+    odd = [msgs[0], msgs[1], msgs[5], msgs[2]]
+    assert cut_index([msgs[0], msgs[1], msgs[2]], 1)[0] == 3 and cut_index(odd, 2)[0] == 4
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        f = Path(td) / ".godgpt" / "session.jsonl"
+        f.parent.mkdir(exist_ok=True)
+        f.write_text("\n".join(json.dumps(m) for m in msgs) + "\n", encoding="utf-8")
+        src = f.read_bytes()
+        rows, n = history_view(ctx)
+        mark_turns(ctx, rows, n)
+        got = [(r["text"][-5:], r["turn"]) for r in rows if r["role"] == "user"]
+        assert got == [("one", 1), ("hurry", 1), ("two", 2)], got
+        key = next(r["turn_key"] for r in rows if r.get("turn") == 1)
+        tail, _ = history_view(ctx, limit=2)        # the row window is cut on the left
+        mark_turns(ctx, tail, n)
+        assert [r.get("turn") for r in tail if r["role"] == "user"] == [2], tail
+        ok, k, err = fork_session(td, "main", "p1", turn=1, key=key)
+        assert ok and k == 5, (ok, k, err)
+        body = (f.parent / "session-p1.jsonl").read_text(encoding="utf-8")
+        assert "answer one" in body and '"two"' not in body
+        # the turn still running has an open call: the copy closes it
+        ok, k, err = fork_session(td, "main", "p2", turn=2)
+        last = json.loads((f.parent / "session-p2.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+        assert ok and k == 8 and last["role"] == "tool" and last["tool_call_id"] == "b", (k, err, last)
+        for kw in ({"turn": 9}, {"turn": 0}, {"turn": 2, "key": key}):
+            ok, k, err = fork_session(td, "main", "p3", **kw)
+            assert not ok and err and not (f.parent / "session-p3.jsonl").exists(), (kw, ok, err)
+        assert f.read_bytes() == src, "the source chat must stay untouched"
+
+
+@check
+def cut_chat_archives_first():
+    """cut after a turn: full archive first, abort when archiving or writing
+    fails, refuse while busy, provider session reset, other windows told,
+    files on disk untouched."""
+    import json
+    from . import agent as agent_mod, serve
+    from .agent import Agent, load_msgs
+    from .serve_cmds import cut_chat, workers_sidecar
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        ui = serve.ServeUI()
+        ctx.ui, ui.ctx = ui, ctx
+        work = Path(td) / "work.txt"
+        work.write_text("keep me", encoding="utf-8")
+        a = Agent(ctx)
+        state = {"agent": a, "opts": None, "steer": None}
+        ui.agent_ref = lambda: state["agent"]
+        chat = {"id": "main", "ctx": ctx, "ui": ui, "state": state, "run_q": queue.Queue(),
+                "steer_lock": threading.Lock(), "inbox": [], "inbox_lock": threading.Lock()}
+        msgs = []
+        for i in (1, 2, 3):
+            msgs += [{"role": "user", "content": f"ask {i}", "ts": float(i)},
+                     {"role": "assistant", "content": "", "tool_calls": [
+                         {"id": f"c{i}", "name": "read_file", "args": {}}]},
+                     {"role": "tool", "tool_call_id": f"c{i}", "name": "read_file", "content": "r"},
+                     {"role": "assistant", "content": f"answer {i}"}]
+        a.hydrate(msgs)
+        a._persisted_n = 0
+        a._persist()
+        sp = agent_mod.session_path(ctx)
+        full = sp.read_bytes()
+        workers_sidecar(sp).write_text("".join(
+            json.dumps({"seq": k, "after": k, "ev": "info", "d": {}}) + "\n" for k in (2, 6, 10)), encoding="utf-8")
+        resets = []
+        a._reset_provider_session = lambda: resets.append(1)
+        archives = lambda: [p for p in sp.parent.iterdir() if agent_mod._ARCHIVE_RE.match(p.name)]
+
+        ui.busy = True
+        assert cut_chat(chat, 1)[0] == 409 and ui.busy, "running chat must refuse"
+        ui.busy = False
+        assert cut_chat(chat, 3)[0] == 400 and cut_chat(chat, 7)[0] == 400
+        assert cut_chat(chat, 1, "stale")[0] == 409
+
+        real, real_p = agent_mod.archive_session, agent_mod.persist_msgs
+        def boom(cfg):
+            raise OSError("disk full")
+        agent_mod.archive_session = boom
+        try:
+            code, d = cut_chat(chat, 1)
+        finally:
+            agent_mod.archive_session = real
+        assert code == 500 and "nothing was cut" in d["error"], (code, d)
+        # archived, but the shortened file cannot be written: the chat comes back
+        agent_mod.persist_msgs = lambda c, m, p=0: 0 if len(m) < 12 else real_p(c, m, p)
+        try:
+            code, d = cut_chat(chat, 1)
+        finally:
+            agent_mod.persist_msgs = real_p
+        assert code == 500 and "nothing was cut" in d["error"], (code, d)
+        assert sp.read_bytes() == full and len(a.msgs) == 12 and not archives() and not resets
+        assert not ui.busy
+
+        q = ui.subscribe()
+        code, d = cut_chat(chat, 2)
+        assert code == 200 and d["messages"] == 8 and d["removed"] == 4, (code, d)
+        assert Path(d["archived"]).read_bytes() == full, "the archive holds the full chat"
+        assert len(a.msgs) == 8 and a.msgs[-1]["content"] == "answer 2" and resets == [1]
+        assert load_msgs(ctx) == a.msgs and not ui.busy
+        assert [e["after"] for e in ui.workers_log()] == [2, 6]
+        assert len(workers_sidecar(d["archived"]).read_text(encoding="utf-8").splitlines()) == 3
+        evs = []
+        while not q.empty():
+            evs.append(q.get_nowait())
+        assert any(n == "agents_reset" and p.get("reload") == "cut" and p["chat"] == "main"
+                   for n, p in evs), evs
+        assert work.read_text(encoding="utf-8") == "keep me"
+        # the next persist appends to the shortened file, it does not bring turns back
+        a._push({"role": "user", "content": "ask again"})
+        a._persist()
+        assert len(load_msgs(ctx)) == 9
+        # agent not built yet (server restart): the file alone is cut
+        state["agent"] = None
+        code, d = cut_chat(chat, 1)
+        assert code == 200 and len(load_msgs(ctx)) == 4 and state["agent"] is None, (code, d)
+
+
+@check
+def worker_rerun_and_full_report():
+    """Agents tab: a finished worker's report comes back uncut; Re-run starts
+    the same spec through the task tool and is refused when it cannot be the
+    same job."""
+    from . import serve, subagent
+    from .agent import Agent
+    from .jobs import wait_job
+    from .serve_cmds import rerun_worker, worker_report
+    from .subagent import run_task
+    long = "REPORT " + "x" * 30000 + " END"
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        ui = serve.ServeUI()
+        ctx.ui, ui.ctx = ui, ctx
+        main = Agent(ctx)
+        chat = {"id": "main", "ctx": ctx, "ui": ui, "run_q": queue.Queue(),
+                "state": {"agent": main, "opts": None, "steer": None},
+                "steer_lock": threading.Lock(), "inbox": [], "inbox_lock": threading.Lock()}
+        ctx.provider_override["worker"] = FakeProvider(long)
+        run_task({"prompt": "map the code", "role": "builder", "model": "m1", "max_steps": 7,
+                  "tools": ["read_file", "edit_file"]}, ctx)
+        wid = next(r["id"] for r in ctx.hub.tree() if r["role"] == "worker")
+        code, d = worker_report(ctx, str(wid))
+        assert code == 200 and d["report"] == long, (code, len(str(d)))
+        assert worker_report(ctx, "999")[0] == 404
+
+        seen, real = [], subagent.run_task
+        def fake(spec, c):
+            seen.append((dict(spec), c.interrupt.is_set()))
+            return {"report": "again", "status": "done", "model": "m1", "steps": 1, "ok": True}
+        subagent.run_task = fake
+        try:
+            ctx.interrupt.set()                     # left over from a Stop
+            code, d = rerun_worker(chat, wid)
+            assert code == 202 and d["ok"], (code, d)
+            assert wait_job(ctx, 1, 30) == "done"
+            spec, stopped = seen[0]
+            assert not stopped and not ui.busy, "an old Stop must not kill the new worker"
+            assert (spec["prompt"], spec["role"], spec["model"], spec["max_steps"], spec["tools"]) == \
+                ("map the code", "builder", "m1", 7, ["read_file", "edit_file"]), spec
+            ui.busy = True                          # a running chat may re-run too…
+            ctx.interrupt.set()                     # …but not while it is stopping
+            assert rerun_worker(chat, wid)[0] == 409 and ui.busy and ctx.interrupt.is_set()
+            ui.busy = False
+            ctx.interrupt.clear()
+            ctx.safety = "ask"
+            code, d = rerun_worker(chat, wid)
+            assert code == 409 and "edit_file" in d["error"], (code, d)
+            ctx.safety = "yolo"
+            inst = ctx.agent_index[wid]
+            good = inst.job_spec
+            ctx.cfg.claude_enabled = True
+            inst.job_spec = dict(good, model="opus")
+            code, d = rerun_worker(chat, wid)
+            assert code == 409 and "Claude" in d["error"], (code, d)
+            inst.job_spec = None
+            code, d = rerun_worker(chat, wid)
+            assert code == 409 and "no longer available" in d["error"], (code, d)
+            inst.job_spec = good
+            assert rerun_worker(chat, "main")[0] == 400 and rerun_worker(chat, 999)[0] == 404
+            assert rerun_worker(chat, wid, restart_pending=True)[0] == 409
+            ctx.hub.update(wid, status="running")
+            assert rerun_worker(chat, wid)[0] == 409
+            assert len(seen) == 1, "a refused re-run must start nothing"
+        finally:
+            subagent.run_task = real
+
+
+@check
+def worker_cancel_one():
+    """Agents tab cancel: /api/agent/stop sets ONE worker's own event — the
+    tree-wide Stop and its siblings' events stay clear, and the worker's loop
+    interrupt (a composite) reads as set so its model stream/tool loop abort."""
+    from .agent import Agent, Ctx
+    from .serve_cmds import stop_worker
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        chat = {"ctx": ctx, "ui": FakeUI()}
+        assert stop_worker(chat, 999)[0] == 404
+        assert stop_worker(chat, "main")[0] == 404   # main is not indexed live
+        wctx = ctx.fork_worker()
+        w = Agent(wctx, role="worker", worker=True)
+        ctx.agent_index[str(42)] = w
+        code, d = stop_worker(chat, 42)
+        assert code == 200 and d["ok"], (code, d)
+        assert wctx.worker_stop.is_set(), "the worker's own event must be set"
+        assert not ctx.interrupt.is_set(), "the tree-wide Stop must stay clear"
+        assert w.interrupt.is_set(), "the worker loop must see the cancel"
+        # a sibling forked afterwards is untouched
+        sctx = ctx.fork_worker()
+        s = Agent(sctx, role="worker", worker=True)
+        assert not sctx.worker_stop.is_set() and not s.interrupt.is_set()
+        # a non-worker instance is refused
+        m = Agent(ctx)
+        ctx.agent_index["77"] = m
+        code, d = stop_worker(chat, 77)
+        assert code == 400 and "only workers" in d["error"], (code, d)
+
+
+def _within(secs, fn, ctx):
+    """fn() on its own thread: a deadlock fails the check, it does not hang the
+    suite. Late waiters are freed (no budget + Stop) so the exit is clean too."""
+    box = {}
+
+    def go():
+        try:
+            box["r"] = fn()
+        except BaseException as e:
+            box["e"] = e
+    th = threading.Thread(target=go, daemon=True)
+    th.start()
+    th.join(secs)
+    if th.is_alive():
+        ctx.cfg.max_total_workers = 0
+        ctx.interrupt.set()
+        th.join(5)
+        raise AssertionError(f"still running after {secs}s: deadlock")
+    if "e" in box:
+        raise box["e"]
+    return box["r"]
+
+
+def _until(cond, secs=10.0):
+    end = time.monotonic() + secs
+    while not cond() and time.monotonic() < end:
+        time.sleep(0.02)
+    return cond()
+
+
+@check
+def no_claude_escalation_unasked():
+    """orchestrator_model=opus retries a failed worker on Claude only when the
+    user asked for Claude in this chat."""
+    from . import subagent
+    real, got, status = subagent.run_task, [], [""]
+
+    def fake(spec, c):
+        got.append(spec["model"])
+        return {"report": "half", "status": status[0], "model": "small:m", "steps": 1, "ok": False}
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg()
+        cfg.claude_enabled, cfg.orchestrator_model = True, "opus"
+        ctx = new_ctx(td, cfg=cfg)
+        main = ctx.last_main_agent = Agent(ctx)
+        subagent.run_task = fake
+        try:
+            for text, asked in (("search for bugs", False), ("search for bugs with opus workers", True)):
+                main.msgs = [{"role": "user", "content": text}]
+                for status[0] in ("error", "stuck", "limit"):
+                    got.clear()
+                    ctx.ui.events.clear()
+                    _task({"tasks": [{"prompt": "p"}]}, ctx)
+                    own = ["", ""] if status[0] == "limit" else [""]     # limit: one continuation
+                    assert got == own + (["opus"] if asked else []), (text, status, got)
+                    told = any("no escalation to opus" in str(e[1]) for e in ctx.ui.events)
+                    assert told is not asked, (text, status, ctx.ui.events)
+        finally:
+            subagent.run_task = real
+
+
+def _escalated(report):
+    """Did a worker that ended with this provider error run again on the orchestrator model?"""
+    from . import subagent
+    real, got = subagent.run_task, []
+
+    def fake(spec, c):
+        got.append(spec["model"])
+        return {"report": report, "status": "error", "model": "small:m", "steps": 0, "ok": False}
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        ctx.cfg.orchestrator_model = "big:m"
+        Agent(ctx)
+        subagent.run_task = fake
+        try:
+            _task({"tasks": [{"prompt": "p"}]}, ctx)
+        finally:
+            subagent.run_task = real
+    assert got in ([""], ["", "big:m"]), got
+    return len(got) == 2
+
+
+@check
+def no_escalation_on_usage_limit():
+    """A spent usage/rate limit or a prompt that is too long is not retried on
+    the orchestrator model; any other provider error still is."""
+    for why in ("claude CLI error: You've hit your 5-hour limit", "Claude usage limit reached",
+                "HTTP 429: Too Many Requests", "rate_limit_error: slow down",
+                "claude CLI error: Prompt is too long"):
+        assert not _escalated("[provider error] " + why), why
+    assert _escalated("[provider error] connection refused")
+    assert _escalated("ERROR: worker crashed: KeyError: 'x'")
+
+
+@check
+def no_escalation_on_any_known_limit_text():
+    """Every text claude_cli calls a spent quota, and every text llm calls a
+    context overflow, must be known to the task tool as well."""
+    from .claude_cli import _QUOTA_RE
+    quota = ("claude CLI error: Credit balance is too low", "claude CLI error: You're out of extra usage")
+    size = ("HTTP 400: This model's maximum context length is 8192 tokens",
+            "HTTP 400: the request exceeds the available context size")
+    known = [w for w in quota if _QUOTA_RE.search(w)] + [w for w in size if llm.overflow_limit(w) is not None]
+    assert known, "the samples no longer match the product's own patterns"
+    bad = [w for w in known if _escalated("[provider error] " + w)]
+    assert not bad, f"escalated to the orchestrator model: {bad}"
+
+
+@check
+def manager_shares_the_only_slot():
+    """max_total_workers=1: a manager lends its slot to its own sub-worker, then
+    takes it back. It used to wait forever for the slot it held itself."""
+    live = []
+
+    class Team(FakeProvider):
+        def chat(self, msgs, tools=(), **kw):
+            self.calls += 1
+            boss = "ROLE: manager" in str(msgs)
+            live.append(("boss" if boss else "sub", ctx._worker_slots["n"]))
+            if not boss:
+                return Reply(text="SUB REPORT")
+            if "SUB REPORT" in str(msgs):
+                return Reply(text="MERGED REPORT")
+            return Reply(tool_calls=[llm.ToolCall("c1", "task", {
+                "tasks": [{"prompt": "sub job", "role": "researcher"}]})])
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg()
+        cfg.max_delegate_depth, cfg.max_total_workers = 2, 1
+        ctx = new_ctx(td, cfg=cfg, safety="yolo")
+        ctx.provider_override["worker"] = Team()
+        Agent(ctx)
+        out = _within(30, lambda: _task({"tasks": [{"prompt": "lead", "role": "manager"}]}, ctx), ctx)
+        assert "MERGED REPORT" in out and "(done;" in out, out[:400]
+        assert live == [("boss", 1), ("sub", 1), ("boss", 1)], live
+        assert ctx._worker_slots["n"] == 0, "a slot leaked"
+
+
+@check
+def stop_releases_a_queued_worker():
+    """A worker waiting for a slot gives up on Stop or jobs(kill) while the slot
+    is still taken, never runs, and releases nothing it did not hold."""
+    from . import subagent
+    from .jobs import kill_job, wait_job
+    from .tools.task import _release_slot, _take_slot
+    real, ran = subagent.run_task, []
+
+    def fake(spec, c):
+        ran.append(spec["prompt"])
+        return {"report": "R", "status": "done", "model": "m", "steps": 1, "ok": True}
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg()
+        cfg.max_total_workers = 1
+        ctx = new_ctx(td, cfg=cfg)
+        Agent(ctx)
+
+        def queued():
+            return any("waits for a free slot" in str(e[1]) for e in list(ctx.ui.events))
+        subagent.run_task = fake
+        try:
+            assert _take_slot(ctx) == "taken"            # someone else holds the only slot
+
+            def stop_when_queued():
+                if _until(queued):
+                    ctx.interrupt.set()
+            threading.Thread(target=stop_when_queued, daemon=True).start()
+            out = _within(20, lambda: _task({"tasks": [{"prompt": "late"}]}, ctx), ctx)
+            assert queued() and "[stopped while waiting for a free worker slot]" in out, out
+            assert ctx._worker_slots["n"] == 1 and not ran, (ctx._worker_slots, ran)
+            ctx.interrupt.clear()
+            ctx.ui.events.clear()
+            _task({"tasks": [{"prompt": "late job"}], "background": True}, ctx)
+            assert _until(queued) and kill_job(ctx, 1)
+            assert wait_job(ctx, 1, 20) == "stopped", "jobs(kill) left the worker queued"
+            assert ctx._worker_slots["n"] == 1 and not ran, (ctx._worker_slots, ran)
+            _release_slot(ctx)
+            out = _within(20, lambda: _task({"tasks": [{"prompt": "next"}]}, ctx), ctx)
+            assert ran == ["next"] and ctx._worker_slots["n"] == 0, (ran, ctx._worker_slots, out)
+        finally:
+            cfg.max_total_workers = 0                    # frees a waiter a failure left behind
+            subagent.run_task = real
+
+
+def _long_batch(ctx, n, size, steer):
+    """n workers with size-char reports -> the task result; steer=True turns the
+    running batch into job 1 first and waits for it."""
+    from . import subagent
+    from .jobs import list_jobs, wait_job
+    real, gate, started = subagent.run_task, threading.Event(), threading.Event()
+
+    def fake(spec, c):
+        started.set()
+        gate.wait(30)
+        k = spec["prompt"]
+        return {"report": f"<{k}>" + "x" * size + f"</{k}>", "status": "done", "model": "m",
+                "steps": 1, "ok": True}
+
+    subagent.run_task = fake
+    try:
+        if steer:
+            ctx.steer_event.set()
+        else:
+            gate.set()
+        out = _within(30, lambda: _task({"tasks": [{"prompt": f"t{i}"} for i in range(n)]}, ctx), ctx)
+        if steer:
+            ctx.steer_event.clear()
+            assert out.startswith("backgrounded as job 1"), out
+            gate.set()
+            assert wait_job(ctx, 1, 30) == "done", list_jobs(ctx)
+        return out
+    finally:
+        gate.set()
+        subagent.run_task = real
+
+
+@check
+def cut_report_is_saved_in_full():
+    """A report over the limit is cut in the result, saved whole under
+    .godgpt/reports, and the cut line names a path read_file can open."""
+    import re
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        Agent(ctx)
+        out = _long_batch(ctx, 3, 9000, steer=False)
+        paths = re.findall(r"full text in (\.godgpt/reports/\S+?\.md)", out)
+        assert len(set(paths)) == 3 and "</t0>" not in out, (paths, len(out))
+        for i, p in enumerate(paths):
+            assert (Path(td) / p).read_text(encoding="utf-8") == f"<t{i}>" + "x" * 9000 + f"</t{i}>", p
+        assert "<t0>" in ctx.registry.tools["read_file"].fn({"path": paths[0]}, ctx)
+        assert "truncated" not in _long_batch(ctx, 1, 500, steer=False)
+        assert len(list((Path(td) / ".godgpt" / "reports").iterdir())) == 3, "a short report needs no file"
+
+
+@check
+def steered_batch_keeps_its_whole_result():
+    """A foreground fan-out that a steer turned into a job keeps the very text
+    the task tool would have returned (over the 8000 chars other jobs keep)."""
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        Agent(ctx)
+        want = _long_batch(ctx, 4, 2900, steer=False)
+        assert len(want) > 11000 and "truncated" not in want, len(want)
+        _long_batch(ctx, 4, 2900, steer=True)
+        assert ctx._jobs._jobs[1]["_result"] == want
+        for action in ("read", "wait"):
+            got = ctx.registry.tools["jobs"].fn({"action": action, "job": 1}, ctx)
+            assert want in got, (action, len(got), len(want))
+
+
+@check
+def jobs_read_shows_every_cut_report():
+    """5-6 long reports: jobs(read) must still show each header and file path
+    within the room the jobs tool has."""
+    from .agent import _result_limit
+    for n in (5, 6):
+        with tempfile.TemporaryDirectory() as td:
+            ctx = new_ctx(td)
+            Agent(ctx)
+            _long_batch(ctx, n, 6000, steer=True)
+            got = ctx.registry.tools["jobs"].fn({"action": "read", "job": 1}, ctx)
+            lost = [i for i in range(1, n + 1) if f"=== task {i} report" not in got]
+            assert not lost, f"{n} reports: header of task {lost} lost, {len(got)} chars"
+            assert got.count("full text in .godgpt/reports/") == n, n
+            assert len(got) <= _result_limit(ctx.cfg, "jobs"), (n, len(got))
+
+
+@check
+def steered_command_keeps_its_timeout():
+    """A steer only frees main: the command still dies at the timeout it was
+    given. The Background button means 'let it run': no timeout."""
+    from .jobs import list_jobs, read_job, request_bg, wait_job
+    from .tools import CALL_ID
+    from .tools.shell import _run
+    win = sys.platform == "win32"
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        ctx = new_ctx(td, safety="yolo")
+        ctx.steer_event.set()
+        t0 = time.monotonic()
+        r = _run({"command": "Start-Sleep -Seconds 60" if win else "sleep 60", "timeout": 2}, ctx)
+        ctx.steer_event.clear()
+        assert r.startswith("backgrounded as job 1") and "timeout still applies" in r, r
+        assert wait_job(ctx, 1, 30) == "error", list_jobs(ctx)
+        assert time.monotonic() - t0 >= 1.9, "killed before its timeout"
+        assert "timed out after 2s" in read_job(ctx, 1), read_job(ctx, 1)
+        tok = CALL_ID.set("call_b")
+        try:
+            request_bg(ctx, "call_b")
+            r = _run({"command": "Start-Sleep -Seconds 3; Write-Output end" if win
+                      else "sleep 3; echo end", "timeout": 1}, ctx)
+        finally:
+            CALL_ID.reset(tok)
+        assert r.startswith("backgrounded as job 2") and "timeout" not in r, r
+        assert wait_job(ctx, 2, 40) == "done" and "end" in read_job(ctx, 2), read_job(ctx, 2)
+
+
+@contextlib.contextmanager
+def _provider_env(**env):
+    """A fresh home (providers.json/profiles.json land there) and the given
+    env vars (None = unset); everything restored after."""
+    names = set(env) | {"USERPROFILE", "HOME"}
+    keep = {k: os.environ.get(k) for k in names}
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home:
+        os.environ.update(USERPROFILE=home, HOME=home)
+        for k, v in env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        try:
+            yield home
+        finally:
+            for k, v in keep.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+@check
+def provider_url_rule():
+    """One URL rule for chat + models: empty path -> /v1; any other path is
+    the API root; a full /chat/completions URL is used as is."""
+    import types
+    import urllib.request
+    from . import llm
+    from .providers import api_url
+    from .serve_cmds import _list_models
+    chat = {
+        "http://h:1": "http://h:1/v1/chat/completions",
+        "http://h:1/": "http://h:1/v1/chat/completions",
+        "http://h:1/v1": "http://h:1/v1/chat/completions",
+        "http://h:1/v1/": "http://h:1/v1/chat/completions",
+        "http://h:1/v1/chat/completions": "http://h:1/v1/chat/completions",
+        "https://api.groq.com/openai/v1": "https://api.groq.com/openai/v1/chat/completions",
+        "https://generativelanguage.googleapis.com/v1beta/openai/":
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        "https://api.z.ai/api/paas/v4": "https://api.z.ai/api/paas/v4/chat/completions",
+        "https://api.kilo.ai/api/gateway": "https://api.kilo.ai/api/gateway/chat/completions",
+        "https://api.cloudflare.com/client/v4/accounts/a1/ai/v1":
+            "https://api.cloudflare.com/client/v4/accounts/a1/ai/v1/chat/completions",
+    }
+    for base, want in chat.items():
+        assert api_url(base) == want, (base, api_url(base))
+        got = llm.OpenAIProvider._url(types.SimpleNamespace(ep=Endpoint(provider="openai", base_url=base)))
+        assert got == want, (base, got)
+    models = {"http://h:1": "http://h:1/v1/models", "http://h:1/v1": "http://h:1/v1/models",
+              "http://h:1/v1/chat/completions": "http://h:1/v1/models",
+              "https://api.z.ai/api/paas/v4": "https://api.z.ai/api/paas/v4/models",
+              "https://generativelanguage.googleapis.com/v1beta/openai":
+                  "https://generativelanguage.googleapis.com/v1beta/openai/models"}
+    seen = []
+
+    def fake(req, timeout=None):
+        seen.append((req.full_url, req.get_header("Authorization")))
+        raise OSError("offline")
+    real = urllib.request.urlopen
+    urllib.request.urlopen = fake
+    try:
+        for base, want in models.items():
+            assert api_url(base, "models") == want, (base, api_url(base, "models"))
+            r = _list_models("openai", base, "")
+            assert r["ok"] is False and seen[-1] == (want, None), (r, seen[-1])
+            try:
+                llm.list_models(Endpoint(provider="openai", base_url=base, api_key=""), timeout=1)
+            except llm.ProviderError:
+                pass
+            assert seen[-1][0] == want, seen[-1]
+    finally:
+        urllib.request.urlopen = real
+
+
+@check
+def provider_catalog_merge():
+    """providers.json: a user id replaces the built-in (marked user), new ids are
+    added, bad entries dropped silently, api_key never kept or written."""
+    from . import providers
+    for b in providers.BUILTIN:
+        assert providers._validate(b) is not None, b["id"]
+    with _provider_env() as home:
+        d = Path(home) / ".godgpt"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "providers.json").write_text(json.dumps({"presets": [
+            {"id": "GROQ", "label": "My Groq", "base_url": "https://api.groq.com/openai/v1",
+             "model": "x", "key_env": "G2", "api_key": "sk-secret"},
+            {"id": "mine", "label": "Mine", "base_url": "http://127.0.0.1:5/v1"},
+            {"id": "bad id!", "base_url": "http://x"}, {"id": "nourl"},
+            {"id": "ftp", "base_url": "ftp://x/v1"},
+            {"id": "tenant", "base_url": "https://x/{tenant}/v1", "needs": ["tenant"]},
+            {"id": "ctx", "base_url": "https://x/v1", "context": "lots"}, "junk"]}),
+            encoding="utf-8")
+        cat = providers.catalog()
+        ids = [p["id"] for p in cat]
+        assert ids.count("groq") == 1 and ids[0] == "groq", ids
+        g = providers.get("Groq")
+        assert g["user"] is True and g["label"] == "My Groq" and "api_key" not in g, g
+        assert providers.get("MINE")["user"] is True, ids
+        assert len(cat) == len(providers.BUILTIN) + 1, ids
+        assert all(p["user"] is False for p in cat if p["id"] not in ("groq", "mine")), cat
+        assert providers.get("nope") is None
+        providers.save_user({"id": "x2", "label": "X2", "base_url": "https://x2.example/v1",
+                             "api_key": "sk-no"})
+        raw = (d / "providers.json").read_text(encoding="utf-8")
+        assert "sk-no" not in raw and "sk-secret" not in raw, raw
+        assert providers.get("x2")["user"] is True
+        assert providers.delete_user("X2") == "x2" and providers.get("x2") is None
+        for bad in ({"id": "x3"}, {"id": "x3", "base_url": "javascript:alert(1)"}, "nope"):
+            try:
+                providers.save_user(bad)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"accepted {bad!r}")
+        try:
+            providers.delete_user("never")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("deleting a missing preset must fail")
+
+
+@check
+def provider_fill_and_to_profile():
+    from .providers import api_url, fill, get, to_profile
+    cf = get("cloudflare")
+    for acc in ("", "../evil", "a/b"):
+        try:
+            fill(cf, acc)
+        except ValueError as e:
+            assert "account_id" in str(e) or acc, e
+        else:
+            raise AssertionError(f"fill accepted account_id {acc!r}")
+    f = fill(cf, "abc123")
+    assert f["base_url"] == "https://api.cloudflare.com/client/v4/accounts/abc123/ai/v1", f
+    assert "{account_id}" in cf["base_url"], "fill must not change the preset itself"
+    assert api_url(f["base_url"]).endswith("/accounts/abc123/ai/v1/chat/completions")
+    p = to_profile(get("groq"), api_key="k")
+    assert p == {"provider": "openai", "base_url": "https://api.groq.com/openai/v1",
+                 "model": "openai/gpt-oss-120b", "tool_mode": "auto", "vision": False,
+                 "num_ctx": 131072, "api_key": "k"}, p
+    g = to_profile(get("gemini"), model="other")
+    assert g["model"] == "other" and g["vision"] is True and g["api_key"] == "", g
+    assert to_profile(cf, account_id="z9")["base_url"].endswith("/accounts/z9/ai/v1")
+    assert to_profile(get("siliconflow"))["model"] == "", "'' = server default"
+
+
+@check
+def provider_models_key_guard():
+    """POST /api/models: a foreign origin never gets the configured key nor a
+    preset's env key; the body key always wins."""
+    import urllib.request
+    from .serve_cmds import _list_models, _models_key
+    ep = Endpoint(provider="openai", base_url="http://127.0.0.1:9/v1", api_key="CONF")
+    with _provider_env(GROQ_API_KEY="ENVK"):
+        assert _models_key({"base_url": "https://evil.example/v1"}, ep) == ""
+        assert _models_key({"base_url": "http://127.0.0.1:10/v1"}, ep) == "", "other port = other origin"
+        assert _models_key({"base_url": "http://127.0.0.1:9"}, ep) == "CONF"
+        assert _models_key({"base_url": "https://evil.example", "api_key": "B"}, ep) == "B"
+        assert _models_key({"base_url": "https://api.groq.com/openai/v1", "preset": "groq"}, ep) == "ENVK"
+        assert _models_key({"base_url": "https://evil.example/v1", "preset": "groq"}, ep) == ""
+        assert _models_key({"base_url": "https://api.groq.com/openai/v1"}, ep) == "", "no preset, no env key"
+        assert _models_key({"base_url": ""}, ep) == ""
+        seen = []
+
+        def fake(req, timeout=None):
+            seen.append(req.get_header("Authorization"))
+            raise OSError("offline")
+        real = urllib.request.urlopen
+        urllib.request.urlopen = fake
+        try:
+            body = {"base_url": "https://evil.example/v1"}
+            _list_models("openai", body["base_url"], _models_key(body, ep))
+        finally:
+            urllib.request.urlopen = real
+        assert seen == [None], seen
+
+
+@check
+def provider_preset_profiles_names():
+    """POST /api/providers/profiles: 'Free · <label>', then ' 2', ' 3' (case-
+    insensitive like every profile name); keys stored like save() does."""
+    from . import profiles
+    from .serve_cmds import _create_preset_profiles
+    with _provider_env():
+        r = _create_preset_profiles([{"id": "groq", "api_key": "k1"}, {"id": "GROQ"},
+                                     {"id": "nope"}, {"id": "cloudflare"},
+                                     {"id": "cloudflare", "account_id": "acc1", "name": "CF"}])
+        assert r["created"] == ["Free · Groq", "Free · Groq 2", "CF"], r
+        assert len(r["errors"]) == 2, r
+        d = profiles._read()
+        p = d["profiles"]["Free · Groq"]
+        assert p["api_key"] == "k1" and p["provider"] == "openai" and p["num_ctx"] == 131072, p
+        assert p["base_url"] == "https://api.groq.com/openai/v1" and p["model"] == "openai/gpt-oss-120b", p
+        assert d["profiles"]["CF"]["base_url"].endswith("/accounts/acc1/ai/v1"), d["profiles"]["CF"]
+        assert profiles.create_from_preset("free · groq", {"model": "m"}) == "free · groq 3"
+        assert profiles.create_from_preset("cf", {}) == "cf 2"
+        try:
+            _create_preset_profiles([])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("empty items must be refused")
+
+
+@check
+def cli_preset_applies():
+    """--preset ID: endpoint fields from the preset at layer 'cli', explicit
+    flags kept, key from key_env unless --api-key/env gave one."""
+    from .providers import apply_preset
+    with _provider_env(GROQ_API_KEY="GK", CLOUDFLARE_API_TOKEN=None):
+        cfg = Config()
+        cfg._layers = {"api_key": "config"}
+        cfg.endpoint.api_key = "FILEKEY"
+        apply_preset(cfg, "GROQ")
+        ep = cfg.endpoint
+        assert (ep.provider, ep.base_url, ep.model, ep.tool_mode, ep.vision, ep.context) == (
+            "openai", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b", "auto", False,
+            131072), ep
+        assert cfg.num_ctx == 131072 and ep.api_key == "GK", (cfg.num_ctx, ep.api_key)
+        assert all(cfg._layers[k] == "cli" for k in ("provider", "base_url", "model", "num_ctx",
+                                                      "context", "vision", "tool_mode")), cfg._layers
+        c2 = Config()
+        c2.endpoint.model = "mine"
+        apply_preset(c2, "groq", keep={"model"})
+        assert c2.endpoint.model == "mine" and c2.endpoint.base_url.startswith("https://api.groq.com")
+        c3 = Config()
+        c3._layers = {"api_key": "cli"}
+        c3.endpoint.api_key = "CLIK"
+        apply_preset(c3, "groq")
+        assert c3.endpoint.api_key == "CLIK", c3.endpoint.api_key
+        c4 = Config()
+        apply_preset(c4, "ovh")
+        assert c4.endpoint.api_key == "" and c4.endpoint.model == "Qwen3.5-397B-A17B", c4.endpoint
+        for pid, acc, words in (("cloudflare", "", ("account_id",)),
+                                ("cloudflare", "acc1", ("CLOUDFLARE_API_TOKEN", "dash.cloudflare.com")),
+                                ("nosuch", "", ("--list-presets",))):
+            try:
+                apply_preset(Config(), pid, acc)
+            except ValueError as e:
+                assert all(w in str(e) for w in words), (pid, str(e))
+            else:
+                raise AssertionError(f"--preset {pid} must fail")
+
+
+# ---------------------------------------------------------------------------
+# provider 'free' (free_router.py): offline fakes, no network
+# ---------------------------------------------------------------------------
+
+@contextlib.contextmanager
+def _free_env(**env):
+    """_provider_env with every preset key variable unset (the user's own keys
+    must not leak into the pool checks) and fresh cooldowns."""
+    from . import free_router, providers
+    names = {p["key_env"]: None for p in providers.BUILTIN if p["key_env"]}
+    names.update(env)
+    free_router.reset()
+    try:
+        with _provider_env(**names) as home:
+            yield home
+    finally:
+        free_router.reset()
+
+
+def _free_perr(status=None, msg="", **kw):
+    e = llm.ProviderError(msg or f"HTTP {status}")
+    e.status = status
+    for k, v in kw.items():
+        setattr(e, k, v)
+    return e
+
+
+def _free_fake(script):
+    """Replace free_router._new_provider with offline fakes. script: preset id
+    -> outcomes, one per call (the last one repeats): 'ok', 'tools' (refuses
+    native tools), an exception, or ('partial', exception) after one delta."""
+    from . import free_router, providers
+    calls = []
+    urls = {q["base_url"].split("{")[0]: q["id"] for q in providers.catalog()}
+
+    class Sub:
+        def __init__(self, ep, cfg):
+            self.ep, self.native, self.downgraded = ep, True, False
+            self.pid = urls.get(ep.base_url) or next(i for u, i in urls.items() if ep.base_url.startswith(u))
+
+        def downgrade_to_prompt(self):
+            self.native, self.downgraded = False, True
+
+        def chat(self, msgs, tools=(), *, model=None, on_delta=None, on_reasoning=None, **kw):
+            calls.append((self.pid, model, bool(tools)))
+            todo = script.get(self.pid) or ["ok"]
+            out = todo.pop(0) if len(todo) > 1 else todo[0]
+            if out == "ok":
+                if on_delta:
+                    on_delta("hi")
+                return Reply(text="hi from " + self.pid)
+            if out == "tools":
+                self.downgrade_to_prompt()
+                raise llm.ToolModeUnsupported("tools refused")
+            if isinstance(out, tuple):
+                if on_delta:
+                    on_delta("par")
+                raise out[1]
+            raise out
+
+    real = free_router._new_provider
+    free_router._new_provider = Sub
+    return calls, lambda: setattr(free_router, "_new_provider", real)
+
+
+def _free_router(cfg, model="auto"):
+    from .free_router import FreeRouter
+    return FreeRouter(Endpoint(provider="free", base_url="", model=model), cfg)
+
+
+_FREE_MSG = [{"role": "user", "content": "x"}]
+
+
+@check
+def free_router_failover_then_cooldown():
+    """429 on groq: the same request goes to ovh; the next call skips groq
+    (cooling for its Retry-After), status() says so."""
+    from . import free_router as fr
+    with _free_env(GROQ_API_KEY="gk"):
+        calls, restore = _free_fake({"groq": [_free_perr(429, retry_after=40)]})
+        try:
+            r = _free_router(Config())
+            rep = r.chat(_FREE_MSG)
+            assert rep.text == "hi from ovh" and r.last_used == ("ovh", "Qwen3.5-397B-A17B"), (rep, r.last_used)
+            assert rep.served_by == "ovh/Qwen3.5-397B-A17B", rep
+            assert [c[0] for c in calls] == ["groq", "ovh"], calls
+            calls.clear()
+            r.chat(_FREE_MSG)
+            assert [c[0] for c in calls] == ["ovh"], calls
+            st = {s["id"]: s for s in fr.status(Config())}
+            assert st["groq"]["ready"] and 30 < st["groq"]["cooling_s"] <= 40, st["groq"]
+            assert not st["gemini"]["ready"] and "GEMINI_API_KEY" in st["gemini"]["reason"], st["gemini"]
+        finally:
+            restore()
+
+
+@check
+def free_router_alt_model_on_same_preset():
+    """A preset's best model unknown (404): its alt on the SAME preset answers
+    before the pool moves on; a pin brings the pinned preset's alts next."""
+    from . import free_router as fr
+    from .providers import _validate
+    with _free_env():
+        calls, restore = _free_fake({"ovh": [_free_perr(404), "ok"]})
+        try:
+            rep = _free_router(Config()).chat(_FREE_MSG)
+            assert [c[:2] for c in calls] == [("ovh", "Qwen3.5-397B-A17B"), ("ovh", "gpt-oss-120b")], calls
+            assert rep.served_by == "ovh/gpt-oss-120b", rep
+            assert fr.ready_ids(Config()).count("ovh") == 1, fr.ready_ids(Config())
+            cands, _ = _free_router(Config(), "free:kilo").candidates()
+            assert [(e["id"], e["model"]) for e in cands[:2]] == [
+                ("kilo", "nvidia/nemotron-3-ultra-550b-a55b:free"), ("kilo", "kilo-auto/free")], cands
+        finally:
+            restore()
+    p = _validate({"id": "x", "base_url": "https://x.example/v1",
+                   "alts": ["a", " b ", "has space", 3, "a"]})
+    assert p["alts"] == ["a", "b"], p
+
+
+@check
+def served_label_follows_provider_switch():
+    """/api/state drops a served_by recorded under another provider/model: after
+    a switch the header falls back to the configured model instead of keeping
+    the free router's last model (it stayed on nemotron forever)."""
+    from . import serve, serve_cmds
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        ui = serve.ServeUI()
+        ep = ctx.cfg.endpoint
+        ag = type("FakeAgent", (), {})()
+        ag._served_by = "nvidia/nvidia/nemotron-3-ultra-550b-a55b"
+        ag._served_for = (ep.provider, ep.base_url, ep.model)
+        ui.agent_ref = lambda: ag
+        assert serve_cmds._state_payload(ctx, ui)["served_by"] == ag._served_by
+        ctx.cfg.endpoint.model = "something-else"
+        ui.last_served_by = ag._served_by
+        s = serve_cmds._state_payload(ctx, ui)
+        assert s["served_by"] is None and s["model"] == "something-else", s
+
+
+@check
+def sse_replay_since_last_event_id():
+    """A tab that reconnects (tab switch, phone waking up) gets exactly the
+    events it missed, in order, with no gap before the live feed; an id from
+    another server run or older than the ring says resync; an evicted event
+    marks the queue so _sse tells that client to resync too."""
+    import queue
+    from . import serve
+    ui = serve.ServeUI()
+    ui.delta("a")
+    seen = ui.event_id()
+    ui.delta("x")
+    ui.delta("y")
+    q, back, resync, cur = ui.subscribe_since(seen)
+    try:
+        assert not resync and [(b[1], b[2]["text"]) for b in back] == [("delta", "x"), ("delta", "y")], back
+        assert cur == ui.event_id() and back[-1][0] == int(cur.split(":")[1]), (cur, back)
+        ui.delta("z")
+        it = q.get_nowait()
+        assert it == ("delta", {"text": "z"}) and f"{ui._epoch}:{it.seq}" == ui.event_id(), it
+    finally:
+        ui.unsubscribe(q)
+    q2, back2, r2, _ = ui.subscribe_since(ui.event_id())
+    ui.unsubscribe(q2)
+    assert back2 == [] and not r2, (back2, r2)
+    q3, back3, r3, _ = ui.subscribe_since("")      # a fresh page: live only
+    ui.unsubscribe(q3)
+    assert back3 == [] and not r3
+    for bad in ("deadbeef:1", ui._epoch + ":999999", ui._epoch + ":x"):
+        qb, bb, rb, _ = ui.subscribe_since(bad)
+        ui.unsubscribe(qb)
+        assert rb and bb == [], bad
+    for _ in range(serve.EVENT_RING + 3):
+        ui.delta(".")
+    qo, bo, ro, _ = ui.subscribe_since(seen)       # older than the ring
+    ui.unsubscribe(qo)
+    assert ro and bo == [], len(bo)
+    qe = queue.Queue(maxsize=2)
+    qe.gap = False
+    for i in range(3):
+        serve._put_evicting(qe, ("delta", {}, i))
+    assert qe.gap and [x[2] for x in qe.queue] == [1, 2], list(qe.queue)
+
+
+@check
+def thinking_survives_history_replay():
+    """A step's thinking is saved on the assistant message it led to, comes
+    back on history rows (tool-calls-only message: on its first tool row, so
+    rows stay 1:1), and /api/history's live snapshot holds the main agent's
+    step in flight (worker events and finished steps do not count)."""
+    import types
+    from . import serve
+    from .agent import Agent, history_view, persist_msgs
+    ns = types.SimpleNamespace(msgs=[], _hist_chars=0, _think=["let me ", "look"])
+    Agent._push(ns, {"role": "assistant", "content": "ok"})
+    assert ns.msgs[-1]["reasoning"] == "let me look" and ns._think == [], ns.msgs
+    Agent._push(ns, {"role": "user", "content": "u"})
+    assert "reasoning" not in ns.msgs[-1]
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        persist_msgs(ctx, [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "reasoning": "plan it",
+             "tool_calls": [{"id": "a", "name": "read_file", "args": {}}]},
+            {"role": "tool", "tool_call_id": "a", "name": "read_file", "content": "x"},
+            {"role": "assistant", "content": "done", "reasoning": "wrap up"}])
+        rows, _ = history_view(ctx)
+        assert [(r["role"], r.get("reasoning")) for r in rows] == [
+            ("user", None), ("tool", "plan it"), ("assistant", "wrap up")], rows
+    ui = serve.ServeUI()
+    ui.reasoning("hmm ")
+    ui._broadcast("reasoning", {"text": "worker", "agent": {"id": "1"}})
+    ui.reasoning("ok")
+    ui.delta("Ans")
+    s = ui.live_snapshot()
+    assert s["reasoning"] == "hmm ok" and s["text"] == "Ans" and s["seq"] == ui.event_id(), s
+    ui._broadcast("tool_start", {"name": "x", "args": {}, "id": "t"})
+    s = ui.live_snapshot()
+    assert s["reasoning"] == "" and s["text"] == "", s
+
+
+@check
+def steer_does_not_trigger_self_review():
+    """A steered run returns '[stopped by user]' (reads as friction) but the
+    user redirected it on purpose: maybe_reflect must not start a review."""
+    import threading, types
+    from . import memory as mem
+    ctx = types.SimpleNamespace(cfg=types.SimpleNamespace(self_improve=True),
+                                interrupt=threading.Event(), steer_event=threading.Event())
+    ctx.steer_event.set()
+    real, calls = mem._reflect_writes, []
+    mem._reflect_writes = lambda c: calls.append(c) or []   # reached = the guard failed
+    try:
+        assert mem.maybe_reflect(ctx, None, "[stopped by user]", {"tools": 30, "fails": 5}) is False
+        assert calls == [], "a steered run reached the reflection checks"
+        ctx.steer_event.clear()   # same run, not steered: the checks are reached
+        mem.maybe_reflect(ctx, None, "[stopped by user]", {"tools": 30, "fails": 5})
+        assert len(calls) == 1, calls
+    finally:
+        mem._reflect_writes = real
+
+
+@check
+def free_models_user_priority():
+    """cfg.free_models orders a preset's models (first = main, the rest
+    same-preset fallbacks); [] falls back to the built-in order; junk ids drop.
+    A 429 Retry-After is capped (a bogus header once cooled OVH for 18 days)."""
+    import json
+    from . import free_router as fr, providers
+    assert fr.clean_models(["a", " b ", "has space", 3, "a", "x" * 121]) == ["a", "b"]
+    with _free_env():
+        cfg = Config()
+        cfg.free_models = {"OVH": ["m-a", "m-b"]}
+        calls, restore = _free_fake({"ovh": [_free_perr(404), "ok"]})
+        try:
+            rep = _free_router(cfg).chat(_FREE_MSG)
+            assert [c[:2] for c in calls] == [("ovh", "m-a"), ("ovh", "m-b")], calls
+            assert rep.served_by == "ovh/m-b", rep
+            st = {s["id"]: s for s in fr.status(cfg)}
+            assert st["ovh"]["models"] == ["m-a", "m-b"], st["ovh"]
+            assert st["kilo"]["models"] == fr.default_order(providers.get("kilo")), st["kilo"]
+        finally:
+            restore()
+        cfg.free_models = {"ovh": []}
+        assert fr.model_order(providers.get("ovh"), cfg) == ["Qwen3.5-397B-A17B", "gpt-oss-120b"]
+        fr.reset()
+        calls, restore = _free_fake({"ovh": [_free_perr(429, retry_after=1560316)]})
+        try:
+            _free_router(Config()).chat(_FREE_MSG)
+            st = {s["id"]: s for s in fr.status(Config())}
+            assert 0 < st["ovh"]["cooling_s"] <= fr.RATE_MAX, st["ovh"]
+        finally:
+            restore()
+    with _free_env(GEMINI_API_KEY="sk-secret-123456"):
+        seen, real = [], fr._fetch_models
+        fr._fetch_models = lambda base, key: seen.append(key) or ["models/gemini-3.5-flash", "gemini-3.5-flash-lite", ""]
+        try:
+            r = fr.live_models(Config(), "Gemini")
+            assert r["ok"] and r["models"] == ["gemini-3.5-flash", "gemini-3.5-flash-lite"], r
+            assert r["order"][0] == providers.get("gemini")["model"] and r["default"] == r["order"], r
+            assert "sk-secret" not in json.dumps(r) and seen == ["sk-secret-123456"], r
+            fr.live_models(Config(), "gemini")
+            assert len(seen) == 1, "second call within the TTL must come from the cache"
+            assert fr.live_models(Config(), "nosuch")["ok"] is False
+            fr._fetch_models = lambda base, key: (_ for _ in ()).throw(OSError("down"))
+            r2 = fr.live_models(Config(), "ovh")
+            assert r2["ok"] and r2["models"] == [] and "down" in r2["error"] and r2["order"], r2
+        finally:
+            fr._fetch_models = real
+
+
+@check
+def images_survive_a_restart():
+    """An attached image is kept beside the session (.godgpt/images, by
+    content hash) and comes back as the real image when the session loads,
+    so a restarted server or a fresh Claude CLI session still sees it; the
+    session line itself never holds the bytes; an old stub stays a note."""
+    import base64
+    from .agent import IMAGE_STUB, load_msgs, persist_msgs, session_path
+    png = base64.b64encode(b"\x89PNG fake bytes").decode()
+    du = "data:image/png;base64," + png
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        msgs = [{"role": "user", "content": [{"type": "text", "text": "look"},
+                                              {"type": "image", "name": "s.png", "data_url": du}]},
+                {"role": "user", "content": [{"type": "image", "name": "old.png",
+                                              "data_url": "data:image/png;base64," + IMAGE_STUB}]}]
+        assert persist_msgs(ctx, msgs) == 2
+        disk = session_path(ctx).read_text(encoding="utf-8")
+        assert png not in disk and IMAGE_STUB in disk, disk
+        files = list((session_path(ctx).parent / "images").iterdir())
+        assert len(files) == 1 and files[0].suffix == ".png", files
+        back = load_msgs(ctx)
+        assert back[0]["content"][1]["type"] == "image" and back[0]["content"][1]["data_url"] == du, back[0]
+        assert back[1]["content"][0]["type"] == "text" and "old.png" in back[1]["content"][0]["text"], back[1]
+        persist_msgs(ctx, back + [{"role": "assistant", "content": "ok"}], prev_n=2)   # append path
+        assert len(list((session_path(ctx).parent / "images").iterdir())) == 1, "written once"
+        bad = dict(msgs[1]["content"][0], file="../../evil.png", mime="image/png")
+        from .agent import _restore_part
+        assert _restore_part(bad, session_path(ctx).parent / "images") is bad
+
+
+@check
+def cloudflare_403_is_not_a_bad_key():
+    """Groq's Cloudflare front answers 403 error 1010 to Python's default
+    User-Agent: requests name themselves, and that 403 cools the preset down
+    instead of disabling it as 'key rejected' for the whole process."""
+    from . import free_router as fr
+    ep = Endpoint(provider="openai", base_url="http://127.0.0.1:9", api_key="k", model="m")
+    assert llm.build_provider(ep, Config())._headers()["User-Agent"] == llm.USER_AGENT
+    with _free_env():
+        f = fr._failed({"id": "groq", "model": "m"},
+                       _free_perr(403, 'HTTP 403: {"title":"Error 1010: Access denied"}'))
+        assert f["kind"] == "down" and "groq" not in fr._DISABLED and f["wait"], f
+        g = fr._failed({"id": "groq", "model": "m"}, _free_perr(403, "HTTP 403: invalid api key"))
+        assert g["kind"] == "auth" and "groq" in fr._DISABLED, g
+        # negatives: a revoked key's 'Access denied' and the Workers-AI preset's
+        # own auth 403 disable; a real Cloudflare HTML block page only cools
+        h = fr._failed({"id": "kilo", "model": "m"}, _free_perr(403, "HTTP 403: Access denied: invalid API key"))
+        assert h["kind"] == "auth" and "kilo" in fr._DISABLED, h
+        c = fr._failed({"id": "cloudflare", "model": "m"}, _free_perr(
+            403, 'HTTP 403: {"errors":[{"message":"Authentication error","code":10000}]} (cloudflare)'))
+        assert c["kind"] == "auth" and "cloudflare" in fr._DISABLED, c
+        p = fr._failed({"id": "openrouter", "model": "m"},
+                       _free_perr(403, "<html><title>Attention Required! | Cloudflare</title>"))
+        assert p["kind"] == "down" and "openrouter" not in fr._DISABLED, p
+
+
+@check
+def wire_sends_only_recent_images():
+    """Every kept image used to ride on every request (restored after a
+    restart, never capped): only the newest WIRE_IMG_MAX go out as images,
+    older ones as a short note; the caller's messages stay untouched."""
+    import copy
+    msgs = []
+    for i in range(6):
+        msgs.append({"role": "user", "content": [
+            {"type": "text", "text": f"pic {i}"},
+            {"type": "image", "name": f"p{i}.png", "data_url": "data:image/png;base64,iVBORw0KGgo="}]})
+        msgs.append({"role": "assistant", "content": "ok"})
+    before = copy.deepcopy(msgs)
+    assert llm.WIRE_IMG_MAX == 4
+    w = json.dumps(llm.wire_native(msgs, "openai"))
+    assert w.count('"type": "image_url"') == 4 and w.count("attached earlier - not resent") == 2, w
+    assert "[p0.png attached earlier - not resent]" in w and "[p1.png attached earlier" in w, w
+    assert "p5.png attached earlier" not in w, w
+    o = llm.wire_native(msgs, "ollama")
+    assert sum(len(m.get("images") or []) for m in o) == 4, o
+    assert "[p1.png attached earlier - not resent]" in json.dumps(o), o
+    assert msgs == before, "the in-memory history must not change"
+
+
+@check
+def msg_chars_counts_images():
+    """est_tokens/compaction see an image's weight, not just its 16-char
+    '[image attached]' text."""
+    from .agent import _msg_chars, _IMG_CHARS
+    t = {"role": "user", "content": [{"type": "text", "text": "hi"}]}
+    i = {"role": "user", "content": [{"type": "text", "text": "hi"},
+                                    {"type": "image", "name": "a.png", "data_url": "data:image/png;base64,AAAA"}]}
+    assert _msg_chars(i) - _msg_chars(t) >= _IMG_CHARS, (_msg_chars(i), _msg_chars(t))
+    assert _msg_chars({"role": "user", "content": "hi"}) == 2
+
+
+@check
+def history_view_keeps_image_stub():
+    """/api/history rows carry the disk stub (a chip), never re-inflated
+    base64 of every kept image; the agent's own hydration still restores."""
+    import base64
+    from .agent import IMAGE_STUB, persist_msgs, history_view, load_msgs
+    png = base64.b64encode(b"\x89PNG fake view bytes").decode()
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        persist_msgs(ctx, [{"role": "user", "content": [
+            {"type": "text", "text": "look"},
+            {"type": "image", "name": "v.png", "data_url": "data:image/png;base64," + png}]}])
+        rows, n = history_view(ctx)
+        assert n == 1 and rows[0]["images"][0]["name"] == "v.png", rows
+        assert IMAGE_STUB in rows[0]["images"][0]["data_url"] and png not in json.dumps(rows), rows
+        assert load_msgs(ctx)[0]["content"][1]["data_url"].endswith(png), "hydration restores"
+
+
+@check
+def images_replay_after_a_reload():
+    """A reloaded chat shows its pictures again, a worker's included: history
+    rows and the worker log point at GET /api/image/<hash>, never carry bytes."""
+    import base64
+    from . import mobile
+    from .agent import history_view, image_url, kept_image, persist_msgs
+    raw = b"\x89PNG fake replay bytes"
+    du = "data:image/png;base64," + base64.b64encode(raw).decode()
+    with tempfile.TemporaryDirectory() as td:
+        ui = serve.ServeUI()
+        ctx = new_ctx(td, ui=ui)
+        ui.ctx = ctx
+        persist_msgs(ctx, [{"role": "user", "content": [
+            {"type": "text", "text": "look"}, {"type": "image", "name": "v.png", "data_url": du}]}])
+        url = history_view(ctx)[0][0]["images"][0]["url"]
+        assert kept_image(ctx, url.rsplit("/", 1)[1]) == (raw, "image/png"), url
+        from .ui_stamp import StampUI
+        w = StampUI(ui, {"id": 1, "uid": "u1", "role": "tester", "label": "x", "parent": None})
+        w.media("shots/a.png", du)
+        ui.media("main.png", du)                       # main's own is not a worker event
+        log = serve.history_payload(ui, ctx)["workers"]
+        assert [(e["ev"], e["d"]["name"], e["d"]["url"]) for e in log] == \
+            [("media", "shots/a.png", url)], log
+        assert log[0]["d"]["agent"]["id"] == 1 and "base64" not in json.dumps(log), log
+        for bad in ("../session.jsonl", "..\\session.jsonl", "a.png", "0" * 40 + ".svg", "", None):
+            assert kept_image(ctx, bad) == (None, "") and image_url(bad) == "", bad
+        assert kept_image(ctx, "0" * 40 + ".png") == (None, "")
+    assert "replayShot(r)" in mobile.PAGE
+
+
+@check
+def phone_keeps_an_idle_worker_running():
+    """A worker's record is 'idle' until its first model call: the page ended
+    the card there, so a worker that runs wore a red cross until a reload."""
+    from . import mobile
+    from .subagent import run_task
+    with tempfile.TemporaryDirectory() as td:
+        ui = serve.ServeUI()
+        ctx = new_ctx(td, ui=ui, safety="yolo")
+        ui.ctx = ctx
+        ctx.provider_override["worker"] = FakeProvider()
+        Agent(ctx)
+        q = ui.subscribe()
+        run_task({"prompt": "job"}, ctx)
+        evs = []
+        while not q.empty():
+            evs.append(q.get_nowait())
+        info = next(i for i, (n, _) in enumerate(evs) if n == "info")
+        after = [r["status"] for n, d in evs[info:] if n == "agents"
+                 for r in (d.get("agents") or []) if r["id"] != "main"]
+        assert "idle" in after, after      # the case the page must survive
+    assert "var WK_END = { done: 1, limit: 1, stopped: 1, error: 1 };" in mobile.PAGE
+    assert "} else if (WK_END[st]) {" in mobile.PAGE
+
+
+@check
+def history_snapshot_taken_first():
+    """GET /api/history takes seq + live BEFORE reading rows: an event that
+    lands in between is in rows (overlap is fine), never lost in a gap."""
+    from . import serve
+    from .agent import persist_msgs
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        persist_msgs(ctx, [{"role": "user", "content": "first"}])
+
+        class UI:
+            def live_snapshot(self):
+                # a reply is saved right after the snapshot
+                persist_msgs(ctx, [{"role": "user", "content": "first"},
+                                   {"role": "assistant", "content": "late"}])
+                return {"seq": "e:7", "reasoning": "", "text": ""}
+
+            def workers_log(self):
+                return []
+
+        body = serve.history_payload(UI(), ctx)
+        assert body["seq"] == "e:7" and body["messages"] == 2, body
+        assert any(r.get("text") == "late" for r in body["rows"]), body["rows"]
+
+
+@check
+def free_429_per_minute_is_a_rate_limit():
+    """Gemini's per-minute 429 ('Quota exceeded for metric ... PerMinute')
+    cools for Retry-After/60 s like any rate limit, not an hour as 'quota
+    spent'; daily/credits wording and 402 stay quota."""
+    from . import free_router as fr
+    q = ("HTTP 429: Quota exceeded for metric: generativelanguage.googleapis.com/"
+         "generate_content_free_tier_requests, limit: 10, quotaId: {}PerProjectPerModel-FreeTier")
+    with _free_env():
+        f = fr._failed({"id": "gemini", "model": "m"}, _free_perr(429, q.format("GenerateRequestsPerMinute")))
+        assert f["kind"] == "rate" and f["wait"] == 60, f
+        f = fr._failed({"id": "groq", "model": "m"},
+                       _free_perr(429, "Rate limit reached on tokens per minute (TPM)", retry_after=5000))
+        assert f["kind"] == "rate" and f["wait"] == fr.RATE_MAX, f
+        f = fr._failed({"id": "kilo", "model": "m"}, _free_perr(429, "quota exceeded", retry_after=7))
+        assert f["kind"] == "rate" and f["wait"] == 7, f
+        for st, m in ((429, q.format("GenerateRequestsPerDay")),
+                      (429, "Rate limit exceeded: free-models-per-day. Add 10 credits"),
+                      (429, "insufficient credits"), (402, "payment required")):
+            f = fr._failed({"id": "ovh", "model": "m"}, _free_perr(st, m))
+            assert f["kind"] == "quota" and f["wait"] == 3600, (st, m, f)
+
+
+@check
+def free_router_sticks_to_last_model():
+    """The model that answered keeps the next step even after preset #1's
+    cooldown ends (it used to jump back to #1 mid task); a failure on it
+    moves on; an explicit pin ignores the sticky choice."""
+    from . import free_router as fr
+    with _free_env():
+        calls, restore = _free_fake({"ovh": [_free_perr(429, retry_after=5), "ok"],
+                                     "kilo": ["ok", "ok", _free_perr(503)]})
+        try:
+            r = _free_router(Config())
+            assert r.chat(_FREE_MSG).text == "hi from kilo", calls
+            assert [c[0] for c in calls] == ["ovh", "kilo"], calls
+            with fr._LOCK:
+                fr._COOL.clear()                  # ovh (preset #1) is ready again
+            calls.clear()
+            assert r.chat(_FREE_MSG).text == "hi from kilo" and [c[0] for c in calls] == ["kilo"], calls
+            calls.clear()
+            assert r.chat(_FREE_MSG).text == "hi from ovh", calls
+            assert [c[0] for c in calls] == ["kilo", "ovh"] and r.last_used[0] == "ovh", (calls, r.last_used)
+            cands, _ = r.candidates("free:kilo")
+            assert cands[0]["id"] == "kilo", cands
+        finally:
+            restore()
+
+
+@check
+def edit_warns_on_syntax_error():
+    """edit_file/write_file compile a .py (never run it) and parse a .json
+    after writing: a broken result gets a WARNING line, the write is kept."""
+    from .tools.files import t_write, t_edit
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        ok = t_write({"path": "good.py", "content": "def f():\n    return 1\n"}, ctx)
+        assert ok.startswith("wrote") and "WARNING" not in ok, ok
+        bad = t_edit({"path": "good.py", "old_text": "return 1", "new_text": "return (1"}, ctx)
+        assert bad.startswith("edited") and "WARNING: SYNTAX ERROR after this edit:" in bad, bad
+        assert "(line 2)" in bad and "return (1" in (ctx.root / "good.py").read_text(), bad
+        w = t_write({"path": "x.py", "content": "def g(:\n    pass\n"}, ctx)
+        assert "SYNTAX ERROR" in w and "(line 1)" in w, w
+        assert "WARNING" not in t_edit({"path": "good.py", "old_text": "return (1", "new_text": "return (1)"}, ctx)
+        assert "SYNTAX ERROR" in t_write({"path": "d.json", "content": '{"a": 1,}'}, ctx)
+        assert "WARNING" not in t_write({"path": "e.json", "content": '{"a": 1}'}, ctx)
+
+
+@check
+def free_router_no_failover_after_partial():
+    """Once a delta was streamed the error goes up unchanged (the agent's
+    mid-stream retry owns it): no second preset is asked."""
+    with _free_env():
+        err = _free_perr(503)
+        calls, restore = _free_fake({"ovh": [("partial", err)]})
+        try:
+            seen = []
+            try:
+                _free_router(Config()).chat(_FREE_MSG, on_delta=seen.append)
+            except llm.ProviderError as e:
+                assert e is err, e
+            else:
+                raise AssertionError("a partial stream must re-raise")
+            assert [c[0] for c in calls] == ["ovh"] and seen == ["par"], (calls, seen)
+        finally:
+            restore()
+
+
+@check
+def free_router_401_disables():
+    from . import free_router as fr
+    with _free_env(GROQ_API_KEY="bad"):
+        calls, restore = _free_fake({"groq": [_free_perr(401)]})
+        try:
+            r = _free_router(Config())
+            assert r.chat(_FREE_MSG).text == "hi from ovh"
+            calls.clear()
+            r.chat(_FREE_MSG)
+            assert [c[0] for c in calls] == ["ovh"], calls
+            st = {s["id"]: s for s in fr.status(Config())}
+            assert not st["groq"]["ready"] and "disabled" in st["groq"]["reason"], st["groq"]
+            assert fr.ready_ids(Config()) == ["ovh", "kilo"], fr.ready_ids(Config())
+        finally:
+            restore()
+
+
+@check
+def free_router_all_fail_aggregated():
+    """Every candidate down: one ProviderError naming each, the latest status,
+    the shortest cooldown (cap 30 s) as retry_after; quota only when every
+    failure was quota/auth."""
+    from . import free_router as fr
+    with _free_env(GROQ_API_KEY="gk"):
+        calls, restore = _free_fake({"groq": [_free_perr(429, retry_after=12)], "ovh": [_free_perr(503)],
+                                     "kilo": [_free_perr(None, "timed out", transient=True, timed_out=True)]})
+        try:
+            try:
+                _free_router(Config()).chat(_FREE_MSG)
+            except llm.ProviderError as e:
+                assert str(e) == "free: groq 429, ovh 503, kilo timeout", str(e)
+                assert e.status is None and e.retry_after == 12 and not e.quota, vars(e)
+            else:
+                raise AssertionError("all failed: must raise")
+        finally:
+            restore()
+        fr.reset()
+        calls, restore = _free_fake({"groq": [_free_perr(402)], "ovh": [_free_perr(401)],
+                                     "kilo": [_free_perr(429, "HTTP 429: You exceeded your current quota")]})
+        try:
+            r = _free_router(Config())
+            for rnd in (1, 2):          # 2nd: nothing is called, all cooling/disabled
+                try:
+                    r.chat(_FREE_MSG)
+                except llm.ProviderError as e:
+                    assert e.quota and e.retry_after == 30, (rnd, str(e), vars(e))
+                    assert "groq" in str(e) and "ovh" in str(e) and "kilo" in str(e), str(e)
+                    if rnd == 2:
+                        assert "cooling" in str(e) and "disabled" in str(e), str(e)
+                else:
+                    raise AssertionError("all failed: must raise")
+            assert len(calls) == 3, calls
+        finally:
+            restore()
+
+
+@check
+def free_router_pinned_first():
+    with _free_env(GROQ_API_KEY="gk"):
+        calls, restore = _free_fake({})
+        try:
+            _free_router(Config(), "free:kilo").chat(_FREE_MSG)
+            _free_router(Config()).chat(_FREE_MSG, model="ovh/other-model")
+            _free_router(Config(), "kilo").chat(_FREE_MSG)
+            assert [c[:2] for c in calls] == [("kilo", "nvidia/nemotron-3-ultra-550b-a55b:free"), ("ovh", "other-model"),
+                                              ("kilo", "nvidia/nemotron-3-ultra-550b-a55b:free")], calls
+        finally:
+            restore()
+
+
+@check
+def free_router_tool_mode_skip():
+    """A preset refusing native tools is skipped for native calls; only when
+    every one refuses does the router itself go prompt-only."""
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {}}}]
+    with _free_env(GROQ_API_KEY="gk"):
+        calls, restore = _free_fake({"groq": ["tools", "ok"]})
+        try:
+            r = _free_router(Config())
+            assert r.chat(_FREE_MSG, tools).text == "hi from ovh" and r.native
+            calls.clear()
+            assert r.chat(_FREE_MSG, tools).text == "hi from ovh"
+            assert [c[0] for c in calls] == ["ovh"], calls
+        finally:
+            restore()
+        # ovh and kilo have an alt model: two refusals each (best model, then alt)
+        calls, restore = _free_fake({"groq": ["tools", "ok"], "ovh": ["tools", "tools", "ok"],
+                                     "kilo": ["tools", "tools", "ok"]})
+        try:
+            r = _free_router(Config())
+            try:
+                r.chat(_FREE_MSG, tools)
+            except llm.ToolModeUnsupported:
+                pass
+            else:
+                raise AssertionError("no native candidate left: must raise ToolModeUnsupported")
+            assert not r.native and r.downgraded and r.auto, vars(r)
+            calls.clear()
+            assert r.chat(_FREE_MSG, tools).text == "hi from groq"
+            assert calls == [("groq", "openai/gpt-oss-120b", False)], calls
+        finally:
+            restore()
+
+
+@check
+def free_pool_membership():
+    """keyless+curated always; a key from env or free_keys; account_id presets
+    only with free_accounts; free_order first, free_exclude out."""
+    from . import free_router as fr
+    with _free_env(GROQ_API_KEY="gk"):
+        cfg = Config()
+        assert list(dict.fromkeys(e["id"] for e in fr.pool(cfg))) == ["groq", "ovh", "kilo"]
+        assert [e["model"] for e in fr.pool(cfg) if e["id"] == "ovh"] == ["Qwen3.5-397B-A17B", "gpt-oss-120b"]
+        assert fr.pool(cfg)[0]["key"] == "gk"
+        cfg.free_keys = {"zai": "zk", "llm7": "lk", "cloudflare": "ck"}
+        assert list(dict.fromkeys(e["id"] for e in fr.pool(cfg))) == ["groq", "zai", "ovh", "kilo", "llm7"], fr.pool(cfg)
+        st = {s["id"]: s for s in fr.status(cfg)}
+        assert "free_accounts.cloudflare" in st["cloudflare"]["reason"], st["cloudflare"]
+        cfg.free_accounts = {"cloudflare": "acc1"}
+        cf = next(e for e in fr.pool(cfg) if e["id"] == "cloudflare")
+        assert "/accounts/acc1/" in cf["base_url"] and cf["key"] == "ck", cf
+        assert fr.pool_window(cfg) == 128000              # zai's window, the smallest
+        cfg.free_order, cfg.free_exclude = ["kilo"], ["ovh"]
+        ids = [e["id"] for e in fr.pool(cfg)]
+        assert ids[0] == "kilo" and "ovh" not in ids, ids
+        assert {s["id"]: s for s in fr.status(cfg)}["ovh"]["reason"].startswith("excluded")
+        assert llm.list_models(Endpoint(provider="free"), cfg=cfg)[:2] == ["auto", "kilo"]
+        empty = Config()
+        empty.free_exclude = ["groq", "ovh", "kilo"]
+        assert fr.pool(empty) == [] and fr.pool_window(empty) == 32768
+        r = serve._list_models("free", "", "", cfg=cfg)
+        assert r["ok"] and r["models"][0] == "auto" and "kilo" in r["models"], r
+        assert all("ready" in d and "reason" in d for d in r["detail"]), r
+
+
+@check
+def free_keys_never_in_config_payload():
+    """free_keys: secret whole (project_secrets in the user file, never the
+    project file or GET /api/config); {id: ''}/null deletes, absent stays."""
+    from . import free_router as fr
+    with tempfile.TemporaryDirectory() as td, _untrusting(), _free_env():
+        c = _Cfg(td, {"model": "g"}, {})
+        try:
+            ctx = c.ctx()
+            c.save(ctx, "project", free_keys={"groq": "gsk-secret"}, free_order=["kilo"],
+                   free_accounts={"cloudflare": "acc1"})
+            assert "gsk-secret" not in c.pf.read_text(encoding="utf-8")
+            assert "gsk-secret" in c.uf.read_text(encoding="utf-8")
+            cfg = c.load()
+            assert cfg.free_keys == {"groq": "gsk-secret"} and cfg.free_order == ["kilo"], cfg.free_keys
+            assert cfg.free_accounts == {"cloudflare": "acc1"}
+            ctx = c.ctx()
+            page = serve._config_payload(ctx, serve.ServeUI())
+            assert "gsk-secret" not in json.dumps(page), "a free key leaked into /api/config"
+            assert page["free_keys_set"] == ["groq"] and page["free_order"] == ["kilo"], page
+            from .serve_cmds import _providers_payload
+            prov = _providers_payload(ctx.cfg)
+            assert "gsk-secret" not in json.dumps(prov)
+            g = next(q for q in prov["presets"] if q["id"] == "groq")
+            assert g["has_free_key"] and g["free_ready"] and g["free_reason"] == "", g
+            c.save(ctx, "project", free_keys={"zai": "zk"})
+            assert c.load().free_keys == {"groq": "gsk-secret", "zai": "zk"}, "absent ids stay"
+            c.save(ctx, "project", free_keys={"groq": "", "zai": None})
+            assert not c.load().free_keys, c.load().free_keys
+            for bad in ({"free_keys": {"nope": "x"}}, {"free_keys": {"groq": 5}},
+                        {"free_keys": ["groq"]}, {"free_order": ["nope"]}, {"free_accounts": {"cloudflare": "a/b"}},
+                        {"free_keys": {"groq": "half-applied"}, "free_order": ["nope"]}):
+                try:
+                    serve._apply_config(ctx, bad)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(f"must refuse {bad}")
+            assert fr._map(ctx.cfg, "free_keys") == {}
+        finally:
+            c.uf.unlink()
+
+
+@check
+def free_builtin_profile():
+    """'Free (auto-switch)' is always listed (builtin, never stored), can be
+    used (keeping the project's free_keys), never deleted or overwritten."""
+    from . import profiles
+    from .serve_cmds import _create_preset_profiles
+    with tempfile.TemporaryDirectory() as td, _untrusting(), _free_env():
+        c = _Cfg(td, {"base_url": "https://global.example", "model": "g"}, {})
+        try:
+            ctx = c.ctx()
+            c.save(ctx, "project", free_keys={"groq": "gk"})
+            ctx = c.ctx()
+            rows = profiles.payload(ctx)["profiles"]
+            assert rows[0]["name"] == profiles.FREE_NAME and rows[0]["builtin"], rows
+            profiles.use(ctx, "free (AUTO-switch)")
+            ep = ctx.cfg.endpoint
+            assert (ep.provider, ep.base_url, ep.model, ep.tool_mode, ep.vision) == ("free", "", "auto", "auto", False), ep
+            assert c.load().free_keys == {"groq": "gk"}, "using the profile must keep free_keys"
+            assert c.load().endpoint.provider == "free"
+            assert profiles.FREE_NAME not in profiles._read()["profiles"]
+            assert profiles.payload(c.ctx())["profile"] == profiles.FREE_NAME
+            for fn in (lambda: profiles.delete(ctx, profiles.FREE_NAME),
+                       lambda: profiles.save(ctx, "Free  (auto-switch)")):
+                try:
+                    fn()
+                except ValueError as e:
+                    assert "built in" in str(e), e
+                else:
+                    raise AssertionError("the built-in profile must be refused")
+            assert profiles.FREE_NAME in profiles.command(ctx, "list")
+            assert _create_preset_profiles([{"id": "free"}])["created"] == [profiles.FREE_NAME]
+            assert profiles.FREE_NAME not in profiles._read()["profiles"]
+        finally:
+            c.uf.unlink()
+
+
+@check
+def free_endpoint_routing():
+    """task.model / role model 'free' or 'free:<id>' routes to provider free
+    with the pool's window, whatever server the role points at."""
+    import types
+    from . import free_router as fr
+    with _free_env(GROQ_API_KEY="gk"):
+        cfg = Config()
+        cfg.endpoint.api_key = "local-key"
+        cfg.roles = {"worker": {"model": "free"}}
+        me = types.SimpleNamespace(cfg=cfg)
+        ep = Ctx.endpoint_of(me, "default", "free:groq")
+        assert (ep.provider, ep.model, ep.base_url, ep.api_key, ep.vision) == ("free", "free:groq", "", "", False), ep
+        assert ep.context == fr.pool_window(cfg) == llm.window_of(ep) == 131072, ep
+        w = Ctx.endpoint_of(me, "worker")
+        assert w.provider == "free" and w.model == "free", w
+        assert Ctx.endpoint_of(me, "default", "qwen3:8b").provider == "ollama"
+        prov = llm.build_provider(ep, cfg)
+        assert isinstance(prov, fr.FreeRouter) and not prov.ep.vision
+        assert prov.candidates()[0][0]["id"] == "groq"
+        assert prov.candidates("free:kilo")[0][0]["id"] == "kilo"
+
+
+@check
+def free_router_threads_share_cooldowns():
+    """Two threads, two routers: groq's 429 cooldown is seen by both."""
+    from . import free_router as fr
+    with _free_env(GROQ_API_KEY="gk"):
+        calls, restore = _free_fake({"groq": [_free_perr(429, retry_after=60)]})
+        try:
+            cfg, errs = Config(), []
+            bar = threading.Barrier(2)
+
+            def run():
+                r = _free_router(cfg)
+                bar.wait()
+                for _ in range(15):
+                    try:
+                        assert r.chat(_FREE_MSG).text.startswith("hi from ")
+                    except Exception as e:
+                        errs.append(e)
+            ts = [threading.Thread(target=run) for _ in range(2)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(timeout=30)
+            assert not errs, errs
+            groq = sum(c[0] == "groq" for c in calls)
+            assert 1 <= groq <= 2 and len(calls) - groq == 30, calls
+            assert 0 < fr._cooling("groq")[0] <= 60
+        finally:
+            restore()
+
+
+def run_selftest(verbose: bool = True) -> int:
+    """Run every offline check in a throwaway home folder (the checks save
+    settings, memories and skills: the real ~/.godgpt must not be what they
+    write to). Prints one line each. Returns a process exit code."""
+    from . import config
+    keep = {k: os.environ.get(k) for k in ("USERPROFILE", "HOME", "GODGPT_TRUST")}
+    files = config.DEFAULT_FILES
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home:
+        # the plugin and hook checks write their own: project_code_* test the gate
+        os.environ.update(USERPROFILE=home, HOME=home, GODGPT_TRUST="1")
+        config.DEFAULT_FILES = [files[0], Path(home) / ".godgpt" / "config.json"]
+        try:
+            return _run_checks(verbose)
+        finally:
+            config.DEFAULT_FILES = files
+            for k, v in keep.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+def _run_checks(verbose: bool) -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # em-dashes on cp1252 consoles
+    except Exception:
+        pass
+    failed = []
+    for fn in CHECKS:
+        try:
+            fn()
+        except Exception as e:
+            failed.append(fn.__name__)
+            if verbose:
+                print(f"  FAIL  {fn.__name__}: {type(e).__name__}: {e}")
+                traceback.print_exc()
+        else:
+            if verbose:
+                print(f"  ok    {fn.__name__}")
+    total = len(CHECKS)
+    print(f"selftest: {total - len(failed)}/{total} passed"
+          + (f" — FAILED: {', '.join(failed)}" if failed else ""))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_selftest())

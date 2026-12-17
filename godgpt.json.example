@@ -1,0 +1,24 @@
+{
+  "provider": "ollama",
+  "base_url": "http://localhost:11434",
+  "api_key": "",
+  "model": "qwen3:8b",
+  "tool_mode": "auto",
+  "vision": true,
+  "context": 16384,
+  "roles": {
+    "worker": { "model": "qwen3:4b" },
+    "summarizer": { "model": "qwen3:4b" }
+  },
+  "safety": "ask",
+  "allowed_tools": [],
+  "max_workers": 4,
+  "max_delegate_depth": 1,
+  "max_total_workers": 0,
+  "worker_roles": {},
+  "self_improve": true,
+  "auto_rag": true,
+  "parallel_reads": true,
+  "orchestrator_model": "",
+  "image_gen": { "base_url": "", "api_key": "", "model": "" }
+}

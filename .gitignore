@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.godgpt/
+# local config may contain an api_key
+godgpt.json
+.venv/
+vscode-extension/node_modules/
+vscode-extension/*.vsix
+vscode-extension/bundled/
+vscode-extension/out/
+.vscode/
+.claude/
+logs/
+*.local

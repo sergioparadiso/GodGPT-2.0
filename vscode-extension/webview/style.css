@@ -1,0 +1,3049 @@
+/* GodGPT2 chat webview — theme-agnostic: everything comes from VS Code's CSS vars. */
+
+* { box-sizing: border-box; }
+
+/* form controls default to the UA font (serif buttons): take the theme's */
+button, input, select, textarea { font: inherit; }
+
+html, body {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+body {
+  background: var(--vscode-editor-background);
+  color: var(--vscode-foreground);
+  font-family: var(--vscode-font-family);
+  font-size: var(--vscode-font-size, 13px);
+  --accent: var(--vscode-textLink-foreground, #7aa2f7);
+}
+
+#app {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+/* ---------- header: one bar, three zones ----------
+   identity (brand + status) | tabs | context (chips + actions).
+   The zones wrap instead of squashing: at narrow panel widths the actions
+   drop to a second line, the tabs never do. */
+.hdr {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px 10px;   /* 4px row-gap let the wrapped second row collide with the tab underline */
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--vscode-panel-border, var(--vscode-widget-border, #444));
+  flex: 0 0 auto;
+  min-height: 36px;
+  background: var(--vscode-sideBarSectionHeader-background, var(--vscode-editor-background));
+}
+
+.hdr-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.hdr-mid {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  order: 2;
+}
+
+/* status chips sit left-aligned right after the tabs; they shrink/scroll
+   before the action buttons on the right are pushed */
+.chipbar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+.chipbar::-webkit-scrollbar { height: 4px; }
+.chipbar::-webkit-scrollbar-thumb {
+  background: var(--vscode-scrollbarSlider-background, rgba(121, 121, 121, 0.4));
+  border-radius: 2px;
+}
+
+.hdr-mid .tabs {
+  border-bottom: none;   /* the header itself carries the separator */
+  padding: 0;
+  background: transparent;
+  /* narrow panel: scroll sideways instead of clipping the tab buttons */
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+}
+
+.hdr-right {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  min-width: 0;
+  order: 3;
+}
+
+/* the old single-row spacer is unused now; keep it harmless if referenced */
+.spacer { flex: 1 1 auto; }
+
+/* the running-status text is the one thing allowed to shrink away */
+.hdr .status {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+/* compact icon buttons: the header is for glancing, not reading */
+.hbtn.icon {
+  padding: 2px 6px;
+  font-size: 13px;
+  line-height: 1.3;
+  min-width: 24px;
+  text-align: center;
+}
+
+.hdr .chip { max-width: 180px; }
+
+/* the tab underline sits on the header's bottom border instead of its own row */
+.hdr-mid .tab {
+  border-bottom: 2px solid transparent;
+  margin-bottom: -5px;
+  padding: 10px 12px 8px;
+  flex: 0 0 auto;        /* never squash a tab into illegibility */
+  white-space: nowrap;
+}
+
+.hdr-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--vscode-panel-border, #444);
+  flex: 0 0 auto;
+  opacity: 0.6;
+}
+
+.brand {
+  font-weight: 600;
+  font-size: 12px;
+  letter-spacing: 0.3px;
+  white-space: nowrap;
+  opacity: 0.9;
+  /* it's an <a> now (opens the GitHub repo externally): quiet wordmark, no link chrome */
+  font-family: var(--vscode-editor-font-family, monospace);
+  color: inherit;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.brand:hover { opacity: 1; text-decoration: underline; }
+
+/* thin scrollbars for the horizontal strips (chat chips row) */
+.chatbar { scrollbar-width: thin; }
+.chatbar::-webkit-scrollbar { height: 4px; }
+.chatbar::-webkit-scrollbar-thumb {
+  background: var(--vscode-scrollbarSlider-background, rgba(121, 121, 121, 0.4));
+  border-radius: 2px;
+}
+
+/* the tab strip scrolls sideways with no visible bar: every tab stays
+   reachable (wheel/drag/arrow keys; showTab scrolls the active one into
+   view) and a soft edge fade (core.js tabsEdges: .more-l/.more-r) says more
+   tabs hide on that side */
+.hdr-mid .tabs {
+  position: relative;          /* tab offsetLeft is measured from the strip */
+  flex: 0 1 auto;
+  min-width: 0;
+  scrollbar-width: none;
+  overscroll-behavior-x: contain;
+}
+.hdr-mid .tabs::-webkit-scrollbar { display: none; }
+/* '⋯' overflow menu: lists the tabs the strip cannot show (core.js tabMore) */
+.tabmore { flex: 0 0 auto; }
+.tabmore[hidden] { display: none; }
+.tabmenu {
+  position: fixed;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  min-width: 120px;
+  padding: 4px 0;
+  background: var(--vscode-menu-background, var(--vscode-editorWidget-background, #252526));
+  color: var(--vscode-menu-foreground, var(--vscode-foreground));
+  border: 1px solid var(--vscode-menu-border, var(--vscode-widget-border, #454545));
+  border-radius: 4px;
+  box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.36));
+}
+.tabmenuit {
+  background: transparent;
+  color: inherit;
+  border: none;
+  text-align: left;
+  padding: 4px 14px;
+  cursor: pointer;
+}
+.tabmenuit:hover, .tabmenuit:focus {
+  background: var(--vscode-menu-selectionBackground, var(--vscode-list-activeSelectionBackground, #04395e));
+  color: var(--vscode-menu-selectionForeground, var(--vscode-list-activeSelectionForeground, inherit));
+  outline: none;
+}
+.tabmenuit.on { font-weight: 600; }
+.tabmenuit:disabled { opacity: 0.5; cursor: default; }
+/* per-chat model picker (core.js openModelMenu): a .tabmenu plus a small form */
+.modelchip { cursor: pointer; }
+.modelchip.override::before {   /* this chat has its own model */
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border-radius: 50%;
+  vertical-align: middle;
+  background: var(--vscode-charts-yellow, #e2c08d);
+}
+.modelmenu {
+  box-sizing: border-box;
+  width: 300px;
+  max-width: calc(100vw - 8px);
+  overflow-y: auto;
+  outline: none;
+}
+.modelmenu.sending { opacity: 0.7; }
+.modelmenulist { display: flex; flex-direction: column; }
+.modelmenu .tabmenuit { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 0 auto; }
+.modelmenunote { padding: 4px 14px; font-size: 11px; opacity: 0.85; overflow-wrap: anywhere; }
+.modelmenunote.bad { color: var(--vscode-errorForeground, #f48771); opacity: 1; }
+.modelmenufoot { border-top: 1px solid var(--vscode-menu-separatorBackground, var(--vscode-panel-border, #454545)); margin-top: 4px; padding-top: 6px; }
+.modelmenuform { display: flex; flex-direction: column; gap: 6px; padding: 4px 14px 6px; }
+.modelmenurow { display: flex; align-items: center; gap: 8px; }
+.modelmenurow > span { flex: 0 0 70px; font-size: 11px; }
+.modelmenurow input, .modelmenurow select {
+  flex: 1 1 auto;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 3px 6px;
+  background: var(--vscode-input-background, #3c3c3c);
+  color: var(--vscode-input-foreground, inherit);
+  border: 1px solid var(--vscode-input-border, #555);
+  border-radius: 3px;
+}
+.modelmenuacts { display: flex; justify-content: flex-end; gap: 6px; }
+.modelmenuform[hidden], .modelmenurow[hidden], .modelmenunote[hidden] { display: none; }
+.hdr-mid .tabs.more-r {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+}
+.hdr-mid .tabs.more-l {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 28px);
+  mask-image: linear-gradient(to right, transparent, #000 28px);
+}
+.hdr-mid .tabs.more-l.more-r {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
+}
+
+/* narrow panel (VS Code side bar / small split): the header compresses in two
+   steps. ≤700px: chip text steps out (icons + tooltips stay), paddings tighten,
+   the tab strip scrolls-x instead of clipping. ≤480px: the model and stats
+   chips step out entirely (both live in Settings/Console); composer buttons
+   stay reachable. */
+@media (max-width: 700px) {
+  .hdr { padding: 3px 6px; gap: 3px 6px; }
+  .hdr-left { gap: 4px; }
+  .hdr .status { display: none; }
+  .brandtxt { display: none; }
+  .hdr .chiptxt { display: none; }        /* root/safety shrink to icon + title */
+  .hdr .chip { padding: 1px 5px; max-width: 120px; }
+  .hdr-right { gap: 3px; }
+  .hdr-mid .tab { padding: 8px 8px 6px; }
+  .hbtn.icon { padding: 2px 4px; min-width: 20px; }
+  .chatbar { padding: 3px 6px; }
+  .composer { padding: 4px 6px 8px; }
+  .row { gap: 5px; }
+}
+
+@media (max-width: 480px) {
+  .hdr .chip.tokchip { display: none; }   /* stats: Settings/Console only; model stays visible */
+  .hdr .hdr-sep { display: none; }
+  .hdr-mid .tab { padding: 8px 7px 6px; }   /* more tabs fit before the strip scrolls */
+  .chatchiptxt { max-width: 90px; }
+  textarea { min-height: 38px; padding: 6px 8px; }
+  .send { padding: 6px 10px; }
+  /* the actions row wraps under the tabs here: give it a toolbar look so it
+     reads as its own row instead of colliding with the tab underline */
+  .hdr-right {
+    border-top: 1px solid var(--vscode-panel-border, var(--vscode-widget-border, #444));
+    padding-top: 5px;
+    width: 100%;
+  }
+}
+
+.chip {
+  background: var(--vscode-badge-background);
+  color: var(--vscode-badge-foreground);
+  border-radius: 10px;
+  padding: 1px 8px;
+  font-size: 11px;
+  white-space: nowrap;
+  max-width: 34%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chip.dim {
+  background: transparent;
+  /* descriptionForeground on the editor background was ~2:1 in light
+     themes; foreground at .82 stays quiet but readable in both */
+  border: 1px solid var(--vscode-input-border, var(--vscode-panel-border, #888));
+  color: var(--vscode-foreground, #ccc);
+  opacity: 0.82;
+}
+/* root/path chip: truncate with an ellipsis instead of mid-token clipping */
+.chip.dim.iconchip .chiptxt {
+  min-width: 0;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* root/safety header chips: icon + text, so narrow widths can drop the text */
+.chip.iconchip { display: inline-flex; align-items: center; gap: 4px; }
+.chip .chipico { flex: 0 0 auto; }
+
+.chip.danger { background: var(--vscode-errorForeground); color: var(--vscode-editor-background); }
+.chip.planchip { background: var(--vscode-textLink-foreground, #3794ff); color: var(--vscode-editor-background); font-weight: 600; }
+
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--vscode-descriptionForeground);
+  flex: 0 0 auto;
+}
+
+.dot.busy {
+  background: var(--vscode-charts-yellow, #e2c08d);
+  animation: pulse 1s ease-in-out infinite;
+}
+
+@keyframes pulse { 50% { opacity: 0.25; } }
+
+.status {
+  color: var(--vscode-descriptionForeground);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.hbtn {
+  background: var(--vscode-button-secondaryBackground, transparent);
+  color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: 3px;
+  padding: 2px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.hbtn:hover { background: var(--vscode-button-secondaryHoverBackground, #444); }
+.hbtn:disabled { opacity: 0.45; cursor: default; }
+.hbtn.on { color: var(--vscode-textLink-foreground, #3794ff); border-color: var(--vscode-focusBorder, #007fd4); }
+
+/* ---------- multi-chat tab bar ---------- */
+.chatbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  padding: 4px 8px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--vscode-panel-border, var(--vscode-widget-border, #444));
+  /* its own opaque row: the chat pills never read as floating over the log */
+  background: var(--vscode-editor-background);
+  position: relative;
+  z-index: 2;
+}
+
+.chatchip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: var(--vscode-badge-background);
+  color: var(--vscode-badge-foreground);
+  border: 1px solid transparent;
+  border-radius: 10px;
+  padding: 1px 8px;
+  font-size: 11px;
+  cursor: pointer;
+  max-width: 200px;
+  flex: 0 0 auto;
+}
+
+.chatchip {
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.chatchip:hover { border-color: var(--vscode-focusBorder, #007fd4); }
+
+/* chips settle in when the bar re-renders (new chat, title change); the
+   active one gets a quick pop so a switch reads as a state change. The
+   per-position delays stagger a whole bar landing in (capped at ~8 chips) */
+.chatchip { animation: chipin 0.16s ease-out backwards; }
+.chatchip:nth-child(1) { animation-delay: 0s; }
+.chatchip:nth-child(2) { animation-delay: 0.02s; }
+.chatchip:nth-child(3) { animation-delay: 0.04s; }
+.chatchip:nth-child(4) { animation-delay: 0.06s; }
+.chatchip:nth-child(5) { animation-delay: 0.08s; }
+.chatchip:nth-child(6) { animation-delay: 0.1s; }
+.chatchip:nth-child(7) { animation-delay: 0.12s; }
+.chatchip:nth-child(n+8) { animation-delay: 0.14s; }
+.chatchip.active { animation: chipactive 0.18s ease-out; }
+@keyframes chipin { from { opacity: 0; transform: translateY(3px); } }
+@keyframes chipactive { from { transform: scale(0.96); } }
+
+.chatchip.active {
+  background: var(--vscode-textLink-foreground, #3794ff);
+  color: var(--vscode-editor-background);
+  font-weight: 600;
+}
+
+.chatchiptxt {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 150px;
+}
+
+.chatchipdot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: var(--vscode-charts-yellow, #e2c08d);
+  animation: pulse 1s ease-in-out infinite;
+}
+
+.chatchipx {
+  flex: 0 0 auto;
+  opacity: 0.6;
+  padding: 0 1px;
+  border-radius: 3px;
+  transition: opacity 0.12s ease, background 0.12s ease;
+}
+
+.chatchipx:hover { opacity: 1; background: var(--vscode-toolbar-hoverBackground, rgba(127, 127, 127, 0.3)); }
+
+/* detach-to-window: only shows while hovering the chip, so the bar stays calm */
+.chatchippop {
+  flex: 0 0 auto;
+  opacity: 0;
+  padding: 0 2px;
+  border-radius: 3px;
+  font-size: 10px;
+  transition: opacity 0.12s ease, background 0.12s ease;
+}
+
+.chatchip:hover .chatchippop { opacity: 0.7; }
+.chatchippop:hover { opacity: 1; background: var(--vscode-toolbar-hoverBackground, rgba(127, 127, 127, 0.3)); }
+/* keyboard users can't hover: reveal the actions when the chip or an action has focus */
+.chatchip:focus-within .chatchippop,
+.chatchip:focus-within .chatchipx,
+.chatchippop:focus,
+.chatchipx:focus { opacity: 1; }
+
+.chatadd {
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+  border: 1px dashed var(--vscode-panel-border, #444);
+  border-radius: 10px;
+  padding: 1px 8px;
+  font-size: 12px;
+  line-height: 1.3;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: color 0.12s ease, border-color 0.12s ease;
+}
+
+.chatadd:hover {
+  color: var(--vscode-foreground);
+  border-color: var(--vscode-focusBorder, #007fd4);
+}
+
+.chatadd:focus-visible { outline: 1px solid var(--vscode-focusBorder, #007fd4); }
+
+/* sidebar loading: while /api/state is in flight (chats still null) the bar
+   shows shimmering skeleton chips instead of an empty strip — same shimmer
+   language as .histnote.loading in the history panel */
+.chatbar .chatskel {
+  position: relative;
+  overflow: hidden;
+  flex: 0 0 auto;
+  height: 18px;
+  border-radius: 10px;
+  background: linear-gradient(90deg,
+    rgba(128, 128, 128, 0.16) 25%,
+    rgba(128, 128, 128, 0.34) 50%,
+    rgba(128, 128, 128, 0.16) 75%);
+  background-size: 200% 100%;
+  animation: histshimmer 1.3s ease-in-out infinite;
+}
+.chatbar .chatskel:nth-child(1) { width: 74px; }
+.chatbar .chatskel:nth-child(2) { width: 58px; animation-delay: 0.2s; }
+.chatbar .chatskel:nth-child(n+3) { width: 44px; animation-delay: 0.4s; }
+
+/* ---------- log ---------- */
+.logwrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.log {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 10px 12px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* "new content below" pill — floats over the log's bottom edge */
+/* right-aligned just above the composer (the logwrap's bottom edge), clear of
+   the centred message column instead of sitting on top of it */
+.jumpbtn {
+  position: absolute;
+  bottom: 6px;
+  right: 14px;
+  z-index: 5;
+  background: var(--vscode-button-background, #0e639c);
+  color: var(--vscode-button-foreground, #fff);
+  border: none;
+  border-radius: 12px;
+  padding: 3px 12px;
+  font-size: 11px;
+  cursor: pointer;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+
+.jumpbtn:hover { background: var(--vscode-button-hoverBackground, #1177bb); }
+
+/* the pill escalates: something in the missed rows needs the user (approval,
+   error, ask card) — red and subtly pulsing so it beats everything else */
+.jumpbtn.crit {
+  background: var(--vscode-inputValidation-errorBackground, #5a1d1d);
+  color: var(--vscode-errorForeground, #f48771);
+  border: 1px solid var(--vscode-errorForeground, #f48771);
+  font-weight: 600;
+  animation: jumpcrit 1.4s ease-in-out infinite;
+}
+.jumpbtn.crit:hover { background: var(--vscode-inputValidation-errorBackground, #6e2424); }
+@keyframes jumpcrit {
+  0%, 100% { box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35), 0 0 0 0 rgba(244, 135, 113, 0.45); }
+  50% { box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35), 0 0 0 6px rgba(244, 135, 113, 0.08); }
+}
+
+/* ---------- toasts ---------- */
+.toastbox {
+  position: fixed;
+  top: 78px;            /* below the two-row header: a toast must never cover
+                          the compact/clear/history icon row (screenshot bug) */
+  right: 12px;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 340px;
+}
+
+.toast {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  background: var(--vscode-input-background, #3c3c3c);
+  color: var(--vscode-foreground);
+  border: 1px solid var(--vscode-errorForeground, #f14c4c);
+  border-left-width: 3px;
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 12px;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.4);
+  animation: toastin 0.18s ease-out;
+  word-break: break-word;
+}
+
+.toast.good { border-color: var(--vscode-charts-green, #89d185); }
+.toast.out { opacity: 0; transform: translateY(-4px); transition: opacity 0.3s, transform 0.3s; }
+
+.toastx {
+  background: none;
+  border: none;
+  color: var(--vscode-descriptionForeground);
+  cursor: pointer;
+  font-size: 13px;
+  padding: 0 2px;
+  flex: 0 0 auto;
+}
+
+.toastx:hover { color: var(--vscode-foreground); }
+
+@keyframes toastin { from { opacity: 0; transform: translateY(-6px); } }
+
+/* respect the OS motion preference */
+@media (prefers-reduced-motion: reduce) {
+  .dot.busy { animation: none; }
+  .toast { animation: none; }
+  .waitingline { animation: none; opacity: 1; }
+  .chatchip, .chatchip.active, .msg, .toolrow, .histrow, .histpanel { animation: none; }
+  .chatbar .chatskel { animation: none; opacity: 0.7; }
+  .chatchip, .chatchipx, .chatchippop, .chatadd { transition: none; }
+  .toolrow.running .tmark { animation: none; }
+  .think.streaming > summary { animation: none; opacity: 1; }
+  .readgroup.open .readgbody { animation: none; }
+  .histnote.loading::before, .histnote.loading::after { animation: none; opacity: 0.7; }
+  * { scroll-behavior: auto !important; }
+}
+
+/* chat empty state — the first thing a fresh session shows */
+.chatempty {
+  margin: auto;
+  max-width: 420px;
+  text-align: center;
+  color: var(--vscode-descriptionForeground);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 24px 12px;
+}
+
+.chatempty .ce-title { font-size: 15px; color: var(--vscode-foreground); }
+.chatempty kbd {
+  background: var(--vscode-keybindingLabel-background, rgba(128, 128, 128, 0.17));
+  border-radius: 3px;
+  padding: 0 5px;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11px;
+}
+
+/* log children must never shrink when the transcript overflows — otherwise
+   flex-shrink squashes expandable blocks like .readgroup to their header */
+.log > * { flex: 0 0 auto; }
+
+@keyframes msgin { from { opacity: 0; transform: translateY(5px); } }
+@keyframes rowin { from { opacity: 0; transform: translateY(4px); } }
+
+.msg {
+  position: relative;   /* anchor for the corner copy button */
+  /* bubbles rise in as they arrive (live stream + history replay alike) */
+  animation: msgin 0.18s ease-out backwards;
+  max-width: 85%;
+  padding: 6px 10px;
+  border-radius: 8px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.msg.user {
+  align-self: flex-end;
+  background: var(--vscode-inputOption-activeBackground, var(--vscode-editor-inactiveSelectionBackground, rgba(128, 128, 128, 0.12)));
+  border: 1px solid var(--vscode-focusBorder, #007fd4);
+}
+
+.msg.user.queued {
+  opacity: .55;
+  border-style: dashed;
+}
+
+.msg.assistant {
+  align-self: flex-start;
+  background: var(--vscode-editor-hoverHighlightBackground, var(--vscode-editor-inactiveSelectionBackground, rgba(128, 128, 128, 0.12)));
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+}
+
+.msg.finished .msgtext:empty { display: none; }
+
+/* message timestamps: quiet, bottom corner of each bubble */
+.msgts {
+  margin-top: 3px;
+  font-size: 10px;
+  line-height: 1.2;
+  color: var(--vscode-descriptionForeground);
+  opacity: .75;
+  text-align: right;
+}
+.msgmodel {
+  color: var(--vscode-textLink-foreground, var(--vscode-descriptionForeground));
+  font-weight: 600;
+}
+.tstamp {
+  margin-left: 8px;
+  font-size: 10px;
+  color: var(--vscode-descriptionForeground);
+  opacity: .75;
+  white-space: nowrap;
+}
+
+.msgfiles {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+}
+
+/* ---------- image thumbnails in chat (attachments + history replay) ---------- */
+/* grid so N images never blow up the bubble width; thumbs are cover-cropped */
+.imggrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(88px, 1fr));
+  gap: 4px;
+  margin: 2px 0 4px;
+}
+.imgthumb {
+  height: 120px;
+  width: 100%;
+  min-width: 0;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  cursor: zoom-in;
+  display: block;
+  background: var(--vscode-editor-background, #1e1e1e);
+}
+.imgthumb:hover { border-color: var(--vscode-focusBorder, #007fd4); }
+.imgthumb.broken {
+  height: 40px;
+  object-fit: contain;
+  opacity: .4;
+  cursor: default;
+}
+/* the on-disk session copy keeps a stub instead of the bytes: say so, don't 404 an <img> */
+.imgstubchip {
+  display: inline-block;
+  margin: 2px 0 4px;
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+  background: var(--vscode-badge-background, rgba(128, 128, 128, 0.2));
+}
+/* lightbox: full image on the shared .scrim overlay */
+.scrim.lb { z-index: 95; cursor: zoom-out; padding: 24px; }
+.lbimg {
+  max-width: 92vw;
+  max-height: 92vh;
+  object-fit: contain;
+  border-radius: 6px;
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.6);
+  background: var(--vscode-editor-background, #1e1e1e);
+}
+/* thumbnail is a real button (keyboard + screen reader): strip its chrome */
+.imgthumbbtn {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: none;
+  border-radius: 6px;
+  cursor: zoom-in;
+}
+.imgthumbbtn:disabled { cursor: default; }
+.imgthumbbtn:focus-visible { outline: 2px solid var(--vscode-focusBorder, #007fd4); outline-offset: 1px; }
+.imgthumbbtn:focus-visible .imgthumb { border-color: var(--vscode-focusBorder, #007fd4); }
+.lbclose {
+  position: fixed;
+  top: 10px;
+  right: 14px;
+  font-size: 22px;
+  line-height: 1;
+  padding: 2px 9px;
+  border-radius: 4px;
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  color: var(--vscode-foreground, #cccccc);
+  background: var(--vscode-editor-background, #1e1e1e);
+  cursor: pointer;
+}
+.lbclose:focus-visible { outline: 2px solid var(--vscode-focusBorder, #007fd4); }
+
+.dim { color: var(--vscode-descriptionForeground); }
+
+/* ---------- tool rows ---------- */
+.toolrow {
+  animation: rowin 0.15s ease-out backwards;   /* rows tick in as the run proceeds */
+  align-self: stretch;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11px;
+  padding: 2px 6px;
+  border-left: 2px solid var(--vscode-panel-border, #3c3c3c);
+  background: var(--vscode-editorHoverWidget-background, transparent);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.toolrow.ok { border-left-color: var(--vscode-charts-green, #89d185); }
+.toolrow.bad { border-left-color: var(--vscode-errorForeground); }
+
+.tmark { margin-right: 6px; display: inline-block; }
+/* a call in flight: the gear turns until toolOutcome swaps in ✔/✖ (.running
+   is dropped there) — proof of life on mobile/narrow panels */
+.toolrow.running .tmark { animation: gearsin 1.6s linear infinite; }
+@keyframes gearsin { to { transform: rotate(360deg); } }
+.toolrow.running { border-left-color: var(--vscode-charts-blue, #3794ff); }
+.toolrow.ok .tmark { color: var(--vscode-charts-green, #89d185); }
+.toolrow.bad .tmark { color: var(--vscode-errorForeground); }
+.tname { font-weight: 600; margin-right: 6px; }
+.targs { color: var(--vscode-descriptionForeground); }
+
+.tres { margin-top: 2px; }
+.tres summary {
+  cursor: pointer;
+  color: var(--vscode-descriptionForeground);
+  list-style-position: inside;
+}
+.tres pre {
+  margin: 4px 0 0;
+  padding: 6px;
+  background: var(--vscode-textCodeBlock-background, #1e1e1e);
+  border-radius: 4px;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ---------- info / error lines ---------- */
+.line {
+  align-self: stretch;
+  font-size: 11px;
+  padding: 1px 6px;
+  color: var(--vscode-descriptionForeground);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.line.err {
+  color: var(--vscode-errorForeground);
+  /* a provider error must not read as a normal answer: red rail + tint,
+     both themes (errorForeground is legible on light and dark) */
+  border-left: 3px solid var(--vscode-errorForeground, #f14c4c);
+  background: color-mix(in srgb, var(--vscode-errorForeground, #f14c4c) 10%, transparent);
+  border-radius: 0 4px 4px 0;
+  padding: 3px 8px;
+}
+/* system narration: a left rail keeps a run of italic notes from reading
+   as a gray wall, tighter line spacing keeps the feed compact */
+.line.info {
+  font-style: italic;
+  border-left: 2px solid var(--vscode-panel-border, #3c3c3c);
+  padding: 0 8px;
+  line-height: 1.4;
+}
+
+/* ---------- approval card ---------- */
+.approval {
+  align-self: stretch;
+  border: 1px solid var(--vscode-focusBorder, #007fd4);
+  border-left: 4px solid var(--vscode-focusBorder, #007fd4);
+  border-radius: 6px;
+  padding: 8px 10px;
+  background: var(--vscode-editorHoverWidget-background, var(--vscode-editor-background));
+}
+
+.approval.resolved { opacity: 0.65; border-left-color: var(--vscode-charts-green, #89d185); }
+
+.aphead { font-weight: 600; margin-bottom: 6px; }
+.aphead code.apcmd {
+  font-family: var(--vscode-editor-font-family, monospace);
+  background: var(--vscode-textCodeBlock-background);
+  padding: 0 4px; border-radius: 3px; word-break: break-all;
+}
+/* a decided approval: one line inside its tool row */
+.apline { font-size: 11px; color: var(--vscode-descriptionForeground); }
+.apline.ok { color: var(--vscode-charts-green, #89d185); }
+.apline.bad { color: var(--vscode-errorForeground); }
+.toolrow.todorow .thuman, .toolrow.todorow .tres > summary { font-family: var(--vscode-font-family); }
+
+/* review-first approval: preview diff + collapsed raw args */
+details.apdiff { margin: 0 0 8px; }
+details.apdiff > summary { cursor: pointer; color: var(--vscode-descriptionForeground); font-size: 11px; margin-bottom: 4px; }
+.apdiff .diffbody { max-height: 260px; overflow: auto; border: 1px solid var(--vscode-panel-border, #3c3c3c); border-radius: 4px; padding: 2px 0; margin-bottom: 6px; }
+
+.apargs {
+  margin: 0 0 8px;
+  padding: 6px;
+  background: var(--vscode-textCodeBlock-background, #1e1e1e);
+  border-radius: 4px;
+  max-height: 220px;
+  overflow: auto;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.apbtns { display: flex; gap: 8px; align-items: center; }
+
+/* quiet empty-state hints (chat log, board): a blank page reads as broken */
+.emptyhint {
+  color: var(--vscode-descriptionForeground, #9d9d9d);
+  font-size: 12px;
+  font-style: italic;
+  padding: 14px 10px;
+  user-select: none;
+}
+
+/* the orchestrator is blocked on workers: name the wait, don't show silence */
+.waitingline {
+  color: var(--vscode-descriptionForeground, #9d9d9d);
+  font-size: 12px;
+  font-style: italic;
+  padding: 6px 10px;
+  user-select: none;
+  animation: waitpulse 2.4s ease-in-out infinite;
+}
+@keyframes waitpulse { 0%, 100% { opacity: 0.65; } 50% { opacity: 1; } }
+
+/* top of a bounded log: older rows left the DOM (core.js pruneLog) */
+.logmore {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--vscode-descriptionForeground, #9d9d9d);
+  font-size: 12px;
+  padding: 4px 10px;
+  border-bottom: 1px dashed var(--vscode-panel-border, #3c3c3c);
+}
+.logmorebtn {
+  background: transparent;
+  color: var(--vscode-textLink-foreground, #3794ff);
+  border: 1px solid var(--vscode-button-border, var(--vscode-panel-border, #3c3c3c));
+  border-radius: 3px;
+  padding: 1px 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.logmorebtn:hover { background: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.31)); }
+
+/* the run started but no token yet: name the silence with three quiet dots */
+.waitingdots {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  padding: 6px 10px;
+  user-select: none;
+}
+.waitingdots .wdot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--vscode-descriptionForeground, #9d9d9d);
+  animation: wdotblink 1.2s ease-in-out infinite;
+}
+.waitingdots .wdot:nth-child(2) { animation-delay: .2s; }
+.waitingdots .wdot:nth-child(3) { animation-delay: .4s; }
+@keyframes wdotblink { 0%, 100% { opacity: .2; } 50% { opacity: .9; } }
+@media (prefers-reduced-motion: reduce) {
+  .waitingdots .wdot { animation: none; opacity: .6; }
+}
+
+/* live per-worker activity in the strip (thinking… / calling read_file) */
+.wsdoing {
+  color: var(--vscode-descriptionForeground, #9d9d9d);
+  font-size: 11px;
+  font-style: italic;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 180px;
+}
+
+/* shortcuts cheat-sheet (? key) */
+.scrim {
+  position: fixed; inset: 0; z-index: 90;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex; align-items: center; justify-content: center;
+}
+.scbox {
+  background: var(--vscode-editor-background, #1e1e1e);
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  border-radius: 8px;
+  padding: 14px 18px;
+  min-width: 340px;
+  max-width: 480px;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.4);
+}
+.sctitle { font-weight: 600; margin-bottom: 8px; }
+.scrow { display: flex; gap: 12px; align-items: baseline; padding: 3px 0; font-size: 12.5px; }
+.scrow kbd {
+  min-width: 86px;
+  background: var(--vscode-keybindingLabel-background, rgba(128,128,128,0.17));
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11px;
+  text-align: center;
+  white-space: nowrap;
+}
+.scbox .hbtn { margin-top: 10px; float: right; }
+
+/* small ghost button on diff cards: "Review" -> reviewer chat (roadmap #8) */
+.revbtn {
+  margin-left: auto;
+  background: transparent;
+  color: var(--vscode-textLink-foreground, #3794ff);
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  border-radius: 999px;
+  padding: 1px 10px;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.revbtn:hover { background: var(--vscode-list-hoverBackground, rgba(128,128,128,0.15)); }
+
+.apbtn {
+  /* Secondary by default (outlined): only the SAFE default action (Allow,
+     .primary) is solid, so the riskier persistent option can never read as
+     identical to it. Fallbacks: outside VS Code (plain-browser fallback UI)
+     the vars are unset and white-on-transparent made Allow invisible. */
+  background: transparent;
+  color: var(--vscode-foreground, #ccc);
+  border: 1px solid var(--vscode-button-border, var(--vscode-panel-border, #3c3c3c));
+  border-radius: 3px;
+  padding: 2px 11px;
+  cursor: pointer;
+}
+
+.apbtn:hover { background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.15)); }
+/* Allow is the safe default and must LOOK like it: the one solid primary */
+.apbtn.primary { background: var(--vscode-button-background, #0e639c); color: var(--vscode-button-foreground, #fff); border-color: transparent; font-weight: 600; }
+.apbtn.primary:hover { background: var(--vscode-button-hoverBackground, #1177bb); }
+/* Deny is the safety-critical control: outlined in the theme's error color
+   (errorForeground is legible on both light and dark backgrounds) instead
+   of dark-on-dark maroon fill. */
+.apbtn.danger {
+  background: transparent;
+  color: var(--vscode-errorForeground, #f14c4c);
+  border-color: var(--vscode-errorForeground, #f14c4c);
+}
+.apbtn.danger:hover { background: color-mix(in srgb, var(--vscode-errorForeground, #f14c4c) 14%, transparent); }
+.apbtn:disabled { opacity: 0.4; cursor: default; }
+
+.apchoice { font-size: 11px; color: var(--vscode-descriptionForeground); }
+
+/* ---------- composer ---------- */
+.composer {
+  flex: 0 0 auto;
+  position: sticky;
+  bottom: 0;
+  border-top: 1px solid var(--vscode-panel-border, var(--vscode-widget-border, #444));
+  padding: 6px 10px 10px;
+  background: var(--vscode-editor-background);
+}
+
+.chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.chips:empty { display: none; }
+
+.fchip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--vscode-badge-background);
+  color: var(--vscode-badge-foreground);
+  border-radius: 10px;
+  padding: 1px 4px 1px 8px;
+  font-size: 11px;
+  max-width: 90%;
+}
+
+.fchip.bad { background: var(--vscode-inputValidation-errorBackground, #5a1d1d); }
+.fchip .fbad { opacity: 0.8; font-style: italic; }
+
+/* attach lives in the composer row, left of the textarea */
+.row .attachbtn { align-self: flex-end; margin-bottom: 4px; }
+
+/* mic sits beside the attach button: same footprint, and a pulsing red ring
+   while it listens so "recording" is unmistakable */
+.row .micbtn { align-self: flex-end; margin-bottom: 4px; }
+.miclang {
+  align-self: flex-end; margin-bottom: 4px; font-size: 11px;
+  background: var(--vscode-input-background, #3c3c3c);
+  color: var(--vscode-input-foreground, #ccc);
+  border: 1px solid var(--vscode-input-border, #454545);
+  border-radius: 4px; padding: 2px 2px; height: 22px; cursor: pointer;
+}
+.micbtn.rec {
+  color: var(--vscode-errorForeground, #e51400);
+  border-color: var(--vscode-errorForeground, #e51400);
+  animation: micring 1.2s ease-in-out infinite;
+}
+/* live waveform beside the mic: hidden unless recording */
+.micwave {
+  display: none;
+  align-self: flex-end;
+  margin-bottom: 4px;
+  width: 84px;
+  height: 24px;
+  opacity: 0.9;
+}
+.micwave.on { display: block; }
+@keyframes micring {
+  50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--vscode-errorForeground, #e51400) 35%, transparent); }
+}
+
+.fx {
+  background: transparent;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0 4px;
+}
+
+.row { display: flex; gap: 8px; align-items: flex-end; }
+
+textarea {
+  flex: 1 1 auto;
+  resize: none;
+  min-height: 44px;
+  max-height: 40vh;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-input-border, transparent);
+  border-radius: 4px;
+  padding: 8px 10px;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: 1.4;
+}
+
+textarea:focus { outline: 1px solid var(--vscode-focusBorder, #007fd4); }
+
+.send {
+  flex: 0 0 auto;
+  background: var(--vscode-button-background, #0e639c);
+  color: var(--vscode-button-foreground, #ffffff);
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: 4px;
+  padding: 8px 16px;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.send:hover:not(:disabled) { background: var(--vscode-button-hoverBackground, #1177bb); }
+.send:disabled { opacity: 0.6; cursor: default; }
+.send[hidden] { display: none; }
+/* while a run is going: Steer is the primary action, Queue the quiet one */
+.send.secondary {
+  background: var(--vscode-button-secondaryBackground, transparent);
+  color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+  font-weight: 500;
+}
+.send.secondary:hover:not(:disabled) { background: var(--vscode-button-secondaryHoverBackground, rgba(128,128,128,0.2)); }
+
+.queuebar {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  font-size: 12px;
+  padding: 4px 8px;
+  margin-bottom: 6px;
+  border-radius: 4px;
+  border: 1px dashed var(--vscode-panel-border, rgba(128,128,128,0.35));
+  color: var(--vscode-descriptionForeground);
+}
+.queuebar[hidden] { display: none; }
+.qhead { display: flex; align-items: center; gap: 8px; }
+.queuetxt { flex: 1 1 auto; }
+.queuelist { display: flex; flex-direction: column; gap: 2px; }
+.qrow { display: flex; align-items: center; gap: 6px; }
+.qrowtxt {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  opacity: .85;
+}
+.qrowtxt:hover { opacity: 1; text-decoration: underline dotted; }
+.qbtn {
+  background: none;
+  border: 1px solid var(--vscode-button-secondaryBackground, rgba(128,128,128,0.4));
+  color: var(--vscode-foreground);
+  border-radius: 3px;
+  padding: 2px 8px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.qbtn:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,0.15)); }
+.qbtn:focus-visible { outline: 1px solid var(--vscode-focusBorder, #007fd4); }
+
+.unatt {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+  cursor: pointer;
+  white-space: nowrap;
+  padding-bottom: 6px;
+}
+
+.hiddenfile { display: none; }
+
+/* ---------- tabs & pages ---------- */
+.tabs {
+  display: flex;
+  gap: 2px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--vscode-panel-border, var(--vscode-widget-border, #444));
+  flex: 0 0 auto;
+  background: var(--vscode-editor-background);
+}
+
+.tab {
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 6px 12px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.tab:hover { color: var(--vscode-foreground); }
+.tab.on {
+  color: var(--vscode-foreground);
+  border-bottom-color: var(--vscode-focusBorder, #007fd4);
+  font-weight: 600;
+}
+.hdr-mid .tab:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder, #007fd4);
+  outline-offset: -2px;
+}
+body.vscode-high-contrast .hdr-mid .tab.on {
+  border-bottom-width: 3px;
+  font-weight: 700;
+}
+
+.page { display: none; }
+.page.on {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.page.agents.on,
+.page.memory.on,
+.page.rag.on {
+  overflow-y: auto;
+  padding: 10px 12px;
+  gap: 8px;
+}
+
+/* ---------- agents tab ---------- */
+.aghead {
+  display: flex;
+  flex-wrap: wrap;   /* the hint drops below at sidebar width: no sideways scroll */
+  align-items: center;
+  gap: 4px 8px;
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.agtitle { font-weight: 600; }
+.aghint { color: var(--vscode-descriptionForeground); font-size: 11px; min-width: 0; }
+
+/* ---- board: chat <-> agent interaction log ---- */
+/* header, toolbar and feed get the other tabs' 12px inset; the map canvas
+   (.bdgraph) still scrolls edge to edge (chips carry their own GR_PAD) */
+.page.board.on { padding-top: 10px; }
+.page.board > .aghead { padding: 0 12px 2px; }
+.bdgraph > .emptyhint { margin-left: 12px; margin-right: 12px; }
+.bdlist {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 12px 0;
+}
+.bdrow {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  border-left: 2px solid transparent;
+}
+.bdrow:hover { background: var(--vscode-list-hoverBackground); }
+.bdtime { color: var(--vscode-descriptionForeground); font-size: 10px; flex: 0 0 auto; }
+.bdicon { flex: 0 0 auto; }
+.bdkind {
+  flex: 0 0 auto;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--vscode-descriptionForeground);
+  min-width: 58px;
+}
+.bdagent {
+  flex: 0 0 auto;
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 6px;
+  background: var(--vscode-badge-background);
+  color: var(--vscode-badge-foreground);
+}
+.bdstat { flex: 0 0 auto; font-size: 10px; }
+.bdstat.bd-ok, .bdstat.bd-delivered, .bdstat.bd-done { color: var(--vscode-charts-green, #4a4); }
+.bdstat.bd-fail, .bdstat.bd-error { color: var(--vscode-errorForeground); }
+.bdstat.bd-limit { color: var(--vscode-editorWarning-foreground, #c90); }
+.bdtext { flex: 1 1 auto; word-break: break-word; }
+.askinput {
+  flex: 1 1 120px;
+  min-width: 100px;
+  font-size: 12px;
+  padding: 2px 6px;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-input-border, transparent);
+  border-radius: 3px;
+}
+.bd-dispatch { border-left-color: var(--vscode-textLink-foreground, #4aa); }
+.bd-report { border-left-color: var(--vscode-charts-green, #4a4); }
+.bd-say, .bd-steer { border-left-color: var(--vscode-textPreformat-foreground, #a8c); }
+.bd-queue { border-left-color: var(--vscode-descriptionForeground); }
+/* all-chats mode: quiet chat tag on board rows and graph nodes */
+.bdchat {
+  flex: 0 0 auto;
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 6px;
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  color: var(--vscode-descriptionForeground);
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* board graph: agents as a spatial map, bezier edges in one SVG layer */
+/* graph toolbar (graph mode only): zoom -/+, fit, locate */
+.bdbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 12px 4px;
+}
+.bdbar .hbtn { min-width: 26px; }
+.bdzoompct { min-width: 46px; font-variant-numeric: tabular-nums; }
+.bdgraph {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding-top: 4px;
+  /* graph mode vs feed: a faint dot grid marks the map as a canvas, in both
+     themes (descriptionForeground mixes correctly on light and dark) */
+  background-image: radial-gradient(circle,
+    color-mix(in srgb, var(--vscode-descriptionForeground, #888) 16%, transparent) 1px, transparent 1.4px);
+  background-size: 18px 18px;
+}
+/* sizer = scroll extent at the current zoom; the canvas keeps layout px and
+   is scaled as a whole (chips are patched in place, never rebuilt) */
+.bdsizer { position: relative; overflow: hidden; }
+.bdcanvas { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+.bdedges { position: absolute; left: 0; top: 0; pointer-events: none; overflow: visible; }
+.bdedge {
+  fill: none;
+  stroke: var(--vscode-panel-border, #555);
+  stroke-width: 1.2;
+}
+/* the line feeding a live agent flows: dash march proves it is still working */
+.bdedge.st-running {
+  stroke: var(--vscode-charts-green, #89d185);
+  opacity: 0.85;
+  stroke-dasharray: 5 4;
+  animation: bdedgeflow 0.9s linear infinite;
+}
+.bdedge.st-error { stroke: var(--vscode-errorForeground); opacity: 0.7; }
+.bdedge.st-limit, .bdedge.st-stopped { stroke: var(--vscode-inputValidation-warningForeground, #cca700); opacity: 0.7; }
+@keyframes bdedgeflow { to { stroke-dashoffset: -18; } }
+/* chat<->chat hand-off (chat tool): a directed arrow between the chats' main
+   chips, with the transported message as a label at the midpoint */
+.bdedge.bd-link {
+  stroke: var(--vscode-textPreformat-foreground, #a8c);
+  stroke-width: 1.4;
+  stroke-dasharray: 2 3;
+  opacity: 0.9;
+}
+.bdarrowhead { fill: var(--vscode-textPreformat-foreground, #a8c); }
+.bdlinklab {
+  position: absolute;
+  font-size: 10px;
+  line-height: 1.25;
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  background: var(--vscode-editorHoverWidget-background, #252526);
+  color: var(--vscode-descriptionForeground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0.92;
+}
+.bdnode {
+  position: absolute;
+  height: 44px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  padding: 0 8px;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  background: var(--vscode-editorHoverWidget-background, #252526);
+  color: var(--vscode-foreground);
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  border-left: 2px solid var(--vscode-panel-border, #3c3c3c);
+  border-radius: 6px;
+  overflow: hidden;
+  white-space: nowrap;
+  transition: opacity 0.15s ease;
+}
+.bdnode:hover { background: var(--vscode-list-hoverBackground, rgba(128,128,128,0.12)); }
+.bdnode.main { font-weight: 600; }
+.bdnic { flex: 0 0 auto; color: var(--vscode-descriptionForeground); }
+/* ACTIVE: a running agent must be findable at a glance across the whole map */
+.bdnode.st-running {
+  border-color: var(--vscode-charts-green, #89d185);
+  border-left-color: var(--vscode-charts-green, #89d185);
+  animation: bdactive 1.6s ease-in-out infinite;
+}
+.bdnode.st-running .bdnic { color: var(--vscode-charts-green, #89d185); }
+@keyframes bdactive {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--vscode-charts-green, #89d185) 55%, transparent); }
+  50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--vscode-charts-green, #89d185) 12%, transparent); }
+}
+/* finished work recedes a little so the live one stands out — but stays
+   fully readable: gray-on-gray at 0.55 made the whole graph look disabled */
+.bdnode.st-done { opacity: 0.88; }
+.bdnode.st-done:hover { opacity: 1; }
+.bdnode.st-done .bdnlab:not(.bad) { color: var(--vscode-foreground); }
+.bdnode.st-done .bdnic { color: var(--vscode-charts-green, #89d185); }
+.bdnode.st-error { border-color: var(--vscode-errorForeground); border-left-color: var(--vscode-errorForeground); }
+.bdnode.st-error .bdnic { color: var(--vscode-errorForeground); }
+.bdnode.st-limit { border-color: var(--vscode-inputValidation-warningForeground, #cca700); border-left-color: var(--vscode-inputValidation-warningForeground, #cca700); }
+.bdnode.st-limit .bdnic, .bdnode.st-stopped .bdnic { color: var(--vscode-inputValidation-warningForeground, #cca700); }
+.bdnode.st-stopped { border-left-color: var(--vscode-inputValidation-warningForeground, #cca700); }
+.bdnid { flex: 0 0 auto; font-size: 11px; color: var(--vscode-descriptionForeground); }
+.bdnrole {
+  flex: 0 0 auto;
+  font-size: 10px;
+  color: var(--vscode-descriptionForeground);
+}
+/* two lines: [glyph] #id ROLE ... model / action-or-task ... steps·tokens */
+.bdnl1, .bdnl2 {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  line-height: 16px;
+}
+.bdnrole, .bdnmodel { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.bdnmodel {
+  margin-left: auto;
+  font-size: 10px;
+  font-weight: normal;
+  color: var(--vscode-descriptionForeground);
+}
+.bdnlab {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11.5px;
+  font-weight: normal;
+  color: var(--vscode-descriptionForeground);
+}
+/* line 2 while running: the live action, in the editor's mono face */
+.bdndoing {
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11px;
+}
+.bdnmeta {
+  flex: 0 0 auto;
+  margin-left: auto;
+  font-size: 10px;
+  font-weight: normal;
+  color: var(--vscode-descriptionForeground);
+  font-variant-numeric: tabular-nums;
+}
+/* shape cues on top of the glyph: hand-off ghosts and stopped agents are dashed */
+.bdnode.ghost, .bdnode.st-stopped { border-style: dashed; }
+.bdnode.ghost { cursor: default; }
+/* where 'locate' landed (static outline: no motion) */
+.bdnode.bdhit { outline: 2px solid var(--vscode-focusBorder, #007fd4); outline-offset: 2px; }
+/* '⤓ Background' on a long foreground run_command row */
+.tbgbtn { margin-left: 8px; font-family: var(--vscode-font-family, sans-serif); }
+.tbgbtn:disabled { opacity: 0.55; cursor: default; }
+.agscope {
+  font-size: 11px;
+  padding: 1px 4px;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-input-border, transparent);
+  border-radius: 3px;
+}
+.agchatbadge {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 6px;
+  background: var(--vscode-badge-background);
+  color: var(--vscode-badge-foreground);
+}
+
+.agtree {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.agsection {
+  text-transform: uppercase;
+  font-size: 10px;
+  letter-spacing: .08em;
+  color: var(--vscode-descriptionForeground);
+  margin-top: 10px;
+}
+
+.agempty {
+  color: var(--vscode-descriptionForeground);
+  font-size: 12px;
+  padding: 8px 4px;
+  font-style: italic;
+}
+
+/* one agent = row button (+ say box while live); children indent under a guide */
+.agitem {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  margin-left: calc(var(--agdepth, 0) * 12px);
+}
+.agitem.agchild {
+  padding-left: 6px;
+  border-left: 1px solid var(--vscode-tree-indentGuidesStroke, rgba(128, 128, 128, 0.35));
+}
+
+/* the row fills the pane: line 1 status/id/role/model/meta (wraps at sidebar
+   width), line 2 the live action or the task (ellipsized; full text in title) */
+.agnode {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  text-align: left;
+  font: inherit;
+  font-size: 12px;
+  background: var(--vscode-editor-inactiveSelectionBackground, rgba(128, 128, 128, 0.12));
+  color: var(--vscode-foreground);
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  border-left: 3px solid var(--vscode-panel-border, #3c3c3c);
+  border-radius: 4px;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+
+.agnode:hover {
+  background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.12));
+  border-color: var(--vscode-focusBorder, #007fd4);
+}
+/* the row whose transcript is open */
+.agnode.sel { box-shadow: inset 0 0 0 1px var(--vscode-focusBorder, #007fd4); }
+
+/* status: same vocabulary as the Board chips (glyph + word + colour + shape) */
+.agic { flex: 0 0 auto; width: 12px; text-align: center; color: var(--vscode-descriptionForeground); }
+.agnode.st-running { border-left-color: var(--vscode-charts-green, #89d185); }
+.agnode.st-running .agic { color: var(--vscode-charts-green, #89d185); }
+.agnode.st-error { border-left-color: var(--vscode-errorForeground); }
+.agnode.st-error .agic,
+.agnode.st-error .agst { color: var(--vscode-errorForeground); }
+.agnode.st-limit,
+.agnode.st-stopped { border-left-color: var(--vscode-inputValidation-warningForeground, #cca700); }
+.agnode.st-limit .agic,
+.agnode.st-limit .agst,
+.agnode.st-stopped .agic { color: var(--vscode-inputValidation-warningForeground, #cca700); }
+.agnode.st-stopped { border-style: dashed; }
+/* finished cleanly: recedes so live work and failures stand out */
+.agnode.st-done { opacity: 0.7; }
+.agnode.st-done:hover,
+.agnode.st-done:focus-visible,
+.agnode.st-done.sel { opacity: 1; }
+
+.agl1, .agl2, .agl3 {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  line-height: 17px;
+}
+.agl1 { flex-wrap: wrap; row-gap: 0; }
+.agl2, .agl3 { overflow: hidden; white-space: nowrap; padding-left: 18px; }
+.agl2:empty { display: none; }
+.agl3 { display: none; }
+/* open row: the full task (and the action) wrap instead of ellipsizing */
+.agnode.sel .agl3:not(:empty) { display: flex; }
+.agnode.sel .agl2,
+.agnode.sel .agl3,
+.agnode.sel .aglabel,
+.agnode.sel .agresult,
+.agnode.sel .agdoing { white-space: normal; overflow-wrap: anywhere; }
+/* finished: line 2 = ✓/✖ result (one line here, in full on the open row) */
+.agresult {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agresult.bad, .bdnres.bad { color: var(--vscode-errorForeground, #f14c4c); }
+/* elapsed: live ones tick once a second (agents.js agTick), text only, no motion */
+.agel {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+  font-variant-numeric: tabular-nums;
+}
+
+.agid { flex: 0 0 auto; font-weight: 600; font-family: var(--vscode-editor-font-family, monospace); }
+.agst { flex: 0 0 auto; color: var(--vscode-descriptionForeground); font-size: 11px; }
+.agjob {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.85;
+  border: 1px solid var(--vscode-panel-border, #444);
+  border-radius: 3px;
+  padding: 0 4px;
+}
+.agmodel {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  color: var(--vscode-descriptionForeground);
+}
+.agmeta {
+  flex: 0 0 auto;
+  margin-left: auto;
+  color: var(--vscode-descriptionForeground);
+  font-size: 11px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+/* raw counters (tools, context) only with the Gears toggle */
+.agraw { display: none; }
+.gears .agraw { display: inline; }
+.aglabel {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--vscode-foreground);
+}
+/* what a running agent is doing right now: the prominent line, mono like the Board */
+.agdoing {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11.5px;
+  color: var(--vscode-foreground);
+}
+
+/* talk to a live agent directly */
+.agsayrow { display: flex; gap: 6px; min-width: 0; padding-left: 21px; }
+.agentsay {
+  flex: 1 1 auto;
+  min-width: 0;
+  font: inherit;
+  font-size: 12px;
+  padding: 2px 6px;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-input-border, transparent);
+  border-radius: 3px;
+}
+.agentsay::placeholder { color: var(--vscode-input-placeholderForeground, #888); }
+.agsaybtn { flex: 0 0 auto; }
+
+.agdrawer { margin-top: 8px; }
+.agdrawer:empty { display: none; }
+
+.agdh {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--vscode-panel-border, #3c3c3c);
+}
+
+.agdb {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 50vh;
+  overflow-y: auto;
+  padding: 6px 2px;
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  border-top: none;
+  border-radius: 0 0 4px 4px;
+  background: var(--vscode-textCodeBlock-background, #1e1e1e);
+}
+
+.agt {
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+  padding: 2px 6px;
+  border-radius: 3px;
+}
+
+.agt.tool {
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+  border-left: 2px solid var(--vscode-panel-border, #3c3c3c);
+}
+
+.agt.dim { color: var(--vscode-descriptionForeground); font-style: italic; }
+
+.agtrole {
+  display: inline-block;
+  min-width: 64px;
+  font-size: 10px;
+  text-transform: uppercase;
+  color: var(--vscode-badge-foreground, #fff);
+  background: var(--vscode-badge-background, #4d4d4d);
+  border-radius: 3px;
+  padding: 0 5px;
+  margin-right: 6px;
+}
+
+/* ---------- RAG tab ---------- */
+.ragsec {
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  border-radius: 6px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.ragtitle { font-weight: 600; font-size: 12px; }
+.ragbody { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+
+.ragadd { display: flex; gap: 6px; align-items: center; }
+
+.ragadd input {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-input-border, transparent);
+  border-radius: 3px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.ragadd select.setin { flex: 1 1 auto; min-width: 0; }
+
+.ragadd input:focus { outline: 1px solid var(--vscode-focusBorder, #007fd4); }
+
+.ragrun { color: var(--vscode-descriptionForeground); font-size: 11px; }
+
+.ragsrc { display: flex; align-items: baseline; gap: 8px; }
+
+.ragpath {
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ragmeta { color: var(--vscode-descriptionForeground); font-size: 11px; white-space: nowrap; }
+
+.ragwarn { color: var(--vscode-inputValidation-warningForeground, #cca700); font-size: 11px; }
+
+.raghit {
+  border-left: 2px solid var(--vscode-panel-border, #3c3c3c);
+  padding: 2px 6px;
+}
+
+.raghitp {
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11px;
+  color: var(--vscode-textLink-foreground, #3794ff);
+}
+
+.raghits {
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+/* ---------- console tab ---------- */
+.consstats {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin-left: 10px;
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.consbody {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 8px 12px;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.consrow {
+  display: flex;
+  gap: 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.constamp { flex: 0 0 auto; color: var(--vscode-descriptionForeground); }
+.consrow.tool { color: var(--vscode-textLink-foreground, #3794ff); }
+.consrow.ok { color: var(--vscode-charts-green, #4dbf6b); }
+.consrow.bad { color: var(--vscode-errorForeground); }
+.consrow.warn { color: var(--vscode-editorWarning-foreground, #cca700); }
+.consrow.dim { color: var(--vscode-descriptionForeground); font-style: italic; }
+
+/* ---------- stop ---------- */
+.send.stop { background: var(--vscode-charts-red, #b5332b); color: var(--vscode-button-foreground, #ffffff); }
+.send.stop:hover:not(:disabled) { background: var(--vscode-charts-red, #cc3b31); }
+
+/* ---------- settings tab ---------- */
+.setform {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  overflow-y: auto;
+}
+
+.setrow { display: flex; gap: 12px; align-items: flex-start; }
+
+.setlab {
+  flex: 0 0 150px;
+  text-align: right;
+  padding-top: 5px;
+  font-size: 12px;
+}
+
+.setbox {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.setbox input[type='checkbox'] { width: 15px; height: 15px; margin-top: 4px; }
+
+.setin {
+  width: 100%;
+  max-width: 430px;
+  box-sizing: border-box;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-input-border, transparent);
+  border-radius: 3px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.setin:focus { outline: 1px solid var(--vscode-focusBorder, #007fd4); }
+
+.setwrap { display: flex; gap: 8px; align-items: center; }
+.setwrap .setin { flex: 1 1 auto; }
+.rolesrv { flex-wrap: wrap; }
+.rolesrv .setin { flex: 1 1 140px; min-width: 0; }
+
+.sethint {
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+  max-width: 430px;
+}
+
+/* MCP servers editor: raw JSON, so monospace and free resize (the global
+   textarea rule sizes the composer, which must not fight this one) */
+.mcpjson {
+  width: 100%;
+  max-width: 430px;
+  box-sizing: border-box;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-input-border, transparent);
+  border-radius: 3px;
+  padding: 4px 8px;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 12px;
+  line-height: 1.45;
+  resize: vertical;
+  white-space: pre;
+  tab-size: 2;
+}
+
+.mcpjson:focus { outline: 1px solid var(--vscode-focusBorder, #007fd4); }
+
+/* free pool: draggable provider rows (free_order) */
+.freepool { display: flex; flex-direction: column; gap: 4px; }
+.freerow {
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  border-radius: 4px;
+  padding: 4px 8px;
+  background: var(--vscode-editor-background, transparent);
+  cursor: grab;
+}
+.freerow:active { cursor: grabbing; }
+.freerow.dragging { opacity: 0.5; border-style: dashed; }
+.freerow.drag-over { border-color: var(--vscode-focusBorder, #007fd4); }
+.freehead { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.freelab { font-size: 12px; font-weight: 600; }
+.freebadge { font-size: 10px; padding: 1px 5px; border-radius: 3px; }
+.freebadge.ok { background: var(--vscode-charts-green, #4dbf6b); color: #fff; }
+.freebadge.bad { background: var(--vscode-errorForeground, #f48771); color: #fff; }
+.freetag { font-size: 10px; color: var(--vscode-descriptionForeground); }
+.freetag.bad { color: var(--vscode-errorForeground); }
+.freeins { display: flex; gap: 6px; margin-top: 4px; flex-wrap: wrap; }
+.freemsg { font-size: 12px; color: var(--vscode-descriptionForeground); }
+.freemsg.bad { color: var(--vscode-errorForeground); }
+
+/* free pool: per-preset models priority list (free_models) */
+.freemodels { display: flex; flex-direction: column; gap: 3px; margin-top: 4px; padding: 4px 6px; border: 1px solid var(--vscode-panel-border, #3c3c3c); border-radius: 4px; background: var(--vscode-input-background, rgba(128,128,128,0.08)); }
+.freemodels[hidden] { display: none; }
+.freemodels-head { display: flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 600; color: var(--vscode-descriptionForeground); }
+.freemodels-toggle { background: none; border: none; color: inherit; cursor: pointer; padding: 0; font: inherit; font-size: 12px; line-height: 1; }
+.freemodels-toggle:hover { color: var(--vscode-textLink-foreground); }
+.freemodels-list { display: flex; flex-direction: column; gap: 2px; }
+.freemodels-list[hidden], .freemodels-add[hidden] { display: none; }
+.freemodel-row { display: flex; align-items: center; gap: 4px; font-size: 12px; }
+.freemodel-row input[type="text"] { flex: 1 1 180px; min-width: 120px; max-width: 300px; padding: 2px 6px; font-size: 12px; border: 1px solid var(--vscode-input-border, #3c3c3c); border-radius: 3px; background: var(--vscode-input-background); color: var(--vscode-input-foreground); }
+.freemodel-row input[type="text"]:focus { outline: 1px solid var(--vscode-focusBorder, #007fd4); }
+.freemodel-row .hbtn { font-size: 11px; padding: 1px 6px; line-height: 1.4; }
+.freemodel-row .hbtn:disabled { opacity: 0.4; cursor: not-allowed; }
+.freemodels-add { display: flex; align-items: center; gap: 4px; margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--vscode-panel-border, #3c3c3c); }
+.freemodels-add input[type="text"] { flex: 1 1 180px; min-width: 120px; max-width: 300px; padding: 2px 6px; font-size: 12px; border: 1px solid var(--vscode-input-border, #3c3c3c); border-radius: 3px; background: var(--vscode-input-background); color: var(--vscode-input-foreground); }
+.freemodels-add input[type="text"]:focus { outline: 1px solid var(--vscode-focusBorder, #007fd4); }
+.freemodels-note { font-size: 11px; color: var(--vscode-descriptionForeground); margin-top: 3px; min-height: 14px; }
+.freemodels-note.ok { color: var(--vscode-charts-green, #4dbf6b); }
+.freemodels-note.bad { color: var(--vscode-errorForeground); }
+.freemodels-loading { font-size: 11px; color: var(--vscode-descriptionForeground); font-style: italic; }
+
+.setactbox { flex-direction: row; align-items: center; gap: 10px; }
+
+.setmsg { font-size: 12px; color: var(--vscode-descriptionForeground); word-break: break-word; }
+.setmsg.ok { color: var(--vscode-charts-green, #4dbf6b); }
+.setmsg.bad { color: var(--vscode-errorForeground); }
+.cfgwarn { font-size: 12px; color: var(--vscode-errorForeground); white-space: pre-line; word-break: break-word; }
+.cfgwarn[hidden] { display: none; }
+
+/* per-project settings: save-target switch + provenance tags */
+.setscope {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 8px 14px 0;
+}
+/* settings profiles: pick / save / delete, above the save-target switch */
+.profbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 10px 14px 0; }
+.profsel { flex: 1 1 180px; width: auto; min-width: 0; max-width: 360px; }
+.profbtn {
+  font: inherit;
+  font-size: 12px;
+  padding: 3px 10px;
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  border-radius: 6px;
+  background: var(--vscode-input-background, rgba(128, 128, 128, 0.12));
+  color: var(--vscode-foreground);
+  cursor: pointer;
+}
+.profbtn:hover:not(:disabled) { background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.2)); }
+.profbtn:disabled { opacity: 0.5; cursor: default; }
+.profbtn:focus-visible { outline: 1px solid var(--vscode-focusBorder, #007fd4); outline-offset: 1px; }
+.profuse:not(:disabled), .profuse:hover:not(:disabled) {
+  background: var(--vscode-button-background, #0e639c);
+  color: var(--vscode-button-foreground, #ffffff);
+}
+.profask { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.profask[hidden] { display: none; }
+.profq { font-size: 12px; }
+.profname { flex: 0 1 260px; width: auto; min-width: 0; }
+.profmsg { flex: 1 1 100%; font-size: 12px; color: var(--vscode-descriptionForeground); }
+.profmsg:empty { display: none; }
+.profmsg.bad { color: var(--vscode-errorForeground); }
+.setscopelab { font-size: 12px; color: var(--vscode-descriptionForeground); }
+.scopeswgrp { display: inline-flex; border: 1px solid var(--vscode-panel-border, #3c3c3c); border-radius: 6px; overflow: hidden; }
+.scopesw {
+  font: inherit;
+  font-size: 12px;
+  padding: 3px 10px;
+  background: var(--vscode-input-background, rgba(128, 128, 128, 0.12));
+  color: var(--vscode-foreground);
+  border: none;
+  cursor: pointer;
+}
+.scopesw + .scopesw { border-left: 1px solid var(--vscode-panel-border, #3c3c3c); }
+.scopesw.on {
+  background: var(--vscode-button-background, #0e639c);
+  color: var(--vscode-button-foreground, #ffffff);
+}
+.scopesw:focus-visible { outline: 1px solid var(--vscode-focusBorder, #007fd4); outline-offset: -1px; }
+.setscopehint {
+  flex: 1 1 100%;
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+  word-break: break-all;
+}
+.cfgtag {
+  display: inline-block;
+  white-space: nowrap;   /* a wrapped badge broke the label in two */
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  vertical-align: 1px;
+  background: var(--vscode-badge-background, rgba(128, 128, 128, 0.35));
+  color: var(--vscode-badge-foreground, var(--vscode-foreground));
+  cursor: help;
+}
+.cfgtag-project { background: var(--vscode-charts-blue, #3794ff); color: #ffffff; }
+.cfgtag-env, .cfgtag-config, .cfgtag-cli { background: var(--vscode-charts-purple, #b180d7); color: #ffffff; }
+.cfgreset {
+  align-self: flex-start;
+  font: inherit;
+  font-size: 11px;
+  padding: 1px 6px;
+  background: none;
+  color: var(--vscode-textLink-foreground, #3794ff);
+  border: none;
+  border-bottom: 1px dashed var(--vscode-textLink-foreground, #3794ff);
+  cursor: pointer;
+}
+.cfgreset:hover { color: var(--vscode-textLink-activeForeground, #4fa2ff); }
+.cfgreset:focus-visible { outline: 1px solid var(--vscode-focusBorder, #007fd4); }
+/* settings: unsaved edits survived a tab switch — offer Reload / Keep mine */
+.cfgdirty {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin: 4px 0 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  border-left: 3px solid var(--vscode-editorWarning-foreground, #cca700);
+  background: var(--vscode-inputValidation-warningBackground, rgba(204, 167, 0, 0.12));
+}
+.cfgdirty[hidden] { display: none; }
+@media (max-width: 480px) {
+  .setscope { padding: 8px 10px 0; }
+  /* narrow: label above its field instead of a squeezed right-aligned column */
+  .setrow { flex-direction: column; gap: 3px; }
+  .setlab { flex: 0 0 auto; text-align: left; padding-top: 0; }
+  .setbox { width: 100%; }
+}
+@media (forced-colors: active) {
+  .scopeswgrp { border: 1px solid CanvasText; }
+  .scopesw.on { border: 2px solid Highlight; }
+  .cfgtag { border: 1px solid CanvasText; }
+}
+
+/* ---------- pinned plan panel ---------- */
+.planpanel {
+  flex: 0 0 auto;
+  margin: 6px 12px 0;
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  border-radius: 6px;
+  background: var(--vscode-editor-hoverHighlightBackground, rgba(128, 128, 128, 0.08));
+  overflow: hidden;
+}
+.planpanel.hidden { display: none; }
+.planhead {
+  display: flex; align-items: center; gap: 6px;
+  width: 100%;
+  background: transparent;
+  border: none;
+  color: var(--vscode-foreground);
+  font: inherit; font-size: 11px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: 0.06em;
+  padding: 5px 8px;
+  cursor: pointer;
+  text-align: left;
+}
+.planhead:hover { background: var(--vscode-list-hoverBackground, rgba(128,128,128,0.1)); }
+.planchev { color: var(--vscode-descriptionForeground); }
+.plancount {
+  margin-left: auto;
+  background: var(--vscode-badge-background);
+  color: var(--vscode-badge-foreground);
+  border-radius: 8px;
+  padding: 0 7px;
+  font-size: 10px;
+}
+.planbody { max-height: 160px; min-height: 0; overflow-y: auto; padding: 2px 8px 6px; }
+/* folded head line: what is going on, without the checklist */
+.plansum {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: normal;
+  color: var(--vscode-descriptionForeground);
+}
+/* plan + workers together took ~45% of a short panel: each caps at 30vh and
+   scrolls inside */
+.planpanel, .workerstrip { max-height: 30vh; display: flex; flex-direction: column; }
+.planpanel.hidden, .workerstrip.hidden { display: none; }
+.planpanel.collapsed .planbody { display: none; }
+
+/* ---- pinned live worker strip (Chat tab) ---- */
+.workerstrip {
+  flex: 0 0 auto;
+  margin: 6px 12px 0;
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  border-left: 2px solid var(--vscode-charts-purple, #b180d7);
+  border-radius: 6px;
+  background: var(--vscode-editor-hoverHighlightBackground, rgba(128, 128, 128, 0.08));
+  overflow: hidden;
+}
+.workerstrip.hidden { display: none; }
+/* scoped: the run-recap pill also uses .wshead — without the ancestor
+   qualifier the worker-strip's uppercase/full-width style leaked into it */
+.workerstrip .wshead {
+  display: flex; align-items: center; gap: 6px;
+  width: 100%;
+  background: transparent;
+  border: none;
+  color: var(--vscode-foreground);
+  font: inherit; font-size: 11px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: 0.06em;
+  padding: 5px 8px;
+  cursor: pointer;
+  text-align: left;
+}
+.workerstrip .wshead:hover { background: var(--vscode-list-hoverBackground, rgba(128,128,128,0.1)); }
+.wschev { color: var(--vscode-descriptionForeground); }
+.wscount {
+  margin-left: auto;
+  background: var(--vscode-badge-background);
+  color: var(--vscode-badge-foreground);
+  border-radius: 8px;
+  padding: 0 7px;
+  font-size: 10px;
+  text-transform: none; letter-spacing: 0;
+}
+.wsbody { max-height: 180px; min-height: 0; overflow-y: auto; padding: 2px 6px 6px; }
+.workerstrip.collapsed .wsbody { display: none; }
+.wsrow {
+  display: flex; align-items: baseline; gap: 7px;
+  width: 100%;
+  background: transparent;
+  border: none; border-radius: 4px;
+  border-left: 3px solid var(--ag, transparent);   /* the worker's badge hue */
+  color: var(--vscode-foreground);
+  font: inherit; font-size: 12px; line-height: 1.4;
+  padding: 2px 4px;
+  cursor: pointer;
+  text-align: left;
+}
+.wsrow:hover { background: var(--vscode-list-hoverBackground, rgba(128,128,128,0.12)); }
+.wsicon { flex: 0 0 12px; text-align: center; }
+.wsrow.st-running .wsicon { color: var(--vscode-charts-green, #89d185); }
+.wsrow.st-error .wsicon { color: var(--vscode-errorForeground); }
+.wsrow.st-limit .wsicon, .wsrow.st-stopped .wsicon { color: var(--vscode-inputValidation-warningForeground, #cca700); }
+.wsid { flex: 0 0 auto; font-weight: 600; color: var(--vscode-descriptionForeground); }
+.wsjob { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wsmeta { margin-left: auto; flex: 0 0 auto; font-size: 10px; color: var(--vscode-descriptionForeground); }
+/* narrow panel: 'Report: ap…' told nothing — the job wraps, meta drops below */
+@media (max-width: 480px) {
+  .wsrow { flex-wrap: wrap; }
+  .wsjob { flex: 1 1 0; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+}
+
+/* elapsed timer on a running tool row: proof the UI is alive during long tools.
+   .toolrow is a block, so this rides inline right after the args as a dim pill. */
+.telapsed {
+  display: inline-block;
+  margin-left: 8px;
+  font-size: 10px;
+  color: var(--vscode-descriptionForeground);
+  background: var(--vscode-badge-background, rgba(128,128,128,0.25));
+  color: var(--vscode-badge-foreground, inherit);
+  border-radius: 8px;
+  padding: 0 6px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.planrow {
+  display: flex; align-items: baseline; gap: 7px;
+  padding: 2px 0;
+  font-size: 12px;
+  line-height: 1.35;
+}
+.planbox { flex: 0 0 14px; text-align: center; font-size: 10px; color: var(--vscode-descriptionForeground); }
+.plantext { min-width: 0; overflow-wrap: anywhere; }
+.planrow.st-done .plantext { text-decoration: line-through; color: var(--vscode-descriptionForeground); }
+.planrow.st-done .planbox { color: var(--vscode-charts-green, #4dbf6b); }
+.planrow.st-doing .planbox { color: var(--vscode-charts-yellow, #e2c08d); }
+.planrow.st-doing .plantext { font-weight: 600; }
+.planrow.st-failed .planbox { color: var(--vscode-errorForeground); }
+
+/* ---------- grouped read-only tool rows ---------- */
+.readgroup {
+  border: 1px dashed var(--vscode-panel-border, #3c3c3c);
+  border-radius: 6px;
+  padding: 0;
+  overflow: hidden;
+}
+.readgroup.hasfail { border-color: var(--vscode-inputValidation-warningBorder, #855f00); }
+.readghead {
+  display: block; width: 100%;
+  background: transparent; border: none;
+  color: var(--vscode-descriptionForeground);
+  font: inherit; font-size: 11px;
+  padding: 4px 8px;
+  cursor: pointer;
+  text-align: left;
+}
+.readghead:hover { background: var(--vscode-list-hoverBackground, rgba(128,128,128,0.08)); }
+.readgbody { display: none; padding: 2px 8px 6px; }
+/* expand: the body unfolds instead of popping in */
+.readgroup { transition: border-color 0.15s ease; }
+.readgroup.open .readgbody {
+  display: block;
+  animation: unfold 0.16s ease-out;
+}
+@keyframes unfold { from { opacity: 0; transform: translateY(-4px); } }
+.readgroup .toolrow { border: none; background: transparent; padding: 3px 0; }
+.readghint {
+  margin-left: 6px;
+  color: var(--vscode-descriptionForeground);
+  opacity: 0.6;
+  font-size: 10px;
+}
+
+/* ---------- run recap pill (Claude Code's "✻ Worked for Xs") ---------- */
+.worksum {
+  display: inline-flex; align-items: baseline; gap: 8px;
+  align-self: flex-start;   /* the log is a flex column; without this the pill stretches full-width */
+  margin: 6px 0;
+  padding: 3px 10px;
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  border-radius: 999px;
+  background: var(--vscode-badge-background, rgba(128,128,128,0.18));
+  font-size: 11.5px;
+  cursor: pointer;
+  user-select: none;
+}
+.worksum:hover { background: var(--vscode-list-hoverBackground, rgba(128,128,128,0.25)); }
+.worksum .wshead { color: var(--vscode-textLink-foreground, #3794ff); white-space: nowrap; }
+.wsbreak { color: var(--vscode-descriptionForeground); font-size: 10.5px; }
+.worksum .wsbreak { display: none; }
+.worksum.open .wsbreak { display: inline; }
+
+/* ---------- diff viewer ---------- */
+.diffcard {
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  border-left: 3px solid var(--vscode-charts-blue, #3794ff);
+  border-radius: 6px;
+  overflow: hidden;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11.5px;
+}
+.diffhead {
+  display: flex; align-items: center; gap: 10px;
+  padding: 4px 8px;
+  background: var(--vscode-editor-inactiveSelectionBackground, rgba(128, 128, 128, 0.12));
+}
+.difffile { font-weight: 600; }
+.difflink { cursor: pointer; text-decoration: underline dotted; text-underline-offset: 2px; }
+.difflink:hover { color: var(--accent, #7aa2f7); }
+/* live command output inside a running tool card */
+pre.tlive {
+  margin: 4px 0 0; padding: 6px 8px; max-height: 180px; overflow-y: auto;
+  font: 11px/1.45 Consolas, Menlo, monospace; white-space: pre-wrap; word-break: break-all;
+  background: rgba(127, 127, 127, .08); border-left: 2px solid rgba(127, 127, 127, .35);
+  border-radius: 3px; color: inherit;
+}
+pre.tlive.err { border-left-color: var(--vscode-errorForeground, #e06c75); color: var(--vscode-errorForeground, #e06c75); }
+/* per-agent chat row in the Agents tab */
+.agsayrow { display: flex; gap: 4px; align-items: center; margin: -1px 0 2px; }
+.agentsay {
+  flex: 1; min-width: 0; font-size: 11px; padding: 2px 6px;
+  background: rgba(127, 127, 127, .08); border: 1px solid rgba(127, 127, 127, .25);
+  border-radius: 3px; color: inherit;
+}
+.agentsay:focus { outline: 1px solid var(--accent, #7aa2f7); }
+.agsaybtn {
+  font-size: 11px; padding: 2px 8px; border-radius: 3px; cursor: pointer;
+  background: rgba(127, 127, 127, .12); border: 1px solid rgba(127, 127, 127, .25); color: inherit;
+}
+.agsaybtn:hover { background: rgba(127, 127, 127, .22); }
+.agsaybtn:focus-visible { outline: 1px solid var(--vscode-focusBorder, #007fd4); outline-offset: 1px; }
+/* cancel-one-worker: red-tinted so it never reads as the harmless 'say' */
+.agkill { color: #e57373; border-color: rgba(229, 115, 115, .45); }
+.agkill:hover { background: rgba(229, 115, 115, .18); }
+/* a live row carries a compact 'say' button at its right; the input opens on
+   its own line, for that row only (agents.js agMakeSay) */
+.agitem:has(> .agsayrow) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 4px;
+  row-gap: 2px;
+  align-items: start;
+}
+.agitem > .agnode { grid-column: 1; min-width: 0; }
+.agitem > .agsayrow { grid-column: 2; grid-row: 1; padding-left: 0; margin: 3px 0 0; }
+.agitem > .agsayrow.open { grid-column: 1 / -1; grid-row: 2; padding-left: 21px; margin: -1px 0 2px; }
+.agsayopen { padding: 1px 7px; opacity: 0.8; }
+.agsayopen:hover, .agsayopen:focus-visible { opacity: 1; }
+.agsayrow [hidden] { display: none; }
+.diffstat { color: var(--vscode-descriptionForeground); font-size: 10.5px; }
+.diffdet > summary { padding: 3px 8px; cursor: pointer; color: var(--vscode-descriptionForeground); font-size: 11px; }
+.diffbody { overflow-x: auto; }
+.difflat { white-space: pre; padding: 0 8px; line-height: 1.4; }
+.difflat.add { background: rgba(77, 191, 107, 0.14); color: var(--vscode-charts-green, #7ee2a0); }
+.difflat.del { background: rgba(240, 90, 90, 0.13); color: var(--vscode-charts-red, #f14c4c); }
+.difflat.hunk { color: var(--vscode-charts-purple, #b180d7); }
+
+/* ---------- markdown inside assistant bubbles ---------- */
+.msg.assistant .msgtext { white-space: normal; }
+/* thinking stream: a quiet collapsible block above the answer */
+.think {
+  margin: 0 0 6px 0;
+  font-size: 0.86em;
+  color: var(--vscode-descriptionForeground, #999);
+  border-left: 2px solid var(--vscode-panel-border, rgba(128, 128, 128, .35));
+  padding-left: 8px;
+}
+.think > summary { cursor: pointer; opacity: .8; user-select: none; }
+.think > summary:hover { opacity: 1; }
+/* while tokens stream in, the thinking summary breathes: proof of life on
+   narrow/mobile panels where the body may be collapsed */
+.think.streaming > summary { animation: thinkpulse 1.6s ease-in-out infinite; }
+@keyframes thinkpulse { 0%, 100% { opacity: .55; } 50% { opacity: 1; } }
+.think .thinkbody {
+  white-space: pre-wrap;
+  max-height: 260px;
+  overflow-y: auto;
+  font-style: italic;
+  margin-top: 4px;
+}
+.thinkbtn.on { color: var(--vscode-textLink-foreground, #3794ff); }
+.mdp { margin: 4px 0; line-height: 1.5; }
+.mdh { margin: 10px 0 4px; font-size: 1.08em; font-weight: 600; }
+h4.mdh, h5.mdh, h6.mdh { font-size: 1em; }
+h3.mdh { font-size: 1.14em; }
+.mdlist { margin: 4px 0; padding-left: 22px; }
+.mdlist .mdlist { margin: 2px 0; }        /* nested list: tighter than the parent */
+.mdli { margin: 2px 0; }
+.mdtask { list-style: none; margin-left: -14px; }
+.mdcheck { margin: 0 6px 0 0; vertical-align: -2px; accent-color: var(--vscode-button-background, #0e639c); }
+.mdbq {
+  margin: 4px 0; padding: 2px 10px;
+  border-left: 3px solid var(--vscode-textBlockQuote-border, #4a4a4a);
+  color: var(--vscode-textBlockQuote-foreground, var(--vscode-descriptionForeground));
+}
+.mdbq > :first-child { margin-top: 0; }
+.mdbq > :last-child { margin-bottom: 0; }
+.mdhr { border: none; border-top: 1px solid var(--vscode-panel-border, #3c3c3c); margin: 8px 0; }
+.mddel { text-decoration: line-through; opacity: .75; }
+.mdlink { overflow-wrap: anywhere; }
+.mdimg {
+  max-width: 100%;
+  max-height: 320px;          /* a huge image must not evict the chat */
+  border-radius: 4px;
+  display: block;
+  margin: 4px 0;
+  cursor: zoom-in;
+}
+.mdimg.zoom { max-height: none; }
+.mdcode {
+  background: var(--vscode-textCodeBlock-background, rgba(128,128,128,0.15));
+  border-radius: 3px;
+  padding: 0 4px;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 0.94em;
+}
+.mdcode-wrap {
+  margin: 6px 0;
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.mdcode-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 2px 8px;
+  background: var(--vscode-editor-inactiveSelectionBackground, rgba(128, 128, 128, 0.12));
+  font-size: 10.5px;
+  color: var(--vscode-descriptionForeground);
+}
+.mdcode-copy {
+  background: transparent;
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: 3px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 10px;
+  padding: 0 6px;
+  cursor: pointer;
+}
+.mdcode-copy:hover { color: var(--vscode-foreground); }
+
+/* whole-message copy button in a bubble's corner — invisible until the bubble
+   is hovered or the button gets keyboard focus (same quiet look as
+   .mdcode-copy); sits above the timestamp line */
+.msg .msgcopy {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  opacity: 0;
+  background: var(--vscode-editor-inactiveSelectionBackground, rgba(128, 128, 128, 0.12));
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: 3px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 10px;
+  padding: 0 6px;
+  cursor: pointer;
+}
+.msg:hover .msgcopy,
+.msg:focus-within .msgcopy { opacity: 1; }
+.msg .msgcopy:hover { color: var(--vscode-foreground); }
+pre.mdcode-pre {
+  margin: 0; padding: 8px 10px;
+  overflow-x: auto;
+  background: var(--vscode-textCodeBlock-background, rgba(0,0,0,0.2));
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre;
+}
+
+/* GFM pipe tables: horizontally scrollable, zebra rows */
+.mdtable-wrap {
+  margin: 6px 0;
+  overflow-x: auto;
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  border-radius: 6px;
+}
+table.mdtable {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 0.95em;
+}
+.mdtable th, .mdtable td {
+  padding: 3px 10px;
+  border-bottom: 1px solid var(--vscode-panel-border, #3c3c3c);
+  text-align: left;
+  vertical-align: top;
+}
+.mdtable th {
+  background: var(--vscode-editor-inactiveSelectionBackground, rgba(128, 128, 128, 0.12));
+  font-weight: 600;
+  white-space: nowrap;
+}
+.mdtable tbody tr:last-child td { border-bottom: none; }
+.mdtable tbody tr:nth-child(even) {
+  background: var(--vscode-list-hoverBackground, rgba(128,128,128,0.07));
+}
+
+/* ---------- memory tab ---------- */
+.meminject { margin: 4px 0 8px; }
+.meminjectdet > summary { cursor: pointer; font-size: 11px; color: var(--vscode-descriptionForeground); }
+.meminjectpre {
+  margin: 4px 0; padding: 8px;
+  background: var(--vscode-textCodeBlock-background, rgba(0,0,0,0.2));
+  border-radius: 4px;
+  font-size: 11px;
+  white-space: pre-wrap;
+}
+.memlist { display: flex; flex-direction: column; gap: 6px; }
+.memrow {
+  display: flex; align-items: flex-start; gap: 8px;
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+.memkind {
+  flex: 0 0 auto;
+  font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;
+  border-radius: 8px; padding: 1px 7px; margin-top: 1px;
+  background: var(--vscode-badge-background);
+  color: var(--vscode-badge-foreground);
+}
+.memkind.mk-lesson { background: var(--vscode-charts-yellow, #b8860b); color: #1e1e1e; }
+.memkind.mk-skill { background: var(--vscode-charts-blue, #3794ff); color: #fff; }
+.memkind.mk-pref { background: var(--vscode-charts-purple, #9168bd); color: #fff; }
+.memtext { flex: 1 1 auto; min-width: 0; word-break: break-word; }
+.memmeta { font-size: 10.5px; color: var(--vscode-descriptionForeground); margin-top: 2px; }
+
+/* ---------- focus mode: friendly by default, ⚙ Gears reveals the machine ---------- */
+.gearsbtn { opacity: 0.75; }
+.gearsbtn.on {
+  opacity: 1;
+  background: var(--vscode-button-background, #0e639c);
+  color: var(--vscode-button-foreground, #fff);
+}
+/* raw tool name+args and internal lines stay in the DOM, hidden until gears */
+.traw { display: none; min-width: 0; }
+.gearline { display: none !important; }
+.gears .traw {
+  display: block;
+  margin: 1px 0 0 22px;
+  padding-left: 8px;
+  border-left: 1px dotted var(--vscode-panel-border, #444);
+  opacity: 0.8;
+}
+.gears .gearline { display: block !important; }
+.toolrow .thuman { color: var(--vscode-foreground); }
+.toolrow.ok .thuman { color: var(--vscode-descriptionForeground); }
+.toolrow.bad .thuman { color: var(--vscode-errorForeground); }
+.readgroup .toolrow .thuman { font-size: 11.5px; }
+
+/* ---------- agent attribution: worker badge + one group per worker ----------
+   --ag is a stable per-worker charts hue (chat.js agColor); red/green stay
+   reserved for ok/bad. Status rides on the glyph, never colour alone. */
+.agbadge {
+  display: inline-flex; align-items: center; gap: 4px;
+  flex: 0 0 auto; max-width: 100%;
+  font: inherit; font-size: 11px; font-weight: 600; line-height: 1.35;
+  color: var(--vscode-foreground);
+  background: transparent;
+  border: 1px solid var(--ag, var(--vscode-panel-border, #3c3c3c));
+  border-left-width: 3px;
+  border-radius: 4px;
+  padding: 0 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  vertical-align: baseline;
+}
+.agbadge:hover { background: var(--vscode-list-hoverBackground, rgba(128,128,128,0.12)); }
+.agbadge:focus-visible, .aggtoggle:focus-visible { outline: 1px solid var(--vscode-focusBorder, #007fd4); outline-offset: 1px; }
+.agbicon { color: var(--ag); }
+.aggroup {
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  border-left: 3px solid var(--ag, var(--vscode-panel-border, #3c3c3c));
+  border-radius: 6px;
+  min-width: 0; max-width: 100%;
+  overflow: hidden;
+}
+/* the head is ONE line at any width: badge | job · activity … | count, each
+   part ellipsized; the whole line toggles the body (result + steps) */
+.aggh {
+  display: flex; flex-wrap: nowrap; align-items: center;
+  gap: 3px 8px; padding: 4px 8px; min-width: 0;
+  cursor: pointer;
+}
+.aggh > .agbadge { flex: 0 1 auto; min-width: 0; max-width: 45%; }
+.aggh .agbname { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.aggtoggle {
+  flex: 1 1 0; min-width: 0; overflow: hidden;
+  display: flex; flex-wrap: nowrap; align-items: baseline; gap: 1px 8px;
+  background: transparent; border: none; padding: 0;
+  color: var(--vscode-descriptionForeground);
+  font: inherit; font-size: 11px; line-height: 1.4;
+  cursor: pointer; text-align: left;
+}
+.aggjob, .aggact { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aggjob { flex: 0 1 auto; max-width: 45%; color: var(--vscode-foreground); }
+.aggact { flex: 1 1 0; }
+.aggcount { flex: 0 0 auto; margin-left: auto; font-size: 10px; white-space: nowrap; }
+.aggroup.hasfail .aggcount { color: var(--vscode-errorForeground); }
+.aggroup.final.agok .aggact { color: var(--vscode-foreground); }
+.aggroup.final.agbad .aggact { color: var(--vscode-errorForeground); }
+.aggbody { display: none; padding: 2px 8px 6px; min-width: 0; }
+.aggroup.open .aggbody { display: block; }
+.aggroup .toolrow { border: none; background: transparent; padding: 3px 0; }
+.aggroup .readgroup { margin: 3px 0; }
+.aggroup .diffcard { margin: 3px 0; }
+/* a worker's streamed words: raw machine detail, gears only */
+.agtext {
+  display: none;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+  font-size: 12px; color: var(--vscode-descriptionForeground);
+  border-left: 1px dotted var(--vscode-panel-border, #444);
+  padding-left: 8px; margin: 3px 0;
+  max-height: 240px; overflow-y: auto;
+}
+.agtext.agthink { font-style: italic; opacity: 0.85; }
+.gears .agtext { display: block; }
+/* the worker's full result leads the expanded body */
+.aggrestext {
+  white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px;
+  max-height: 320px; overflow-y: auto; margin: 2px 0 6px;
+  padding: 4px 8px; border-radius: 4px;
+  background: var(--vscode-textBlockQuote-background, rgba(127, 127, 127, 0.08));
+}
+.aggrestext.bad { color: var(--vscode-errorForeground); }
+/* a group right under the task row that delegated it: indented, hung on a
+   thin connector from that row so the pair reads as one unit */
+.toolrow.agtaskrow { margin-bottom: -4px; }
+.aggroup.aglinked {
+  position: relative;
+  margin-left: 14px;
+  overflow: visible;          /* the connector sits outside the box */
+}
+.aggroup.aglinked > .aggbody { overflow: hidden; }
+.aggroup.aglinked::before {
+  content: '';
+  position: absolute;
+  left: -10px; top: -9px; bottom: -9px;
+  border-left: 1px solid var(--vscode-tree-indentGuidesStroke, rgba(128, 128, 128, 0.45));
+  pointer-events: none;
+}
+.aggroup.aglinked::after {
+  content: '';
+  position: absolute;
+  left: -10px; top: 12px; width: 7px;
+  border-top: 1px solid var(--vscode-tree-indentGuidesStroke, rgba(128, 128, 128, 0.45));
+  pointer-events: none;
+}
+/* the last group of the run: the rule stops at its head */
+.aggroup.aglinked:not(:has(+ .aggroup.aglinked))::before { bottom: auto; height: 22px; }
+.aphead .agbadge { margin-right: 2px; }
+.approval.fromagent { border-left: 3px solid var(--ag, var(--vscode-panel-border, #3c3c3c)); }
+body.vscode-high-contrast .agbadge,
+body.vscode-high-contrast .aggroup { border-color: var(--vscode-contrastBorder, #6fc3df); border-left-color: var(--ag, #6fc3df); }
+@media (forced-colors: active) {
+  .agbadge, .aggroup, .approval.fromagent, .wsrow { border-color: CanvasText; }
+}
+
+
+/* ---------- context chip: text + a thin fill bar along its bottom edge ---------- */
+.chip.tokchip {
+  position: relative;
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+}
+
+.tokfill {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2px;
+  width: 0;
+  background: var(--vscode-charts-green, #89d185);
+  transition: width 0.4s ease;
+}
+
+.chip.tokchip.warn .tokfill { background: var(--vscode-charts-yellow, #e2c08d); }
+.chip.tokchip.hot .tokfill { background: var(--vscode-charts-red, #f14c4c); }
+.chip.tokchip.hot { color: var(--vscode-errorForeground, #f14c4c); }
+
+/* Stop while the interrupt is in flight */
+.send.stop.stopping { opacity: 0.75; cursor: progress; }
+
+.toast.info { border-color: var(--vscode-focusBorder, #007fd4); }
+
+.hbtn.on {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+}
+
+/* ---------- History panel (past conversations) ---------- */
+/* rows cascade in as the list lands (stagger capped at ~10 rows) */
+.histpanel .histrow { animation: histrowin 0.18s ease-out backwards; }
+.histpanel .histrow:nth-child(1) { animation-delay: 0s; }
+.histpanel .histrow:nth-child(2) { animation-delay: 0.02s; }
+.histpanel .histrow:nth-child(3) { animation-delay: 0.04s; }
+.histpanel .histrow:nth-child(4) { animation-delay: 0.06s; }
+.histpanel .histrow:nth-child(5) { animation-delay: 0.08s; }
+.histpanel .histrow:nth-child(6) { animation-delay: 0.1s; }
+.histpanel .histrow:nth-child(7) { animation-delay: 0.12s; }
+.histpanel .histrow:nth-child(8) { animation-delay: 0.14s; }
+.histpanel .histrow:nth-child(n+9) { animation-delay: 0.16s; }
+@keyframes histrowin { from { opacity: 0; transform: translateY(5px); } }
+
+.histpanel {
+  position: fixed;
+  top: 38px;
+  right: 10px;
+  z-index: 40;
+  width: min(440px, calc(100vw - 20px));
+  max-height: min(70vh, 560px);
+  display: flex;
+  flex-direction: column;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background, Canvas));
+  color: var(--vscode-editorWidget-foreground, var(--vscode-foreground));
+  border: 1px solid var(--vscode-editorWidget-border, var(--vscode-panel-border, #454545));
+  border-radius: 6px;
+  box-shadow: 0 6px 22px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.45));
+  /* wide: plain fade-in (toastin); narrow panels get the bottom-sheet
+     slide-up further down (see 'mobile motion') */
+  animation: toastin 0.14s ease-out;
+  transform-origin: top right;
+}
+
+.histpanel[hidden] { display: none; }
+
+.histhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px 6px 12px;
+  border-bottom: 1px solid var(--vscode-editorWidget-border, var(--vscode-panel-border, #454545));
+}
+
+.histtitle {
+  font-weight: 600;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--vscode-descriptionForeground);
+}
+
+.histlist {
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.histrow {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  width: 100%;
+  background: transparent;
+  color: inherit;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 7px 9px;
+  cursor: pointer;
+  font: inherit;
+}
+
+.histrow:hover:not(:disabled),
+.histrow:focus-visible {
+  background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.12));
+  outline: none;
+}
+
+.histrow:focus-visible { border-color: var(--vscode-focusBorder, #007fd4); }
+
+/* makeClickable spans (chip actions, qrow text, diff links) + the work-summary card */
+span[role=button]:focus-visible,
+.worksum:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder, #007fd4);
+  outline-offset: 1px;
+}
+
+.histrow:disabled { cursor: default; }
+/* 0.55 stacked with .histrmeta's 0.85 was near-illegible in light themes */
+.histrow:disabled:not(.current) { opacity: 0.75; }
+.histrow.current { background: var(--vscode-list-inactiveSelectionBackground, rgba(128, 128, 128, 0.16)); }
+
+.histrtop { display: flex; align-items: center; gap: 8px; min-width: 0; }
+
+.histrtitle {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+}
+
+.histbadge {
+  flex: 0 0 auto;
+  font-size: 10px;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: var(--vscode-badge-background);
+  color: var(--vscode-badge-foreground);
+}
+
+.histrlast,
+.histrmeta {
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.histrmeta { opacity: 0.85; }
+
+.histnote {
+  /* empty/loading state: make it look intentional, not like a broken row */
+  padding: 18px 12px;
+  font-size: 12px;
+  color: var(--vscode-descriptionForeground);
+  text-align: center;
+  border: 1px dashed var(--vscode-panel-border, var(--vscode-input-border, #444));
+  border-radius: 6px;
+}
+
+.histnote.warn { color: var(--vscode-charts-yellow, #e2c08d); }
+
+/* loading state: the 'loading…' note becomes a shimmering skeleton until the
+   server answers (history.js swaps the note for a .histnote.loading div) */
+.histnote.loading {
+  position: relative;
+  overflow: hidden;
+  border-style: solid;
+  min-height: 46px;
+  font-size: 0;                     /* the 'loading…' text hides; bars stand in */
+}
+.histnote.loading::before,
+.histnote.loading::after {
+  content: '';
+  position: absolute;
+  left: 14px;
+  height: 9px;
+  border-radius: 5px;
+  background: linear-gradient(90deg,
+    rgba(128, 128, 128, 0.16) 25%,
+    rgba(128, 128, 128, 0.34) 50%,
+    rgba(128, 128, 128, 0.16) 75%);
+  background-size: 200% 100%;
+  animation: histshimmer 1.3s ease-in-out infinite;
+}
+.histnote.loading::before { top: 12px; width: 62%; }
+.histnote.loading::after { top: 28px; width: 40%; animation-delay: 0.2s; }
+@keyframes histshimmer {
+  from { background-position: 130% 0; }
+  to { background-position: -70% 0; }
+}
+
+/* ---------- mobile (narrow panel) motion ---------- */
+/* the history panel becomes a bottom sheet: it slides up from the edge */
+@media (max-width: 560px) {
+  .histpanel {
+    top: auto;
+    bottom: 8px;
+    right: 6px;
+    left: 6px;
+    width: auto;
+    max-height: min(72vh, 520px);
+    animation: sheetup 0.2s ease-out;
+    transform-origin: bottom center;
+  }
+}
+@keyframes sheetup { from { opacity: 0; transform: translateY(14px); } }
+
+/* touch feedback: rows and chips answer a tap with a quick press-down */
+@media (hover: none) {
+  .histrow:active:not(:disabled),
+  .chatchip:active,
+  .chatadd:active,
+  .readghead:active,
+  .wsrow:active { transform: scale(0.985); transition: transform 0.08s ease; }
+  /* no hover to reveal them on touch: the chip actions stay visible */
+  .chatchippop, .chatchipx { opacity: 0.55; }
+}
+
+/* keyboard focus fallback for every button (VS Code's injected focus style is
+   absent when the page runs in a plain browser via serve.py) */
+button:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder, #007fd4);
+  outline-offset: 1px;
+}
+
+/* high-contrast themes: theme backgrounds collapse to black/white, so edges
+   must come from the contrast border tokens or controls vanish */
+body.vscode-high-contrast .hbtn,
+body.vscode-high-contrast-light .hbtn,
+body.vscode-high-contrast .chatchip,
+body.vscode-high-contrast-light .chatchip,
+body.vscode-high-contrast .jumpbtn,
+body.vscode-high-contrast-light .jumpbtn,
+body.vscode-high-contrast .qbtn,
+body.vscode-high-contrast-light .qbtn {
+  border: 1px solid var(--vscode-contrastBorder);
+}
+body.vscode-high-contrast .hbtn.on,
+body.vscode-high-contrast-light .hbtn.on,
+body.vscode-high-contrast .chatchip.active,
+body.vscode-high-contrast-light .chatchip.active {
+  border-color: var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
+}
+/* board map chips: contrast borders, no dimming, the running one doubly marked */
+body.vscode-high-contrast .bdnode,
+body.vscode-high-contrast-light .bdnode {
+  border-color: var(--vscode-contrastBorder);
+  opacity: 1;
+}
+body.vscode-high-contrast .bdnode.st-running,
+body.vscode-high-contrast-light .bdnode.st-running {
+  border-color: var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
+  border-width: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .histpanel { animation: none; }
+  .tokfill { transition: none; }
+  .chatchip, .chatadd, .chatchipx, .chatchippop { transition: none; }
+  .chatbar .chatskel { animation: none; opacity: 0.7; }
+  /* infinite pulses: keep the colour cue, drop the motion */
+  .dot.busy,
+  .chatchipdot,
+  .jumpbtn.crit,
+  .toolrow.running .tmark,
+  .think.streaming > summary,
+  .bdnode.st-running,
+  .bdedge.st-running { animation: none; }
+}
+
+/* ---------- finished workers: Copy report / Re-run (agents.js agMakeActs) ---------- */
+.agitem:has(> .agacts) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  column-gap: 4px;
+}
+.agitem > .agacts { grid-column: 2; grid-row: 1; display: flex; gap: 4px; margin: 3px 0 0; }
+.agact { padding: 1px 7px; opacity: .8; white-space: nowrap; }
+.agact:hover, .agact:focus-visible { opacity: 1; }
+.agact:disabled { opacity: .45; cursor: default; }
+@media (max-width: 480px) {
+  .agitem:has(> .agacts) { display: block; }
+  .agitem > .agacts { padding-left: 21px; margin: -1px 0 3px; }
+}
+
+/* ---------- per-turn actions in user bubbles (history.js turnActs) ----------
+   Fork/Cut stay hidden until the bubble is hovered or one of them gets
+   keyboard focus (same quiet hover-reveal as .msgcopy) — permanently
+   visible 10px gray links under every bubble were the chat view's biggest
+   persistent noise. visibility (not display) keeps the layout stable and
+   :focus-within keeps them keyboard-reachable. */
+.turnacts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 2px 8px;
+  margin-top: 2px;
+  white-space: normal;
+  /* opacity (not visibility) keeps the buttons in the tab order: a keyboard
+     user tabbing to one reveals the row via :focus-within, exactly like
+     .msgcopy; pointer-events stops stray clicks on the invisible row */
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+.msg:hover > .turnacts,
+.msg:focus-within > .turnacts { opacity: 1; pointer-events: auto; }
+.msg.queued .turnacts { display: none; }
+.turnact {
+  padding: 1px 2px;
+  border: 0;
+  background: none;
+  color: var(--vscode-descriptionForeground);
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+  opacity: .7;
+}
+.turnact:hover, .turnact:focus-visible { opacity: 1; color: var(--vscode-foreground); text-decoration: underline; }
+.turnact:focus-visible { outline: 1px solid var(--vscode-focusBorder, #007fd4); outline-offset: 1px; }
+.turnact:disabled { opacity: .4; cursor: default; }
+.turnask {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--vscode-panel-border, #3c3c3c);
+  font-size: 12px;
+  white-space: normal;
+}
+.turnask .hbtn { margin: 6px 6px 0 0; }
+
+/* ---------- ux13 follow-ups ---------- */
+/* Settings: the heading and the file line kept touching the panel edges */
+.page.settings > .aghead { padding: 8px 12px 0; }
+.page.settings > .aghead .aghint { overflow-wrap: anywhere; }
+@media (max-width: 480px) {
+  .page.settings > .aghead { padding: 8px 10px 0; }
+  /* running at sidebar width: Steer + Send + Stop left ~90px to type in, so
+     the buttons take their own row under the text while a run is live */
+  .row:has(> .steer:not([hidden])) { flex-wrap: wrap; justify-content: flex-end; }
+  .row:has(> .steer:not([hidden])) > textarea { flex: 1 0 calc(100% - 48px); min-width: 0; }
+}
+/* Fork / Cut on the user bubble: readable on its accent background */
+.msg.user .turnact { color: inherit; font-size: 11px; opacity: .85; }
+.msg.user .turnact:hover, .msg.user .turnact:focus-visible { color: inherit; opacity: 1; }
+/* plan rows: one line. The plan step shortens with an ellipsis, and the 'full
+   list' fold sits on the same line until it is opened */
+.toolrow.todorow { display: flex; flex-wrap: wrap; align-items: baseline; }
+.toolrow.todorow > .tmark { flex: 0 0 auto; }
+.toolrow.todorow > .thuman { flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.toolrow.todorow > .tres { flex: 0 0 auto; margin: 0 0 0 8px; }
+.toolrow.todorow > .tres[open], .gears .toolrow.todorow > .traw { flex: 1 0 100%; margin-left: 0; }
+/* the jump pill's own strip (core.js showJump): the log stops above it */
+.logwrap.pillon > .log { margin-bottom: 28px; }
+.logwrap.pillon > .jumpbtn { bottom: 4px; }
