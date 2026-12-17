@@ -43,6 +43,12 @@ delegation just happens, every task, on its own.
 Add **unattended mode** and it keeps going while you sleep: it answers its own
 questions, retries hiccups, and you wake up to finished work and a summary.
 
+## From your phone
+
+![Three phones: a live streamed run, the worker swarm with per-worker status, and the chats drawer](phone-mockup.png)
+
+`python -m godgpt --phone` prints a token link: open it on your phone and you get the same chat, the same approvals, and the live worker strip — streamed over SSE from your own PC. No app store, no cloud, nothing leaves your network.
+
 ## Proof
 
 Every number below comes from pass/fail tests written in Python — not an AI
