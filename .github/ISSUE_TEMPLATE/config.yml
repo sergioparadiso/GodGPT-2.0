@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Bench a model on your machine
+    url: https://github.com/sergioparadiso/GodGPT-2.0#tested-models
+    about: One command reruns the whole suite - add your model's row via PR.
