@@ -75,6 +75,29 @@ Details: [methodology](docs/REFERENCE.md#benchmarks--comparison) ·
 - **Boring safety** — asks before touching things, can't leave the project
   folder, no content rules, no telemetry
 
+## Tested models
+
+Any OpenAI-compatible endpoint should work — but these are the models
+we actually ran the full suite on, with results:
+
+| model | where | result |
+|---|---|---|
+| Qwen3.8-Flash-Next | any OpenAI-compatible server | 20/20 bench tasks, 0 failed calls |
+| gemma4:12b | Ollama, local | 10/14 shared tasks — the *same weights* score 5/14 in Hermes |
+| gpt-oss:20b | Ollama, local | 9/14 shared tasks |
+| Claude opus | your Claude subscription, `--provider claude-cli` | 20/20 |
+
+Chat/instruct builds only: base-completion models (e.g. `qwen3.8:latest`)
+answer HTTP 400 and will fail fast.
+
+**This is not bug-free.** It is a fast-moving personal project, not a
+polished product: the self-test is green (286/286), but your model,
+your OS and your repo *will* find things we haven't. Crashes, bad
+repairs, a worker that won't die — [open an
+issue](https://github.com/sergioparadiso/GodGPT-2.0/issues) with the
+model and the command you ran. Bug reports are the most useful thing
+you can give us: the harness *is* the product.
+
 ## Try it
 
 **Option A — VS Code (no terminal):** download [`godgpt2-1.0.56.vsix`](https://github.com/sergioparadiso/GodGPT-2.0/releases), then in VS Code: **Ctrl+Shift+P → “Install from VSIX”** → pick the file. Open any folder, hit the GodGPT2 icon, set a model in the settings panel (Ollama, LM Studio, vLLM, or the free pool) and chat. The extension bundles the whole engine — you only need [Python 3.10+](https://python.org).
