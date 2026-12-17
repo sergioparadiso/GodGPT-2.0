@@ -78,11 +78,11 @@ Details: [methodology](docs/REFERENCE.md#benchmarks--comparison) ·
 ## Tested models
 
 Any OpenAI-compatible endpoint should work — but these are the models
-we actually ran the full suite on, with results:
+we actually ran, with results where we benched them:
 
 | model | where | result |
 |---|---|---|
-| Qwen3.8-Flash-Next | any OpenAI-compatible server | 20/20 bench tasks, 0 failed calls |
+| **Qwen3.8-Flash-Next** | any OpenAI-compatible server | **my daily driver** — the model this whole harness was built and tuned on: 20/20 bench tasks, 0 failed calls |
 | gemma4:12b | Ollama, local | 10/14 shared tasks — the *same weights* score 5/14 in Hermes |
 | gpt-oss:20b | Ollama, local | 9/14 shared tasks |
 | Claude opus | your Claude subscription, `--provider claude-cli` | 20/20 |
