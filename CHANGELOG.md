@@ -3,6 +3,18 @@
 Notable changes per release. Earlier releases are described in the GitHub
 release notes and the git history.
 
+## 1.0.59 (2026-12-18)
+
+### Fixed
+
+- **Phone worker strip matches its list.** The `/m` strip header no longer
+  shows "N running" twice (the worker-card count and the batch payload were
+  joined in one line). It now reads e.g. `3 running · 17 workers in 3 batches ·
+  ⚡ B2 1/4, B3 0/4 · 2 queued`. Hub ids restart at #1 in every task batch, so
+  rows from different batches carry a batch tag (`B2 #1 builder`), and queued
+  workers of later waves are counted in the header. A failing `/api/agents`
+  poll is logged instead of silently swallowed.
+
 ## 1.0.58 (2026-12-18)
 
 ### Added

@@ -950,7 +950,7 @@ function showDiff(path, diff) {
   return push(x);
 }
 // ---- workers: one card per worker, live or rebuilt from the worker log -------
-var workers = {}, wkById = {}, wkSeq = 0;
+var workers = {}, wkById = {}, wkSeq = 0, batchOrd = {}, batchN = 0;
 function wkKey(ag) { return String(ag.uid || ag.id); }
 function wkPar(p) { return p == null || p === '' || String(p) === 'main' ? '' : String(p); }
 // a sub-worker's manager card, resolved once while that id still names it (ids restart per batch)
@@ -989,6 +989,7 @@ function wkGet(ag) {
     raw: '', n: 0, tps: '', ctx: 0, done: false, tl: {}, nm: '#' + ag.id + ' ' + role, t0: Date.now(),
     key: key, seen: Date.now(), seq: ++wkSeq, ts: 0, par: wkPar(ag.parent), pk: '' };
   wkById[String(ag.id)] = w;
+  wkTagBatch(w);
   wkLink(w);
   dropWait();
   push(d);
@@ -997,7 +998,7 @@ function wkGet(ag) {
 }
 // ---- pinned worker strip (above the plan): workers scroll away with the chat,
 // this keeps every one of them in reach — tap a row to jump to its card
-var wsRows = {}, wsTick = 0, wsWasLive = false, wsPend = 0;
+var wsRows = {}, wsTick = 0, wsWasLive = false, wsPend = 0, wsMB = false, wsNB = 0;
 var wsUser = false, wsAuto = null, wsSum = null;   // wsUser: the user toggled the strip during this run
 function wsAgo(ms) {
   var s = Math.max(0, Math.round(ms / 1000));
@@ -1044,6 +1045,9 @@ function stripRender() {
     return { k: k, t: w.ts || w.seen || 0, seq: w.seq || 0, p: w.pk || '' };
   }));
   var live = ks.filter(function (k) { return !workers[k].done; }).length;
+  // rows from several task batches: hub ids restart per batch, so a later '#1' needs its batch tag
+  var bset = {}; ks.forEach(function (k) { if (workers[k].bk) { bset[workers[k].bk] = 1; } });
+  wsNB = Object.keys(bset).length; wsMB = wsNB > 1;
   batchPrune();   // a tick alone ages out old recaps (no batch frame needed)
   var bs = batchList(), blive = bs.filter(batchLive), bfin = bs.filter(function (d) { return d.final; });
   var keep = bfin.filter(function (d) { return Date.now() - (+d._tf || 0) < FIN_MS; });
@@ -1071,7 +1075,7 @@ function stripRender() {
     sm.appendChild(wsSum.b); sm.appendChild(wsSum.r); sm.appendChild(wsSum.bt); sm.appendChild(wsSum.bar);
   }
   wsSet(wsSum.b, live ? live + ' running' : (ks.length ? 'workers done' : 'swarm'));
-  wsSet(wsSum.r, ks.length ? ' \u00B7 ' + ks.length + ' worker' + (ks.length > 1 ? 's' : '') +
+  wsSet(wsSum.r, ks.length ? ' \u00B7 ' + ks.length + ' worker' + (ks.length > 1 ? 's' : '') + (wsMB ? ' in ' + wsNB + ' batches' : '') +
     (box.open ? '' : ' \u2014 tap to show') : '');
   batchHead(bs, blive, keep);
   order.forEach(function (it, i) {
@@ -1100,7 +1104,7 @@ function stripRender() {
       o.st = st; o.dp = dp; o.bd = bd; o.to = to;
       o.row.className = 'wsr ' + st + (dp ? ' sub' : '') + bd;
     }
-    wsSet(o.n, w.nm || ('#' + w.id));
+    wsSet(o.n, (wsMB && w.bk && batchOrd[w.bk] ? 'B' + batchOrd[w.bk] + ' ' : '') + (w.nm || ('#' + w.id)));
     wsSet(o.d, w.dn.textContent || w.lb.textContent || '');
     wsSet(o.t, w.done ? '' : wsAgo(Date.now() - (w.t0 || Date.now())));
   });
@@ -1169,12 +1173,14 @@ function batchPrune() {
 }
 function batchApply(d) {
   if (!d || d.batch == null) { return; }
-  var k = String(d.batch), old = batches[k];
+  var k = String(d.batch), old = batches[k]; if (!batchOrd[k]) { batchOrd[k] = ++batchN; }
   d._t0 = (old && old._t0) || Date.now();
   batches[k] = d;
   if (d.final) { d._tf = Date.now(); }
   (d.workers || []).forEach(function (x) {
-    if (x && String(x.status) === 'timeout') { wkMarkTo(wkById[wAgentId(x)]); }
+    var c = x && x.agent != null ? wkById[wAgentId(x)] : null;
+    batchTagOne(c, x, k);
+    if (x && String(x.status) === 'timeout') { wkMarkTo(c); }
   });
   // the final payload leaves a one-line recap in the log (once per batch)
   if (d.final && !(old && old.final)) {
@@ -1201,13 +1207,14 @@ function batchSync(list) {
   var seen = {};
   arr.forEach(function (d, i) {
     if (!d || d.batch == null) { return; }
-    var k = String(d.batch), old = batches[k];
+    var k = String(d.batch), old = batches[k]; if (!batchOrd[k]) { batchOrd[k] = ++batchN; }
     seen[k] = 1;
     if (old && old.final && !d.final) { return; }   // a stale frame cannot undo a final
     // keep the server's order, on the same clock as batchApply's Date.now()
     d._t0 = (old && old._t0 != null) ? old._t0 : Date.now() + i;
     if (d.final) { d._tf = (old && old._tf) || Date.now(); }
     batches[k] = d;
+    (d.workers || []).forEach(function (x) { batchTagOne(x && x.agent != null ? wkById[wAgentId(x)] : null, x, k); });
   });
   // a batch the server no longer reports is gone, unless its recap is still young
   Object.keys(batches).forEach(function (k) {
@@ -1220,6 +1227,24 @@ function batchSync(list) {
   stripSoon();
 }
 // workers a batch reported as failed or timed out, by agent id (strip highlight)
+// tag a new card with the live batch that reports its hub id as running (newest batch first)
+function wkTagBatch(w) {
+  if (!w || w.bk) { return; }
+  var bs = batchList().reverse();
+  for (var i = 0; i < bs.length; i++) {
+    var hit = (bs[i].workers || []).some(function (x) { return x && x.agent != null && wAgentId(x) === w.id && String(x.status) === 'running'; });
+    if (hit) { w.bk = String(bs[i].batch); return; }
+  }
+}
+// a card joins the batch whose row agrees with it (live row = live card): hub ids repeat across batches
+function batchTagOne(c, x, k) {
+  if (c && x && !c.bk && (String(x.status) === 'running') === !c.done) { c.bk = k; }
+}
+// '3/6' for one batch; 'B1 3/6, B2 0/4' when rows from several batches are listed
+function batchFrac(show, dn, tot) {
+  if (show.length < 2 && !wsMB) { return dn + '/' + tot; }
+  return show.map(function (d) { var o = batchOrd[String(d.batch)]; return (o ? 'B' + o + ' ' : '') + (+d.done || 0) + '/' + (+d.total || 0); }).join(', ');
+}
 function batchBad() {
   var bad = {};
   batchList().forEach(function (b) {
@@ -1242,17 +1267,17 @@ function batchHead(all, live, fin) {
   var show = live.length ? live : (all.length ? fin.slice(-1) : []);
   if (!show.length) { bt.style.display = 'none'; return; }
   bt.style.display = '';
-  var tot = 0, dn = 0, fl = 0, to = 0, rn = 0, elap = 0, lbl = [];
+  var tot = 0, dn = 0, fl = 0, to = 0, rn = 0, qd = 0, elap = 0, lbl = [];
   show.forEach(function (d) {
-    tot += +d.total || 0; dn += +d.done || 0; fl += +d.failed || 0; to += batchTos(d); rn += +d.running || 0;
+    tot += +d.total || 0; dn += +d.done || 0; fl += +d.failed || 0; to += batchTos(d); rn += +d.running || 0; qd += +d.queued || 0;
     elap = Math.max(elap, +d.elapsed || 0);
     if (d.label) { lbl.push(String(d.label)); }
   });
   var ft = failTxt(fl, to);
   bt.className = 'bt' + (live.length ? '' : ' fin');
   bt.title = lbl.join(' \u00B7 ');
-  bt.appendChild(document.createTextNode(' \u00B7 \u26A1 ' + dn + '/' + tot +
-    (ft ? ' \u00B7 ' + ft : '') + (live.length && rn ? ' \u00B7 ' + rn + ' running' : '') +
+  bt.appendChild(document.createTextNode(' \u00B7 \u26A1 ' + batchFrac(show, dn, tot) +
+    (ft ? ' \u00B7 ' + ft : '') + (live.length && qd ? ' \u00B7 ' + qd + ' queued' : '') +
     ' \u00B7 ' + fmtEl(elap)));
   if (!live.length || !tot) { return; }
   var f = Math.min(1, Math.max(0, (dn + fl) / tot));
@@ -1393,7 +1418,7 @@ function wkPoll() {
       }
     });
     wkTree(rows);
-  }).catch(function () { });
+  }).catch(function (e) { console.warn('worker poll', e); });
 }
 // ---- other chats: say so when a different chat of this folder is working ----
 function showOthers(rows) {
