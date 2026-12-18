@@ -20,6 +20,7 @@ import copy
 import json
 import os
 import shutil
+import statistics
 import threading
 import time
 from dataclasses import dataclass, field
@@ -379,8 +380,31 @@ def run_one(task: Task, cfg, provider=None, max_steps: int = 12) -> dict:
             "seconds": round(secs, 2), "tools": ui.tools, "fails": ui.fails,
             "workers": len(workers), "depth": max([_depth(r) for r in workers], default=0),
             "prompt_tokens": tot["prompt"], "completion_tokens": tot["completion"],
+            # harness counters: how much nudging did this task need? Read with
+            # .get so a hub that does not report them yet still runs (0)
+            "llm_calls": tot.get("reqs", 0),
+            "json_repairs": tot.get("json_repairs", 0),
+            "correction_turns": tot.get("correction_turns", 0),
+            "provider_retries": tot.get("provider_retries", 0),
+            "fallback_switches": tot.get("fallback_switches", 0),
             "timed_out": timed_out, "error": box["error"],
             "answer": out[:200]}
+
+
+def _sum(results: list, key: str) -> int:
+    """Suite total of a per-task counter; a task that did not report it is 0."""
+    return sum(int(r.get(key) or 0) for r in results)
+
+
+def _median(results: list, key: str):
+    """Median of a per-task counter over the results that report it. None when
+    nothing reported it, so an unmeasured suite never reads as a measured 0."""
+    vals = [r[key] for r in results if isinstance(r.get(key), (int, float))]
+    return statistics.median(vals) if vals else None
+
+
+def _dash(v):
+    return "n/a" if v is None else v
 
 
 def run_suite(cfg, only=None, provider=None, max_steps: int = 12,
@@ -409,6 +433,13 @@ def run_suite(cfg, only=None, provider=None, max_steps: int = 12,
             "max_depth": max([r["depth"] for r in results], default=0),
             "prompt_tokens": sum(r["prompt_tokens"] for r in results),
             "completion_tokens": sum(r["completion_tokens"] for r in results),
+            "llm_calls": _sum(results, "llm_calls"),
+            "json_repairs": _sum(results, "json_repairs"),
+            "correction_turns": _sum(results, "correction_turns"),
+            "provider_retries": _sum(results, "provider_retries"),
+            "fallback_switches": _sum(results, "fallback_switches"),
+            "median_llm_calls": _median(results, "llm_calls"),
+            "median_correction_turns": _median(results, "correction_turns"),
             "results": results}
 
 
@@ -434,7 +465,10 @@ def append_history(summary: dict, hist_path: Path) -> None:
         row = {k: summary.get(k) for k in
                ("date", "version", "model", "passed", "total", "seconds",
                 "tools", "fails", "workers", "max_depth",
-                "prompt_tokens", "completion_tokens")}
+                "prompt_tokens", "completion_tokens",
+                "llm_calls", "json_repairs", "correction_turns",
+                "provider_retries", "fallback_switches",
+                "median_llm_calls", "median_correction_turns")}
         row["suite"] = len(SUITE)      # subset runs must be readable as such later
         hist_path = Path(hist_path)
         hist_path.parent.mkdir(parents=True, exist_ok=True)
@@ -534,9 +568,15 @@ def bench_main(cfg, ui, only=None, out=None, list_only=False, compare=False,
         done.append(r)
         mark = "✔" if r["passed"] else "✖"
         extra = f"  {r['error'] or ('TIMEOUT' if r['timed_out'] else '')}".rstrip()
+        # harness counters, only when this run measured them (never a fake 0)
+        h = '' if 'llm_calls' not in r else (
+            f"  llm {r.get('llm_calls', 0)} · fix {r.get('json_repairs', 0)}"
+            f" · corr {r.get('correction_turns', 0)}"
+            f" · retry {r.get('provider_retries', 0)}"
+            f" · fb {r.get('fallback_switches', 0)}")
         print(f"  {mark} {r['id']:<14} {r['seconds']:>7.1f}s  tools={r['tools']:>3} "
               f"workers={r['workers']}  fails={r['fails']}  "
-              f"tok={r['prompt_tokens']}+{r['completion_tokens']}{extra}")
+              f"tok={r['prompt_tokens']}+{r['completion_tokens']}{h}{extra}")
 
     s = run_suite(cfg, only=only, on_result=_show)
     pct = 100.0 * s["passed"] / s["total"] if s["total"] else 0.0
@@ -547,10 +587,16 @@ def bench_main(cfg, ui, only=None, out=None, list_only=False, compare=False,
         "latest.json" if not only else "subset-latest.json")
     p = save_summary(s, Path(out) if out else default)
     append_history(s, p.parent / "history.jsonl")
+    # n/a rather than 0 when the harness never reported the counters
+    counters = ('harness counters n/a' if 'llm_calls' not in s else
+                f"harness: llm {s['llm_calls']} (med {_dash(s.get('median_llm_calls'))})"
+                f" · fix {s['json_repairs']} · corr {s['correction_turns']}"
+                f" (med {_dash(s.get('median_correction_turns'))})"
+                f" · retry {s['provider_retries']} · fb {s['fallback_switches']}")
     print(f"bench: {s['passed']}/{s['total']} passed ({pct:.0f}%) in {s['seconds']}s — "
           f"{s['tools']} tool calls, {s['workers']} workers (max depth {s['max_depth']}), "
           f"{s['fails']} failed, "
-          f"{s['prompt_tokens']}+{s['completion_tokens']} tokens")
+          f"{s['prompt_tokens']}+{s['completion_tokens']} tokens — {counters}")
     print(f"bench: results saved to {p}")
     if compare:
         # a full run diffs against its predecessor (previous.json); a subset

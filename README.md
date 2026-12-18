@@ -1,7 +1,7 @@
 # GodGPT2
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Self-test](https://img.shields.io/badge/self--test-286%2F286-brightgreen)](docs/REFERENCE.md#self-test)
+[![Self-test](https://img.shields.io/badge/self--test-290%2F290-brightgreen)](docs/REFERENCE.md#self-test)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-blue)](#try-it)
 
 **An AI coding agent that turns any model into a team.**

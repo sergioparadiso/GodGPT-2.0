@@ -766,6 +766,88 @@ def json_repair_and_extract():
 
 
 @check
+def hub_event_counters():
+    # tree-wide harness counters the bench reports per task: seeded at 0,
+    # moved only by note_event, and totals() hands out a copy
+    hub = AgentHub(FakeUI())
+    t = hub.totals()
+    for k in ("json_repairs", "correction_turns", "provider_retries",
+              "fallback_switches"):
+        assert t.get(k) == 0, (k, t)
+    hub.note_event("json_repairs")
+    hub.note_event("json_repairs", 2)
+    hub.note_event("correction_turns", 3)
+    hub.note_event("unknown_key", 1)          # unseen key starts at 0, never raises
+    hub.note_event("provider_retries", "x")   # junk ignored, like note_usage ignores it
+    t = hub.totals()
+    assert t["json_repairs"] == 3 and t["correction_turns"] == 3, t
+    assert t["unknown_key"] == 1 and t["provider_retries"] == 0, t
+    assert t["reqs"] == 0 and "prompt" in t, t     # token totals survive
+    t["json_repairs"] = 99
+    assert hub.totals()["json_repairs"] == 3, "totals() must return a copy"
+
+
+@check
+def repair_flag_on_tool_calls():
+    # repaired=True only when strict json.loads of the original failed AND a
+    # candidate made it usable — an unrepairable blob is not a repair
+    bad = llm._repair('{"a": 1,}')
+    assert bad[0] == {"a": 1} and bad[1] is True, bad
+    good = llm._repair('{"a": 1}')
+    assert good == ({"a": 1}, False), good
+    assert llm._repair("not json") == (None, False), "unrepairable is not a repair"
+    assert llm._repair('```json' + chr(10) + '{"a": 1}' + chr(10) + '```') == ({"a": 1}, False)
+    calls, errors, _ = llm.extract_tool_calls(
+        '```tool' + chr(10) + '{"name": "read_file", "arguments": {"path": "a.py",}}'
+        + chr(10) + '```')
+    assert len(calls) == 1 and not errors, (calls, errors)
+    assert calls[0]["repaired"] is True, calls
+    calls, errors, _ = llm.extract_tool_calls(
+        '```tool' + chr(10) + '{"name": "read_file", "arguments": {"path": "a.py"}}'
+        + chr(10) + '```')
+    assert len(calls) == 1 and calls[0]["repaired"] is False, calls
+    # an arguments STRING that only parsed after repair counts once
+    spec = llm._spec_ex({"name": "read_file", "arguments": '{"path": "a.py",}'})
+    assert spec[0] == "read_file" and spec[1] == {"path": "a.py"} and spec[2] is True, spec
+    spec = llm._spec_ex({"name": "read_file", "arguments": '{"path": "a.py"}'})
+    assert spec[2] is False, spec
+    # the XML-ish dialect: a {/[ parameter body repaired flags, a plain one never does
+    val, rep = llm._coerce_ex('{"a": [1, 2,]}')
+    assert val == {"a": [1, 2]} and rep is True, (val, rep)
+    assert llm._coerce_ex("foo") == ("foo", False)
+    assert llm._coerce_ex("3") == (3, False)
+
+
+@check
+def harness_counters_reach_the_hub():
+    # the agent loop's _note_event wiring: what the bench reads is hub.totals(),
+    # so a repaired prompt-mode call and an unparsable one must land there
+    class RepairProvider(FakeProvider):
+        def chat(self, msgs, tools=(), **kw):
+            self.calls += 1
+            if self.calls == 1:   # trailing comma: repaired, then executed
+                return Reply(text='```tool' + chr(10) + '{"name": "list_dir", '
+                                  '"arguments": {"path": ".",}}' + chr(10) + '```',
+                             prompt_tokens=5, completion_tokens=2)
+            if self.calls == 2:   # unparsable: costs a correction turn
+                return Reply(text='```tool' + chr(10) + '{"name": broken' + chr(10) + '```',
+                             prompt_tokens=5, completion_tokens=2)
+            return Reply(text="DONE", prompt_tokens=5, completion_tokens=2)
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        ctx.provider_override["default"] = RepairProvider()
+        a = Agent(ctx, unattended=True)
+        out = a.run("go")
+        assert out.strip() == "DONE", out
+        t = ctx.hub.totals()
+        assert t["json_repairs"] == 1, t
+        assert t["correction_turns"] == 1, t
+        assert t["reqs"] == 3 and t["prompt"] == 15, t
+        assert t["provider_retries"] == 0 and t["fallback_switches"] == 0, t
+
+
+@check
 def claude_cli_disabled():
     """claude-cli spends the user's subscription, so it is opt-in: with the
     default cfg the factory refuses (no subprocess is ever reached), and the
@@ -3201,6 +3283,72 @@ def llm_stop_while_server_silent():
         assert took < 3, f"stop took {took:.1f}s"
     finally:
         release.set()
+        srv.shutdown()
+        srv.server_close()
+
+
+@check
+def ollama_tool_parse_error_downgrades_auto():
+    """Ollama parses native tool calls itself; when the model's arguments are
+    almost-JSON it fails server-side ("invalid arguments in call to tool ...")
+    and our repair_json never sees the text. An auto provider must treat that
+    as a tool-mode failure (downgrade to text blocks, where salvage runs), both
+    as an in-stream error object and as an HTTP 500 body; an unrelated error
+    must stay a plain ProviderError and keep native mode."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    parse = ('invalid arguments in call to tool "task": invalid character \'t\' '
+             'looking for beginning of object key string')
+    mode = {"how": "stream", "err": parse}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            body = (json.dumps({"error": mode["err"]}) + "\n").encode()
+            self.send_response(500 if mode["how"] == "http" else 200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    tools = [{"type": "function", "function": {
+        "name": "task", "description": "t",
+        "parameters": {"type": "object", "properties": {}}}}]
+    msgs = [{"role": "user", "content": "hi"}]
+    try:
+        cfg = make_cfg()
+        for how in ("stream", "http"):
+            mode.update(how=how, err=parse)
+            ep = Endpoint(provider="ollama", base_url=f"http://127.0.0.1:{srv.server_port}",
+                          model="m", tool_mode="auto")
+            prov = llm.OllamaProvider(ep, cfg)
+            try:
+                prov.chat(msgs, tools=tools)
+            except llm.ToolModeUnsupported:
+                pass
+            else:
+                raise AssertionError(f"{how}: parse error did not raise ToolModeUnsupported")
+            assert prov.downgraded and not prov.native, (how, prov.native, prov.downgraded)
+        # an unrelated server error is NOT a tool-mode problem
+        mode.update(how="stream", err="model 'm' not found")
+        ep = Endpoint(provider="ollama", base_url=f"http://127.0.0.1:{srv.server_port}",
+                      model="m", tool_mode="auto")
+        prov = llm.OllamaProvider(ep, cfg)
+        try:
+            prov.chat(msgs, tools=tools)
+        except llm.ToolModeUnsupported:
+            raise AssertionError("unrelated error was classified as a tool-mode failure")
+        except llm.ProviderError:
+            pass
+        else:
+            raise AssertionError("unrelated error did not raise")
+        assert prov.native and not prov.downgraded, (prov.native, prov.downgraded)
+    finally:
         srv.shutdown()
         srv.server_close()
 

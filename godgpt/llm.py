@@ -97,6 +97,7 @@ class ToolCall:
     name: str
     args: dict
     raw: str = ""
+    repaired: bool = False   # args only became usable after repair_json
 
 
 @dataclass
@@ -316,6 +317,30 @@ def repair_json(s):
     return None
 
 
+def _clean_json(s) -> bool:
+    """True when json.loads takes the text as-is (fence removed): a clean
+    parse, which a repair counter must never count."""
+    if not s:
+        return False
+    s = s.strip()
+    m = _FENCE_RE.match(s)
+    if m:
+        s = m.group(1).strip()
+    try:
+        json.loads(s)
+    except ValueError:
+        return False
+    return True
+
+
+def _repair(s):
+    """repair_json plus the signal it cannot return: (value, repaired), where
+    repaired is True only when strict json.loads of the original failed and a
+    candidate produced a usable value. repair_json itself stays as it is."""
+    v = repair_json(s)
+    return v, v is not None and not _clean_json(s)
+
+
 # --------------------------------------------------------------------------
 # Text-mode tool-call extraction
 # --------------------------------------------------------------------------
@@ -327,39 +352,42 @@ _FN_TAG = re.compile(r"<function\s*=\s*[\"']?([\w.\-]+)[\"']?\s*>(.*?)</function
 _PARAM_TAG = re.compile(r"<parameter\s*=\s*[\"']?([\w.\-]+)[\"']?\s*>(.*?)</parameter\s*>", re.S | re.I)
 
 
-def _coerce(v: str):
+def _coerce_ex(v: str):
+    """(value, repaired) for one <parameter> body: repaired flags a {/[ value
+    that only parsed after repair_json."""
     v = v.strip()
     low = v.lower()
     if low in ("true", "false"):
-        return low == "true"
+        return low == "true", False
     if re.fullmatch(r"-?\d+", v):
-        return int(v)
+        return int(v), False
     if re.fullmatch(r"-?\d+\.\d+", v):
-        return float(v)
+        return float(v), False
     if v[:1] in "{[":
-        j = repair_json(v)
-        return v if j is None else j
-    return v
+        j, fixed = _repair(v)
+        return (v, False) if j is None else (j, fixed)
+    return v, False
 
 
-def _spec(obj):
-    """dict -> (name, args) if it looks like a tool call, else None."""
+def _spec_ex(obj):
+    """dict -> (name, args, repaired) if it looks like a tool call, else None.
+    repaired flags an arguments string strict json.loads could not read."""
     if not isinstance(obj, dict):
         return None
     name = obj.get("name") or obj.get("tool") or obj.get("tool_name") or obj.get("function")
     if not isinstance(name, str) or not name:
         return None
     args = obj.get("arguments", obj.get("args", obj.get("parameters", obj.get("input"))))
+    fixed = False
     if args is None:
         args = {}
     if isinstance(args, str):
-        fixed = repair_json(args)
-        if fixed is None:
+        args, fixed = _repair(args)
+        if args is None:
             return None
-        args = fixed
     if not isinstance(args, dict):
         args = {}
-    return name, args
+    return name, args, fixed
 
 
 _ARG_KEYS = ("arguments", "args", "parameters", "input")
@@ -415,24 +443,24 @@ def _tool_fences(text: str):
 def extract_tool_calls(text: str, known=None):
     """Returns (calls, errors, stripped_text).
 
-    calls:  [{"name","args","raw"}]
+    calls:  [{"name","args","raw","repaired"}]
     errors: raw snippets that looked like tool blocks but didn't parse
     known:  optional tool names; a ```json / bare-JSON reply is a call only if it names one
     """
     known = None if known is None else set(known)
     calls, errors, spans = [], [], []
 
-    def add(name, args, raw, whole):
-        calls.append({"name": name, "args": args, "raw": raw})
+    def add(name, args, raw, whole, repaired=False):
+        calls.append({"name": name, "args": args, "raw": raw, "repaired": repaired})
         spans.append(whole)
 
     def from_json_block(inner, whole, strict):
-        obj = repair_json(inner)
-        spec = _spec(obj)
+        obj, rep = _repair(inner)
+        spec = _spec_ex(obj)
         if spec and not strict and not _call_shaped(obj, spec[0], known):
             spec = None             # plain JSON in an answer, not a call
         if spec:
-            add(spec[0], spec[1], inner.strip(), whole)
+            add(spec[0], spec[1], inner.strip(), whole, repaired=rep or spec[2])
         elif strict:
             errors.append(inner.strip()[:300])
 
@@ -446,8 +474,11 @@ def extract_tool_calls(text: str, known=None):
         if "<function" in inner.lower():
             fm = _FN_TAG.search(inner)
             if fm:
-                args = {pm.group(1): _coerce(pm.group(2)) for pm in _PARAM_TAG.finditer(fm.group(2))}
-                add(fm.group(1), args, fm.group(2).strip(), m.group(0))
+                pars = [(pm.group(1), _coerce_ex(pm.group(2)))
+                        for pm in _PARAM_TAG.finditer(fm.group(2))]
+                add(fm.group(1), {k: val for k, (val, _r) in pars},
+                    fm.group(2).strip(), m.group(0),
+                    repaired=any(r for _k, (_v, r) in pars))
             else:
                 errors.append(inner.strip()[:300])
         else:
@@ -659,6 +690,12 @@ def wire_prompt(msgs):
 
 _TOOL_REJECT_MARKERS = ("auto-tool-choice", "auto tool choice", "tool-call-parser", "tool call parser",
                         "does not support tools", "tool_choice", "function calling")
+# the server ACCEPTED native tools but its own parser choked on the model's
+# arguments (ollama: "error parsing tool call" / "invalid arguments in call to
+# tool"). The raw text never reaches repair_json, so for an auto provider this
+# is a tool-mode failure too: downgrade to text blocks, where salvage runs.
+_TOOL_PARSE_MARKERS = ("error parsing tool call", "invalid arguments in call to tool",
+                       "failed to parse tool call")
 
 
 class Provider:
@@ -792,14 +829,20 @@ class Provider:
             rep.timing = dict(st["timings"])   # raw server figures; chat() turns them into speed_of
         for c in st["calls"]:
             name, raw, args = c["name"], c.get("raw") or "", c.get("args")
+            fixed = False
             if not isinstance(args, dict):
-                args = {} if not raw.strip() else repair_json(raw)
+                if raw.strip():
+                    args, fixed = _repair(raw)
+                else:
+                    args = {}
             if not isinstance(args, dict):
                 rep.parse_errors.append(f"{name}: unparseable arguments: {raw[:200]}")
                 continue
             if not name:
                 continue
-            rep.tool_calls.append(ToolCall(id=c.get("id") or f"c{len(rep.tool_calls)}", name=name, args=args, raw=raw))
+            rep.tool_calls.append(ToolCall(id=c.get("id") or f"c{len(rep.tool_calls)}",
+                                          name=name, args=args, raw=raw,
+                                          repaired=fixed))
         return rep
 
     def _request(self, payload, on_delta, interrupt, used_tools, on_reasoning=None,
@@ -870,7 +913,9 @@ class Provider:
                 pass
             low = body.lower()
             over = overflow_limit(body) if e.code in (400, 413, 422, 500) else None
-            if over is None and e.code in (400, 404, 422) and used_tools and any(k in low for k in _TOOL_REJECT_MARKERS):
+            if over is None and used_tools and (
+                    (e.code in (400, 404, 422) and any(k in low for k in _TOOL_REJECT_MARKERS))
+                    or any(k in low for k in _TOOL_PARSE_MARKERS)):
                 raise ToolModeUnsupported(f"server rejected native tool calling (HTTP {e.code}): {_snippet(body)}")
             hint = ""
             if e.code == 401:
@@ -1007,7 +1052,12 @@ class OllamaProvider(Provider):
 
     def _consume(self, obj, st, on_delta, on_reasoning=None):
         if obj.get("error"):
-            raise ProviderError(f"ollama: {obj['error']}")
+            err = str(obj["error"])
+            # only a native-tools request can make ollama parse tool calls, so
+            # this marker means: tools on, model's arguments unparseable
+            if any(k in err.lower() for k in _TOOL_PARSE_MARKERS):
+                raise ToolModeUnsupported(f"ollama could not parse the model's native tool call: {err}")
+            raise ProviderError(f"ollama: {err}")
         m = obj.get("message") or {}
         th = m.get("thinking") or ""
         if th:

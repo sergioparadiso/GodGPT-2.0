@@ -629,7 +629,11 @@ class AgentHub:
         self._next = 1
         self.live: dict = {}       # id -> Agent instance (Ctx.agent_index aliases this)
         # session token totals: every reply's real usage, tree-wide (workers included)
-        self._totals = {"prompt": 0, "completion": 0, "reqs": 0}
+        self._totals = {"prompt": 0, "completion": 0, "reqs": 0,
+                        # event counters the bench reports per task; workers
+                        # share the hub, so they are tree-wide
+                        "json_repairs": 0, "correction_turns": 0,
+                        "provider_retries": 0, "fallback_switches": 0}
 
     def register(self, *, role: str, label: str = "", parent=None, rid=None, agent=None,
                  job: str = "") -> dict:
@@ -700,6 +704,15 @@ class AgentHub:
                 pass
             self._totals["reqs"] += 1
             return dict(self._totals)
+
+    def note_event(self, key: str, n: int = 1) -> None:
+        """One tree-wide event count (json_repairs, correction_turns,
+        provider_retries, fallback_switches) — what the bench reports."""
+        with self._lock:
+            try:
+                self._totals[key] = int(self._totals.get(key, 0)) + int(n)
+            except (TypeError, ValueError):
+                pass
 
     def totals(self) -> dict:
         with self._lock:
@@ -1772,6 +1785,7 @@ class Agent:
                             or getattr(self.ctx.cfg, "fallback_models", None)):
                         self.ctx.ui.info("the model's reply was cut off mid-stream — asking again")
                         try:
+                            self._note_event("provider_retries")
                             reply = provider.chat(wired, tools=tools, on_delta=None,
                                                   interrupt=self.interrupt,
                                                   temperature=self.ctx.cfg.temperature)
@@ -1827,6 +1841,7 @@ class Agent:
                                 _am["model"] = self._served_by
                             self._push(_am)
                             return "[stopped by user]"
+                        self._note_event("provider_retries")
                         try:
                             reply = provider.chat(wired, tools=tools, on_delta=on_delta,
                                                   interrupt=self.interrupt,
@@ -1884,6 +1899,7 @@ class Agent:
                                                   on_reasoning=(on_reasoning if nlive else None))
                                 self.model = fb
                                 provider = cand
+                                self._note_event("fallback_switches")
                                 live_stream = shown_all = nlive
                                 self.ctx.ui.note(f"model failed — switched to fallback '{fb}'")
                                 break
@@ -1953,6 +1969,9 @@ class Agent:
             # ---- what does this reply want to run? ----
             calls = [{"id": c.id, "name": c.name, "args": c.args} for c in reply.tool_calls]
             parse_errors = list(reply.parse_errors)
+            # calls whose args only became usable after repair_json (native
+            # calls carry the flag; prompt-mode ones add below)
+            repairs = sum(1 for c in reply.tool_calls if getattr(c, "repaired", False))
             if not calls:
                 # Prompt mode parses blocks out of the text; native mode tries too —
                 # a model that writes blocks over a native connection is telling us
@@ -1977,10 +1996,14 @@ class Agent:
                     calls = [{"id": f"p{_PCALL_TAG}_{next(_PCALL_SEQ)}",
                               "name": c["name"], "args": c["args"]}
                              for c in found]
+                    repairs += sum(1 for c in found if c.get("repaired"))
 
+            if repairs:
+                self._note_event("json_repairs", repairs)   # once per reply
             if not calls:
                 if parse_errors and self._corrections < 3:
                     self._corrections += 1
+                    self._note_event("correction_turns")
                     self._push({"role": "assistant", "content": reply.text})
                     self._push({"role": "user", "content": prompt.CORRECTION_MSG})
                     self.ctx.ui.note(f"unparsable tool call, asking again ({self._corrections}/3)")
@@ -2081,6 +2104,16 @@ class Agent:
             return text
         except Exception:
             return lead or "(stopped at step limit)"
+
+    def _note_event(self, key: str, n: int = 1) -> None:
+        """Hub event counter, guarded: a ctx without a hub (unit fakes) must
+        never break the loop."""
+        hub = getattr(self.ctx, "hub", None)
+        if hub is not None:
+            try:
+                hub.note_event(key, n)
+            except Exception:
+                pass
 
     def _pause(self, seconds: float) -> bool:
         """Sleep that Stop (and, for main, Steer) cuts short. True = interrupted."""
