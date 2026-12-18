@@ -69,7 +69,8 @@ def _run_marked(agent, prompt: str) -> str:
 def _fork(ctx, spec):
     """fork_worker + the slot box of the task tool's one() that runs this
     worker: a manager finds it on its ctx and lends the slot back while its
-    own team runs (tools/task.py _lend_slot)."""
+    own team runs (tools/task.py _lend_slot). The swarm flag travels the same
+    way, so a manager's team inherits its chat's swarm mode."""
     w = ctx.fork_worker()
     box = spec.get("_slot_box")
     if box is not None:
@@ -77,7 +78,55 @@ def _fork(ctx, spec):
             w._slot_box = box
         except Exception:
             pass
+    try:
+        from .tools.task import _swarm_on
+        w.swarm = _swarm_on(ctx)
+    except Exception:
+        pass
+    # the batch's wall-clock deadline event (cfg.worker_timeout): watch it the
+    # same way the worker watches its own cancel event, so an overdue worker
+    # aborts its model stream / running command within a poll tick
+    h = spec.get("_worker_handle")
+    ev = h.get("deadline") if isinstance(h, dict) else None
+    if ev is not None:
+        try:
+            from .agent import _AnySet
+            w.interrupt = _AnySet(w.interrupt, ev)
+            w.stop_event = w.interrupt
+        except Exception:
+            pass
     return w
+
+
+def _publish(spec, agent) -> None:
+    """Hand the batch that spawned this worker the handles it needs on it (see
+    tools/task.py one()): its OWN cancel event — the same per-worker signal
+    POST /api/agent/stop uses — its hub id and its Agent instance (for the
+    partial report and the progress row)."""
+    h = spec.get("_worker_handle")
+    if not isinstance(h, dict):
+        return
+    # only the worker's OWN cancel event: the composite interrupt of a
+    # hand-built ctx also holds the tree-wide stop, and the deadline sets
+    # whatever it finds here -- that would stop every agent, not this one
+    # (the batch's "deadline" event, wired in by _fork, still reaches it)
+    try:
+        ws = getattr(agent.ctx, "worker_stop", None)
+        if ws is not None:
+            h["stop"] = ws
+    except Exception:
+        pass
+    try:
+        h["agent"] = agent
+        h["hub"] = getattr(agent, "id", None)
+    except Exception:
+        pass
+    note = h.get("on_note")
+    if callable(note):
+        try:
+            note(h, getattr(agent, "id", None))
+        except Exception:
+            pass
 
 
 def run_task(spec, ctx) -> dict:
@@ -127,6 +176,7 @@ def run_task(spec, ctx) -> dict:
                   "model": str(spec.get("model") or ""), "tools": list(allowed),
                   "max_steps": spec.get("max_steps") or 0}
     _stamp(a)
+    _publish(spec, a)
     # announce the worker the moment it exists: a worker that spends minutes in
     # its first provider call emits nothing else, and without this the chat has
     # no group for it at all (only the strip/board show it) until its first
@@ -157,6 +207,7 @@ def run_task(spec, ctx) -> dict:
                        label=(f"{role}: " if role else "") + str(spec.get("prompt") or "")[:100])
             a2.job_spec = a.job_spec
             _stamp(a2)
+            _publish(spec, a2)
             try:
                 a2.ctx.ui.info(f"#{a2.id} {role or 'worker'} retrying after a provider drop")
             except Exception:

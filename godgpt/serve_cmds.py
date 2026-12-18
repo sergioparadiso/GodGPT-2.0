@@ -139,9 +139,24 @@ def _state_payload(ctx, ui) -> dict:
             "swarm": bool(getattr(ui, "swarm_active", False)),
             "stats": ui.snapshot_stats(),
             "tools": ctx.registry.names(),
+            # swarm fan-out frames still open (ServeUI.batch_progress): a reload
+            # mid-swarm repaints the board from these instead of waiting for the
+            # next worker to finish
+            "batches": _batches_payload(ui),
             "actual_ctx": actual_ctx,
             "model_override": ov is not None,
             "profile": (ov or {}).get("profile")}
+
+
+def _batches_payload(ui) -> list:
+    """The swarm batches a chat still has in flight (ServeUI.batches); any UI
+    without the method — a CLI or test double — simply reports none."""
+    try:
+        fn = getattr(ui, "batches", None)
+        rows = fn() if callable(fn) else []
+    except Exception:
+        return []
+    return rows if isinstance(rows, list) else []
 
 
 def _roles_payload(cfg) -> dict:
@@ -496,6 +511,180 @@ def _apply_config(ctx, body) -> list:
     for target, k, v in ops:   # every check passed: apply all at once
         setattr(target, k, v)
     return touched
+
+
+def mcp_status_rows(ctx) -> list:
+    """GET /api/mcp body: every configured MCP server, disabled and not-yet-
+    started ones included (see godgpt/mcp.status). Never raises."""
+    try:
+        from . import mcp as _mcp
+        return _mcp.status(getattr(ctx, "cfg", None))
+    except Exception:
+        return []
+
+
+def mcp_restart(ctx, name: str) -> tuple:
+    """(ok, error) for POST /api/mcp/restart: close one server's process; the
+    next request spawns it with the CURRENT config (so restarting a server that
+    was never started is fine — it simply answers 'not running yet'). An unknown
+    name is the real error: the panel must see which names exist."""
+    key = str(name or "").strip()
+    try:
+        from . import mcp as _mcp
+        spec = getattr(getattr(ctx, "cfg", None), "mcp_servers", None) or {}
+        if isinstance(spec, dict) and key not in spec:
+            known = ", ".join(sorted(str(n) for n in spec)) or "(none configured)"
+            return False, f"no MCP server {key!r} — configured: {known}"
+        return _mcp.restart_server(key)
+    except Exception as e:                        # never 500 a settings panel
+        return False, f"{type(e).__name__}: {e}"
+
+
+def mcp_refresh_note(ctx) -> str:
+    """The one-shot note _apply_config left after a save that touched
+    mcp_servers (dropped / invalid entries); "" when everything was kept.
+    Consumes it, so a later GET /api/config does not repeat it."""
+    note = str(getattr(ctx, "_mcp_note", "") or "")
+    try:
+        ctx._mcp_note = ""                        # type: ignore[attr-defined]
+    except Exception:
+        pass
+    return note
+
+
+def _agent_tools_sync(agent, added: list, dropped: list) -> None:
+    """Reflect a registry refresh in an ALREADY BUILT agent: promote the new
+    tools into its kit, pull the dropped ones out, rebuild the system prompt.
+    Best effort — a mismatch just means the tools land on the agent's next
+    rebuild, which is what happened before this existed."""
+    if agent is None:
+        return
+    try:
+        reg = getattr(agent.ctx, "registry", None)
+        if added and reg is not None:
+            agent._promote([reg.tools[n] for n in added if n in getattr(reg, "tools", {})])
+        if dropped:
+            gone = set(dropped)
+            agent.tools = [t for t in agent.tools if t.name not in gone]
+            agent.schemas = [s for s in agent.schemas
+                             if s.get("function", {}).get("name") not in gone]
+            if isinstance(getattr(agent, "_lazy", None), dict):
+                for n in gone:
+                    agent._lazy.pop(n, None)
+        if added or dropped:
+            from . import prompt as _prompt
+            agent.system = _prompt.build_system(
+                agent.ctx, agent.tools, worker=bool(getattr(agent, "worker", False)),
+                extra=getattr(agent, "_extra_system", "") or "",
+                lazy=getattr(agent, "_lazy", None))
+    except Exception:
+        pass
+
+
+_MCP_REBUILD_LOCK = __import__("threading").Lock()   # one registry rebuild at a time
+_MCP_REBUILD_GRACE = 3.0     # s a request waits for the rebuild before answering
+
+
+def refresh_mcp_live(ctx, chats: dict, chats_lock=None, broadcast: bool = True,
+                     rebuild: bool = True) -> list:
+    """mcp_servers changed (config save, /mcp restart): rebuild EVERY live
+    chat's registry — new servers' tools in, removed/disabled servers' tools
+    out — sync each chat's built agent, then broadcast the new "mcp" frame and
+    return the status rows. Status is read LAST: building a registry spawns the
+    servers, so only now do the rows say what is running. One broken chat never
+    stops the others.
+
+    rebuild=False is the STATUS-ONLY path (a server reported a failure): no
+    registry work at all, because listing tools would spawn the very server
+    that just failed and fire this hook again — an endless loop."""
+    from .tools import extend_registry
+    from .tools.mcp import drop_server_tools
+
+    def _items():
+        if chats_lock is not None:
+            with chats_lock:
+                return list((chats or {}).values())
+        return list((chats or {}).values())
+
+    import threading
+
+    def _rebuild():
+        for c in _items():
+            try:
+                cctx = c.get("ctx")
+                if cctx is None:
+                    continue
+                cfg = getattr(cctx, "cfg", None) or getattr(ctx, "cfg", None)
+                reg = getattr(cctx, "registry", None)
+                if reg is not None:
+                    dropped = drop_server_tools(reg, cfg)
+                    added = extend_registry(reg, cfg) or []
+                    _agent_tools_sync(c.get("state", {}).get("agent"), added, dropped)
+            except Exception:
+                continue
+
+    def _send(rows):
+        for c in _items():
+            try:
+                cui = c.get("ui")
+                if cui is None:
+                    continue
+                cui.mcp_status(rows)
+                cui._broadcast("mcp", {"servers": [dict(r) for r in rows]})
+            except Exception:
+                continue
+
+    if rebuild:
+        # spawn + tools/list may take 30 s per server: the request thread
+        # (POST /api/config, /api/mcp/restart) waits a short grace at most.
+        # A slow rebuild finishes on its own thread and broadcasts the 'mcp'
+        # frame itself, so the panel still turns green when it is ready.
+        done = threading.Event()
+        late = {"on": False}
+
+        def _bg():
+            try:
+                with _MCP_REBUILD_LOCK:
+                    _rebuild()
+            except Exception:
+                pass
+            finally:
+                done.set()
+                if late["on"] and broadcast:
+                    try:
+                        _send(mcp_status_rows(ctx))
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_bg, name="godgpt-mcp-rebuild", daemon=True).start()
+        if not done.wait(_MCP_REBUILD_GRACE):
+            late["on"] = True
+    rows = mcp_status_rows(ctx)
+    if broadcast:
+        _send(rows)
+    return rows
+
+
+def mcp_text_status(ctx) -> str:
+    """/mcp as plain text: one line per configured server."""
+    rows = mcp_status_rows(ctx)
+    if not rows:
+        return ('no MCP servers configured — add them under "mcp_servers" in '
+                "godgpt.json, then /mcp again")
+    lines = []
+    for r in rows:
+        state = "running" if r.get("running") else ("disabled" if not r.get("enabled")
+                                                    else "stopped")
+        bit = (f"pid {r.get('pid')}, {r.get('tools')} tools, "
+               f"{r.get('calls')} calls, {r.get('failures')} failed"
+               if r.get("running") else f"{r.get('tools')} tools cached")
+        lines.append(f"- {r.get('name')}: {state} ({bit})")
+        if r.get("last_error"):
+            lines.append(f"    last error: {str(r['last_error'])[:300]}")
+        elif r.get("stderr_tail"):
+            lines.append("    stderr: " + str(r["stderr_tail"]).splitlines()[-1][:300])
+    lines.append("restart one: /mcp restart <name>")
+    return "\n".join(lines)
 
 
 def _quarantine_corrupt(path: str) -> str:
@@ -3012,13 +3201,17 @@ def chat_sidecar(session_file):
 
 def load_chat_swarm(ctx, cid="") -> bool:
     """The chat's persisted swarm choice (sidecar; cid is informational —
-    session_path(ctx) already routes per chat via ctx.session_name)."""
+    session_path(ctx) already routes per chat via ctx.session_name). A sidecar
+    that says nothing (no file, no key) falls back to the project default
+    cfg.swarm, so "swarm on for this whole project" is one config key."""
     from .agent import session_path
     try:
         d = json.loads(chat_sidecar(session_path(ctx)).read_text(encoding="utf-8"))
-        return bool(isinstance(d, dict) and d.get("swarm"))
     except (OSError, ValueError):
-        return False
+        d = None
+    if isinstance(d, dict) and "swarm" in d:
+        return bool(d.get("swarm"))
+    return bool(getattr(getattr(ctx, "cfg", None), "swarm", False))
 
 
 def save_chat_swarm(ctx, cid="", on=False) -> None:
@@ -3501,6 +3694,22 @@ def _slash_command(ctx, state, text: str):
         if extra:
             lines.append("problems: " + "; ".join(extra))
         return "\n".join(lines), None
+    if cmd == "mcp":
+        arg = rest.strip()
+        if arg.lower().startswith("restart "):
+            name = arg[len("restart "):].strip()
+            if not name:
+                return "usage: /mcp restart <name>", None
+            ok, err = mcp_restart(ctx, name)
+            rows = refresh_mcp_live(ctx, getattr(ctx, "chats_ref", None) or {},
+                                    getattr(ctx, "chats_lock", None))
+            head = (f"MCP server {name} restarted "
+                    f"({sum(1 for r in rows if r.get('name') == name and r.get('running'))} "
+                    "running now)" if ok else f"ERROR: {err}")
+            return head + "\n" + mcp_text_status(ctx), None
+        if arg:
+            return "usage: /mcp · /mcp restart <name>", None
+        return mcp_text_status(ctx), None
     if cmd == "tools":
         rows = []
         for t in sorted(ctx.registry.tools.values(), key=lambda t: t.name):

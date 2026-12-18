@@ -68,19 +68,69 @@
     if (step.length > 70) { step = step.slice(0, 70) + '…'; }
     return 'plan ' + (at + 1) + '/' + list.length + ' → ' + step;
   }
-  // open = the call has not ended (or failed): 'run x' instead of 'ran x'
-  function friendlyLine(name, args, open) {
+  // ---------- MCP tool calls: mcp_<server>__<tool> (serve.py mcp registry) ----------
+  // Focus mode reads an external call as '🔌 [filesystem] read file src/a.js':
+  // a plug, the server as a badge, the tool name humanized, the best argument.
+  // Gears mode keeps showing the raw name + args (.traw), like every other tool.
+  var MCP_RE = /^mcp_(.+?)__(.+)$/;
+  function mcpParts(name) {
+    var m = MCP_RE.exec(String(name || ''));
+    return m ? { server: m[1], tool: m[2] } : null;
+  }
+  function humanTool(t) {
+    return String(t || '').replace(/[_\-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+  // no pick-list arg: the first short string argument is the next best thing to
+  // show (a blob-like value — a prompt, a file body — is skipped, not truncated)
+  function firstStrArg(args) {
+    var keys = Object.keys(args);
+    for (var i = 0; i < keys.length; i++) {
+      var v = args[keys[i]];
+      if (typeof v === 'string' && v.trim() && v.length <= 120) { return v.split('\n')[0]; }
+    }
+    return '';
+  }
+  // the object of a row: the pick-list arg, else the first short string arg
+  function friendlyWhat(args) {
     args = args || {};
-    if (String(name) === 'todo') { return '🗒 ' + todoLine(todoItems(args, '')); }
-    var f = FRIENDLY[name] || ['⚙', name];
     var what = args.path || args.pattern || args.query || args.glob || args.url ||
                (args.message ? '"' + String(args.message).split('\n')[0] + '"' : '') ||
                (args.command ? String(args.command).split(/\s+/).slice(0, 3).join(' ') : '') ||
                (Array.isArray(args.tasks) ? args.tasks.length + ' task(s)' :
                 (args.tasks ? 'tasks' : '')) || '';
+    if (!what) { what = firstStrArg(args); }   // MCP + unknown tools
     what = String(what).replace(/\s+/g, ' ');
     if (what.length > 60) { what = what.slice(0, 60) + '…'; }
+    return what;
+  }
+  // open = the call has not ended (or failed): 'run x' instead of 'ran x'
+  function friendlyLine(name, args, open) {
+    args = args || {};
+    if (String(name) === 'todo') { return '🗒 ' + todoLine(todoItems(args, '')); }
+    var mp = mcpParts(name);
+    if (mp) {
+      var mw = friendlyWhat(args);
+      return '🔌 ' + mp.server + ' ' + humanTool(mp.tool) + (mw ? ' ' + mw : '');
+    }
+    var f = FRIENDLY[name] || ['⚙', name];
+    var what = friendlyWhat(args);
     return f[0] + ' ' + ((open && FRIENDLY_NOW[name]) || f[1]) + (what ? ' ' + what : '');
+  }
+  // the focus line as DOM: an MCP row's server rides in a span.mcpbadge chip,
+  // everything else is the plain text of friendlyLine(). Live rows and the
+  // history replay both come through here, so a reload says the same thing.
+  function paintHuman(node, name, args, open) {
+    if (!node) { return node; }
+    clear(node);
+    var mp = mcpParts(name);
+    if (!mp) { node.textContent = friendlyLine(name, args, open); return node; }
+    node.appendChild(document.createTextNode('🔌 '));
+    var b = el('span', 'mcpbadge', String(mp.server));
+    b.title = 'MCP server "' + mp.server + '" — external tool server; Gears shows the raw call';
+    node.appendChild(b);
+    var mw = friendlyWhat(args);
+    node.appendChild(document.createTextNode(' ' + humanTool(mp.tool) + (mw ? ' ' + mw : '')));
+    return node;
   }
   var INTERNAL_RE = /^(run:|task:|self-review|stop requested|session restored|new session started|serving on|chat replayed|connected to|diff: )/;
   function setGears(on) {
@@ -157,7 +207,7 @@
     var rowEl = el('div', 'toolrow running' + (String(name) === 'todo' ? ' todorow' : ''));
     var mark = el('span', 'tmark', '⚙');
     rowEl.appendChild(mark);
-    rowEl.appendChild(el('span', 'thuman', friendlyLine(name, args, true)));   // past tense: toolOutcome
+    rowEl.appendChild(paintHuman(el('span', 'thuman'), name, args, true));   // past tense: toolOutcome
     var raw = el('span', 'traw');
     raw.appendChild(el('span', 'tname', String(name || '?')));
     raw.appendChild(el('span', 'targs', compactArgs(args)));
@@ -315,7 +365,8 @@
     var todo = ok && name === 'todo';
     if (ok && th) {
       // todo: the plan line once, here; the '1. [x] …' list is in the expander
-      th.textContent = todo ? '🗒 ' + todoLine(todoItems(args, text)) : friendlyLine(name, args);
+      if (todo) { th.textContent = '🗒 ' + todoLine(todoItems(args, text)); }
+      else { paintHuman(th, name, args, false); }   // MCP rows keep their badge
     }
     var det = el('details', 'tres');
     det.appendChild(el('summary', undefined, todo ? 'full list' :
@@ -333,8 +384,14 @@
     // parallel calls of one tool no longer close in LIFO order
     var eid = (extra && extra.id !== undefined && extra.id !== null && extra.id !== '') ? String(extra.id) : null;
     if (eid) {
+      // same id AND same agent first: two parallel workers may both emit
+      // 'call_0'; id alone only when this end carries no agent stamp (the
+      // task tool's own end arrives unstamped while its start was stamped)
       for (var j = arr.length - 1; j >= 0; j--) {
         if (!arr[j].done && arr[j].id === eid && (arr[j].ak || null) === ak) { entry = arr.splice(j, 1)[0]; break; }
+      }
+      for (var j2 = arr.length - 1; !entry && !ak && j2 >= 0; j2--) {
+        if (!arr[j2].done && arr[j2].id === eid) { entry = arr.splice(j2, 1)[0]; break; }
       }
     }
     // no id (old server, replayed row) or no match: newest open row of this agent
@@ -346,7 +403,7 @@
       // synthesize the row AND apply the outcome to it — returning here left
       // the row ticking in state.openTools, so the next real tool_end of this
       // name closed the synthetic row and the real one went stale
-      entry = toolStart(name, { note: 'result without a start event' }, undefined, ag);
+      entry = toolStart(name, { note: 'reconnected' }, undefined, ag);
       if (!entry) { return; }
       // it is this call's row: take it out of the open list like a matched one
       // (toolStart may have created the array, so re-read it)

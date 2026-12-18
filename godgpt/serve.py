@@ -95,6 +95,15 @@ def _image_part_from_client(m: dict) -> dict | None:
 # page (or a blocked agent) waits for. Everything else is progress.
 _CRITICAL = frozenset(("done", "error", "agent_final", "approval_req", "ask_req",
                        "approval_closed", "ask_closed"))
+# chat-wide STATUS frames: never stamped with the worker that emitted them (a
+# batch frame describes the whole batch, an mcp frame the whole server). NOT
+# critical: a chatty fan-out must never evict done / approval_req from a slow
+# client's queue. An evicted status frame only sets the gap flag, and the
+# resync repaints from /api/state (batches) and /api/mcp.
+_STATUS_EVENTS = frozenset(("mcp", "batch"))
+_BATCH_MIN_GAP = 0.5        # s between two non-final frames of one batch
+_BATCH_TTL = 3600.0         # s a retained non-final frame survives without news
+_BATCH_INIT = threading.Lock()
 # events kept per chat for SSE replay: a tab that reconnects (tab switch, phone
 # waking up, flaky Wi-Fi) gets what it missed instead of a silent gap
 EVENT_RING = 2000
@@ -203,6 +212,7 @@ from .serve_cmds import (
     read_workers_log,
     history_workers,
     _slash_command,
+    mcp_status_rows, mcp_restart, mcp_refresh_note, refresh_mcp_live,
     _CFG_LOCK,
     _PROVIDERS,
     _TOOL_MODES,
@@ -306,6 +316,12 @@ class ServeUI:
         self._wlog = None
         self._wseq = 0
         self._wtext: dict = {}
+        # latest swarm-batch frame per batch id (tools/task.py -> batch_progress):
+        # /api/state replays the non-final ones so a reload mid-swarm repaints
+        # the board instead of showing nothing until the next worker finishes
+        self._batches: dict = {}
+        # the last MCP status frame this chat saw (GET /api/mcp, restart, save)
+        self._mcp_frame: list = []
 
     def board_add(self, kind: str, text: str, agent: str = "", status: str = "",
                 link=None):
@@ -540,7 +556,8 @@ class ServeUI:
         # worker identity (ui_stamp.StampUI): every event a forked worker emits
         # through this shared UI says whose it is; main's stay unstamped
         ag = _stamp_agent()
-        if ag is not None and isinstance(payload, dict) and name not in _UNSTAMPED:
+        if ag is not None and isinstance(payload, dict) \
+                and name not in _UNSTAMPED and name not in _STATUS_EVENTS:
             payload.setdefault("agent", dict(ag))
             self._wlog_note(name, payload, ag)
         # under the lock: ids reach every queue in order (worker threads
@@ -589,6 +606,112 @@ class ServeUI:
         if isinstance(p, dict):
             self._broadcast("prompt_progress", {k: int(p.get(k) or 0) for k in
                                                 ("total", "cache", "processed", "time_ms")})
+
+    def batch_progress(self, payload) -> None:
+        """Swarm fan-out progress (tools/task.py calls this on the chat's UI):
+        broadcast one 'batch' frame and keep the latest per batch id so
+        /api/state can repaint the board after a reload. A final frame is
+        broadcast, then dropped from the retained set. Never raises: a UI that
+        cannot take a progress frame must never break the fan-out.
+        payload = {batch, owner, label, total, done, failed, running, queued,
+                   elapsed, final, workers:[{i,label,status,agent}]}; a worker
+                   status may also be "timeout"."""
+        try:
+            if not isinstance(payload, dict):
+                return
+            bid = str(payload.get("batch") or "")
+            if not bid:
+                return
+            frame = dict(payload)
+            frame["done"] = int(frame.get("done") or 0)
+            frame["total"] = int(frame.get("total") or 0)
+            workers = []
+            for w in (frame.get("workers") or [])[:64]:
+                if isinstance(w, dict):
+                    workers.append({"i": w.get("i"),
+                                    "label": str(w.get("label") or "")[:120],
+                                    "status": str(w.get("status") or "")[:16],
+                                    "agent": w.get("agent")})
+            frame["workers"] = workers
+            st = self._bstate()
+            now = time.monotonic()
+            with st["lock"]:                  # orders one batch's frames, final last
+                with self._lock:
+                    if frame.get("final"):
+                        self._batches.pop(bid, None)
+                    else:
+                        self._batches[bid] = frame
+                    self._prune_batches(st, now)
+                if frame.get("final"):
+                    st["due"].pop(bid, None)
+                    st["sent"].pop(bid, None)
+                    st["seen"].pop(bid, None)
+                    self._broadcast("batch", frame)
+                    return
+                st["seen"][bid] = now
+                wait = _BATCH_MIN_GAP - (now - st["sent"].get(bid, 0.0))
+                if wait <= 0:
+                    st["sent"][bid] = now
+                    st["due"].pop(bid, None)
+                    self._broadcast("batch", frame)
+                elif not st["due"].get(bid):
+                    # throttled: one trailing flush sends the LATEST frame
+                    st["due"][bid] = True
+                    t = threading.Timer(wait, self._batch_flush, (bid,))
+                    t.daemon = True
+                    t.start()
+        except Exception:
+            pass
+
+    def _bstate(self) -> dict:
+        st = self.__dict__.get("_bst")
+        if st is None:
+            with _BATCH_INIT:
+                st = self.__dict__.get("_bst")
+                if st is None:
+                    st = {"lock": threading.Lock(), "sent": {}, "due": {}, "seen": {}}
+                    self._bst = st
+        return st
+
+    def _batch_flush(self, bid) -> None:
+        """Trailing send of a throttled batch: its latest retained frame,
+        unless the final frame already went out (that pops 'due')."""
+        try:
+            st = self._bstate()
+            with st["lock"]:
+                if not st["due"].pop(bid, None):
+                    return
+                with self._lock:
+                    frame = self._batches.get(bid)
+                if frame is None:
+                    return
+                st["sent"][bid] = time.monotonic()
+                self._broadcast("batch", frame)
+        except Exception:
+            pass
+
+    def _prune_batches(self, st, now) -> None:
+        """Caller holds self._lock. A batch whose engine died before its final
+        frame must not replay as live forever, nor grow the dict."""
+        for bid in [b for b in list(self._batches)
+                    if now - st["seen"].get(b, now) > _BATCH_TTL]:
+            self._batches.pop(bid, None)
+            st["seen"].pop(bid, None)
+            st["sent"].pop(bid, None)
+
+    def batches(self) -> list:
+        """The swarm batches still in flight (their latest non-final frame)."""
+        st = self._bstate()
+        with self._lock:
+            self._prune_batches(st, time.monotonic())
+            return list(self._batches.values())
+
+    def mcp_status(self, servers=None) -> list:
+        """Remember the latest MCP status frame so a reload has it without
+        re-reading the config; returns what is retained."""
+        if servers is not None:
+            self._mcp_frame = [dict(r) for r in servers if isinstance(r, dict)]
+        return self._mcp_frame
 
     def tool_start(self, call):
         with self._lock:
@@ -1094,11 +1217,58 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
     note_recent_folder(ctx.root)
     chats: dict = {}
     chats_lock = threading.Lock()   # guards the registry; held only for dict work
+    # serve_cmds' /mcp restart has no closure over these; hand it a reference
+    ctx.chats_ref = chats
+    ctx.chats_lock = chats_lock
     # One process, one restart: the reason is shared so a restart can wait for
     # EVERY chat to go idle instead of cutting a side chat mid-step.
     restart_state = {"reason": None}
 
     exit_lock = threading.Lock()
+
+    _mcp_busy = threading.local()
+    _mcp_deb = {"lock": threading.Lock(), "t": 0.0, "due": False}
+
+    def _mcp_failed(_name):
+        # godgpt/mcp.py calls this when a server dies / times out: re-read the
+        # status and tell every chat (the Settings panel greys the row out).
+        # STATUS ONLY (rebuild=False) and never re-entered: rebuilding a
+        # registry lists tools, which spawns the server that just failed and
+        # would fire this very hook again — an endless loop.
+        if getattr(_mcp_busy, "on", False):
+            return
+        # collapse a burst (one failing server times out every queued call):
+        # at most one status refresh per second, the last one trailing
+        now = time.monotonic()
+        with _mcp_deb["lock"]:
+            wait = 1.0 - (now - _mcp_deb["t"])
+            if wait > 0:
+                if not _mcp_deb["due"]:
+                    _mcp_deb["due"] = True
+                    t = threading.Timer(wait, _mcp_trailing)
+                    t.daemon = True
+                    t.start()
+                return
+            _mcp_deb["t"] = now
+        _mcp_busy.on = True
+        try:
+            refresh_mcp_live(ctx, chats, chats_lock, rebuild=False)
+        except Exception:
+            pass
+        finally:
+            _mcp_busy.on = False
+
+    def _mcp_trailing():
+        with _mcp_deb["lock"]:
+            _mcp_deb["due"] = False
+            _mcp_deb["t"] = 0.0
+        _mcp_failed(None)
+
+    try:
+        from . import mcp as _mcp
+        _mcp.on_failure(_mcp_failed, key="serve")
+    except Exception:
+        pass
 
     def _running_elsewhere(me_ui=None) -> list:
         """Chats still mid-run (or between the run's end and its inbox
@@ -2157,6 +2327,11 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                 self._send(200, {"ok": True, "chats": chat_list()})
             elif path == "/api/config":
                 self._send(200, _config_payload(ctx, ui))
+            elif path == "/api/mcp":
+                # every configured server, disabled / not-yet-started included
+                rows = mcp_status_rows(ctx)
+                ui.mcp_status(rows)
+                self._send(200, {"ok": True, "servers": rows})
             elif path == "/api/stats":
                 # session-scoped like its neighbours: a side tab must see its
                 # own token/tool totals, not main's
@@ -2392,6 +2567,19 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                 # fresh subscriber: replay the retained checklist (same
                 # (name, payload) shape as _broadcast)
                 q.put_nowait(("plan", {"items": todo, "worker": False}))
+            # ... and the retained status frames: a tab opened mid-swarm sees the
+            # batches still running, and the MCP panel has its rows at once
+            for _frame in ui.batches():
+                try:
+                    q.put_nowait(("batch", _frame))
+                except queue.Full:
+                    pass
+            _rows = ui.mcp_status()
+            if _rows:
+                try:
+                    q.put_nowait(("mcp", {"servers": list(_rows)}))
+                except queue.Full:
+                    pass
             # replay any still-open approval/ask cards: a reload, a tab
             # switch or a second window must be able to answer them (the
             # agent is blocked waiting on exactly these ids)
@@ -2948,6 +3136,15 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                     except OSError:
                         pass
                     self._send(200, {"ok": True, "swarm": on})
+            elif path == "/api/mcp/restart":
+                # one server by name; every chat's registry is rebuilt so the
+                # tools of a server that came back are offered again
+                name = str(body.get("name") or "")
+                ok, err = mcp_restart(ctx, name)
+                rows = refresh_mcp_live(ctx, chats, chats_lock)
+                ui.mcp_status(rows)
+                self._send(200, {"ok": ok, "servers": rows,
+                                 **({"error": err} if err else {})})
             elif path == "/api/chat/close":
                 cid = str(body.get("id") or "").strip()
                 # All the logic lives in module-level close_chat() so the
@@ -3203,8 +3400,20 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                                     f"live settings changed ({', '.join(touched)}) but were NOT "
                                     f"saved: {e}" if touched else f"could not save config: {e}")
                             clear_provider_caches()   # re-layering may move the endpoint
+                        _mnote = ""
+                        if "mcp_servers" in touched:
+                            # MCP servers changed: every live chat's registry
+                            # gains the new tools and loses the removed ones,
+                            # every open page hears about it, and the response
+                            # carries the drop note (invalid entries). Read the
+                            # note BEFORE _config_payload, which consumes it.
+                            _mnote = mcp_refresh_note(ctx)
+                            refresh_mcp_live(ctx, chats, chats_lock)
+                            ui.mcp_status(mcp_status_rows(ctx))
                         out = _config_payload(ctx, ui)
                         out.update(info)
+                        if "mcp_servers" in touched:
+                            out["note"] = _mnote
                 except (ValueError, OverflowError) as e:
                     # OverflowError: JSON Infinity/NaN passes through json.loads
                     # and dies inside int(num(...))

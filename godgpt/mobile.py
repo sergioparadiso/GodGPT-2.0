@@ -196,6 +196,43 @@ letter-spacing:.06em;margin:6px 0 2px}
 color:var(--fg);background:var(--code);border-radius:6px;padding:6px 8px}
 .tool.diff .bd pre{white-space:pre;overflow-x:auto}
 .tool .bd pre .a{color:var(--ok)}.tool .bd pre .d{color:var(--bad)}.tool .bd pre .hh{color:var(--warn)}
+/* friendly tool rows: emoji + verb + object. The raw name and args never go
+ away — they live in the row's body, and the gears button puts them back inline */
+.tool .fh{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+font-family:ui-sans-serif,system-ui,sans-serif}
+.tool .fh .sv{display:inline-block;background:var(--pill);border:1px solid var(--line);border-radius:999px;
+padding:0 7px;margin:0 4px 0 2px;font-size:11px;color:var(--fg);max-width:9em;overflow:hidden;
+text-overflow:ellipsis;white-space:nowrap;vertical-align:1px}
+.tool .nm,.tool .ar{display:none}
+body.gears .tool .fh{display:none}
+body.gears .tool .nm,body.gears .tool .ar{display:block}
+.tool .bd .traw{font:12px/1.45 ui-monospace,"Cascadia Code",Consolas,monospace;color:var(--muted);
+margin:4px 0 0;overflow-wrap:anywhere}
+#gears{width:34px;height:34px;border-radius:50%;border:1px solid var(--line);background:var(--card);
+color:var(--muted);font-size:16px;line-height:1;flex:none;opacity:.55}
+#gears.on{opacity:1;color:var(--warn);border-color:var(--warn)}
+#wstrip summary .bt{color:var(--muted)}
+#wstrip summary .bt b{color:var(--fg);font-weight:600}
+#wstrip summary .bt.fin{opacity:.7}
+#wstrip summary .bbar{display:none;width:52px;height:3px;margin-left:8px;border-radius:2px;
+background:var(--line);overflow:hidden;vertical-align:middle}
+#wstrip summary .bbar u{display:block;height:100%;width:0;background:var(--ok);transition:width .4s}
+.wsr.bad{background:rgba(248,113,113,.13)}
+.wsr.bad .i,.wsr.bad .n{color:var(--bad)}
+.wk.to .wst{color:var(--warn)}
+/* settings: MCP servers */
+.mrow{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px;padding:9px 4px;border-bottom:1px solid var(--line)}
+.mdot{flex:none;width:9px;height:9px;border-radius:50%;background:var(--muted);opacity:.5;margin-top:7px}
+.mdot.on{background:var(--ok);opacity:1}
+.mdot.bad{background:var(--bad);opacity:1}
+.mrow .mn{flex:1;min-width:0;font-size:14.5px;font-weight:600;overflow-wrap:anywhere}
+.mrow .mn small{display:block;font-weight:400;font-size:12px;color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere}
+.mrow .mn small.e{color:var(--bad)}
+.mrow .mb{flex:none;font-size:13px;padding:6px 12px;min-height:32px}
+.mrow details{width:100%;margin-top:2px}
+.mrow summary{font-size:12px;color:var(--muted);cursor:pointer}
+.mrow pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:26vh;overflow:auto;font-size:11.5px;
+background:var(--code);border-radius:6px;padding:6px 8px;margin:4px 0 0}
 .spin{display:inline-block;width:11px;height:11px;border:2px solid var(--muted);border-top-color:transparent;
 border-radius:50%;animation:sp .8s linear infinite;vertical-align:-1px}
 @keyframes sp{to{transform:rotate(360deg)}}
@@ -367,6 +404,7 @@ width:38px;height:38px}
   <button class="round" id="menu" aria-label="menu"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 8h16M4 15h10"/></svg></button>
   <div id="title"><div id="folder">GodGPT</div><div id="sub">connecting…</div></div>
   <div id="dotwrap"><span id="dot" title="status"></span></div>
+  <button id="gears" type="button" aria-pressed="false"></button>
 </header>
 <div id="ctxbar" title="context"><i></i></div>
 <button id="others" type="button"></button>
@@ -684,17 +722,126 @@ function argSummary(name, a) {
   for (var x in a) { if (typeof a[x] === 'string') { return short(a[x], 90); } }
   return '';
 }
+// ---- friendly tool rows: the same emoji + verbs as the VS Code webview
+// (vscode-extension/webview/chat.js FRIENDLY / friendlyLine), so the phone and
+// the desktop read the same. The raw name and the arguments are never lost:
+// they move into the row's body and the gears toggle shows them inline again.
+var FRIENDLY = {
+  read_file: ['\uD83D\uDC41', 'read'], search_text: ['\uD83D\uDD0E', 'searched'], glob_files: ['\uD83D\uDD0E', 'found files'],
+  grep_code: ['\uD83D\uDD0E', 'searched'], grep_files: ['\uD83D\uDD0E', 'found files'],
+  list_dir: ['\uD83D\uDCC1', 'listed'], run_command: ['\u25B6', 'ran'], write_file: ['\u270F\uFE0F', 'wrote'],
+  edit_file: ['\u270F\uFE0F', 'edited'], todo: ['\uD83D\uDDD2\uFE0F', 'updated the plan'], task: ['\uD83E\uDD16', 'delegated'],
+  remember: ['\uD83E\uDDE7', 'remembered'], recall: ['\uD83E\uDDE0', 'checked memory'],
+  rag_search: ['\uD83D\uDCDA', 'searched the knowledge base'], read_image: ['\uD83D\uDDBC\uFE0F', 'looked at'],
+  media: ['\uD83D\uDDBC\uFE0F', 'generated media'],
+  git_status: ['\uD83C\uDF3F', 'checked git status'], git_diff: ['\uD83C\uDF3F', 'diffed'],
+  git_log: ['\uD83C\uDF3F', 'read git history'], git_commit: ['\uD83C\uDF3F', 'committed'],
+  git_push: ['\uD83C\uDF3F', 'pushed'], web_fetch: ['\uD83C\uDF10', 'fetched'], web_search: ['\uD83C\uDF10', 'searched the web']
+};
+// the verb until the call has ended well: a command still waiting for approval
+// must not read as 'ran ...'
+var FRIENDLY_NOW = {
+  read_file: 'read', search_text: 'search', glob_files: 'find files', grep_code: 'search',
+  grep_files: 'find files', list_dir: 'list', run_command: 'run', write_file: 'write',
+  edit_file: 'edit', task: 'delegate', remember: 'remember', recall: 'check memory',
+  rag_search: 'search the knowledge base', read_image: 'look at', media: 'generate media',
+  git_status: 'check git status', git_diff: 'diff', git_log: 'read git history',
+  git_commit: 'commit', git_push: 'push', web_fetch: 'fetch', web_search: 'search the web'
+};
+// MCP tools arrive as mcp_<server>__<tool>: too long to read on a phone
+var MCP_RE = /^mcp_(.+?)__(.+)$/;
+function mcpOf(name) {
+  var m = MCP_RE.exec(String(name || ''));
+  return m ? { raw: m[0], sv: m[1], tool: m[2] } : null;
+}
+function humanize(s) {
+  return String(s || '').replace(/[_\-]+/g, ' ').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/\s+/g, ' ').trim();
+}
+// the object of the verb: the first argument that says what the call touches
+function objArg(name, args) {
+  args = args || {};
+  var w = args.path || args.pattern || args.query || args.glob || args.url || args.file;
+  if (!w && args.message) { w = '"' + String(args.message).split('\n')[0] + '"'; }
+  if (!w && args.command) { w = String(args.command).split(/\s+/).slice(0, 3).join(' '); }
+  if (!w && Array.isArray(args.tasks)) { w = args.tasks.length + ' task(s)'; }
+  if (!w && args.tasks && !Array.isArray(args.tasks)) { w = 'tasks'; }
+  if (!w) { for (var k in args) { if (typeof args[k] === 'string' && args[k].trim()) { w = args[k]; break; } } }
+  return short(w, 64);
+}
+// a plan update reads 'plan 2/4 -> step' instead of the raw dump
+function todoLine(args) {
+  var items = args && args.items;
+  if (typeof items === 'string') { try { items = JSON.parse(items); } catch (e) { items = null; } }
+  if (!Array.isArray(items) || !items.length) { return 'updated the plan'; }
+  var list = [];
+  items.forEach(function (it) {
+    if (typeof it === 'string') { it = { content: it }; }
+    if (!it || typeof it !== 'object') { return; }
+    var s = String(it.status || '').toLowerCase().replace(/[\s-]/g, '_');
+    list.push({ c: short(it.content, 70),
+      s: /^(done|completed|complete|finished)$/.test(s) ? 'done' : /^(doing|in_progress|active|wip)$/.test(s) ? 'doing' : 'pending' });
+  });
+  if (!list.length) { return 'updated the plan'; }
+  var at = -1, i;
+  for (i = 0; i < list.length; i++) { if (list[i].s === 'doing') { at = i; } }
+  if (at < 0) { for (i = 0; i < list.length; i++) { if (list[i].s === 'pending') { at = i; break; } } }
+  if (at < 0) { return 'plan ' + list.length + '/' + list.length + ' \u2714 all done'; }
+  return 'plan ' + (at + 1) + '/' + list.length + ' \u2192 ' + list[at].c;
+}
+// the head line of a tool row as DOM nodes (a <span class=sv> badge for MCP)
+function friendlyHead(name, args, open) {
+  var nodes = [];
+  if (String(name) === 'todo') {
+    nodes.push(document.createTextNode('\uD83D\uDDD2\uFE0F ' + todoLine(args || {})));
+    return nodes;
+  }
+  var mc = mcpOf(name);
+  var f = mc ? ['\uD83D\uDD0C', humanize(mc.tool)] : (FRIENDLY[String(name)] || ['\u2699', humanize(name)]);
+  var verb = (open && FRIENDLY_NOW[String(name)]) || f[1];
+  var what = objArg(name, args);
+  nodes.push(document.createTextNode(f[0] + ' '));
+  if (mc) { nodes.push(el('span', 'sv', mc.sv)); nodes.push(document.createTextNode(' ')); }
+  nodes.push(document.createTextNode(verb + (what ? ' ' + what : '')));
+  return nodes;
+}
+function friendlyText(name, args, open) {
+  return friendlyHead(name, args, open).map(function (n) { return n.textContent || ''; }).join('');
+}
+// ---- gears: calm by default, the machine visible on demand (localStorage) ---
+var GEARS_KEY = 'godgpt.gears', gearsOn = false;
+try { gearsOn = localStorage.getItem(GEARS_KEY) === '1'; } catch (e) { }
+function setGears(on) {
+  gearsOn = !!on;
+  try { localStorage.setItem(GEARS_KEY, gearsOn ? '1' : '0'); } catch (e) { }
+  document.body.classList.toggle('gears', gearsOn);
+  var b = $('#gears');
+  if (!b) { return; }
+  b.classList.toggle('on', gearsOn);
+  b.setAttribute('aria-pressed', gearsOn ? 'true' : 'false');
+  b.title = (gearsOn ? 'gears ON \u2014 the machine is visible' : 'gears OFF \u2014 calm transcript')
+    + ': raw tool names and arguments inline. Tap to toggle.';
+  b.textContent = '\u2699';
+}
+$('#gears').onclick = function () { setGears(!gearsOn); };
+setGears(gearsOn);
 // one tool call: a tap-to-open row (args, live output, result) with a timer
 function addTool(name, args, ok, id, result, into) {
   var d = el('details', 'tool' + (ok === true ? ' ok' : ok === false ? ' fail' : ' run'));
   var s = el('summary'), st = el('span', 'st');
   if (ok == null) { st.innerHTML = '<span class="spin"></span>'; } else { st.textContent = ok ? '\u2713' : '\u2717'; }
-  s.appendChild(st); s.appendChild(el('span', 'nm', name));
+  s.appendChild(st);
+  var fh = el('span', 'fh');
+  friendlyHead(name, args, ok == null).forEach(function (n) { fh.appendChild(n); });
+  s.appendChild(fh);
+  s.appendChild(el('span', 'nm', name));
   s.appendChild(el('span', 'ar', argSummary(name, args)));
   var tm = el('span', 'tm'); s.appendChild(tm);
   d.appendChild(s);
   var tail = el('div', 'tail'); d.appendChild(tail);
   var bd = el('div', 'bd'); d.appendChild(bd);
+  // the raw name lives in the body now (gears ON puts it back inline)
+  bd.appendChild(el('small', '', 'tool'));
+  bd.appendChild(el('div', 'traw', name));
   var aj = args && typeof args === 'object' ? JSON.stringify(args, null, 2) : String(args == null ? '' : args);
   if (aj && aj !== '{}') {
     bd.appendChild(el('small', '', 'arguments'));
@@ -702,7 +849,8 @@ function addTool(name, args, ok, id, result, into) {
   }
   d._t0 = now(); d._st = st; d._tm = tm; d._tail = tail; d._bd = bd;
   if (result) { toolResult(d, result); }
-  d._name = name; d._path = String((args && args.path) || '');
+  d._name = name; d._args = args; d._path = String((args && args.path) || '');
+  d._mcp = mcpOf(name); d._fh = fh;
   if (id != null) { toolEls[id] = d; }
   if (into) { into.appendChild(d); return d; }
   return push(d);
@@ -747,6 +895,11 @@ function replayShot(r) {
 function toolDone(e, ok, result) {
   if (!e || !e.classList.contains('run')) { return; }
   e.classList.remove('run');
+  // the verb turns past tense now that the call has an outcome ('run x' -> 'ran x')
+  if (e._fh) {
+    e._fh.innerHTML = '';
+    friendlyHead(e._name, e._args, false).forEach(function (n) { e._fh.appendChild(n); });
+  }
   if (ok != null) { e.classList.add(ok ? 'ok' : 'fail'); }
   e._st.textContent = ok == null ? '\u00B7' : ok ? '\u2713' : '\u2717';
   if (now() - e._t0 > 40) { e._tm.textContent = fmtMs(now() - e._t0); }
@@ -765,11 +918,25 @@ function toolOut(d, text) {
   var ls = d._raw.split('\n').filter(function (x) { return x.trim(); });
   d._tail.textContent = ls.length ? ls[ls.length - 1] : '';
 }
+// live output belongs to the tool that produced it: pick the OPEN row with this
+// tool's name (an absent name means run_command, the only streaming tool on
+// older servers). The last open row is only a fallback for parallel tools.
+function findOpenTool(name, rows) {
+  var want = String(name || 'run_command'), hit = null, last = null;
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i];
+    if (!r.classList || !r.classList.contains('run')) { continue; }
+    last = r;
+    if (!hit && (r._name === want || (r._mcp && (r._mcp.tool === want || r._mcp.raw === want)))) { hit = r; }
+  }
+  return hit || last;
+}
 function showDiff(path, diff) {
   var x = el('details', 'tool diff ok'), s = el('summary');
   var lines = String(diff || '').split('\n'), a = 0, r = 0;
   lines.forEach(function (l) { if (/^\+(?!\+\+)/.test(l)) { a++; } else if (/^-(?!--)/.test(l)) { r++; } });
   s.appendChild(el('span', 'st', '\u00B1'));
+  s.appendChild(el('span', 'fh', '\u270F\uFE0F edited ' + short(path, 64)));
   s.appendChild(el('span', 'nm', 'edit'));
   s.appendChild(el('span', 'ar', String(path || '')));
   var c = el('span', 'tm'); c.innerHTML = '<span style="color:var(--ok)">+' + a + '</span> <span style="color:var(--bad)">\u2212' + r + '</span>';
@@ -877,12 +1044,19 @@ function stripRender() {
     return { k: k, t: w.ts || w.seen || 0, seq: w.seq || 0, p: w.pk || '' };
   }));
   var live = ks.filter(function (k) { return !workers[k].done; }).length;
-  if (live && !wsTick) { wsTick = setInterval(stripSoon, 1000); }
-  if (!live && wsTick) { clearInterval(wsTick); wsTick = 0; }
+  batchPrune();   // a tick alone ages out old recaps (no batch frame needed)
+  var bs = batchList(), blive = bs.filter(batchLive), bfin = bs.filter(function (d) { return d.final; });
+  var keep = bfin.filter(function (d) { return Date.now() - (+d._tf || 0) < FIN_MS; });
+  // a young recap holds the strip open (and ticking) after the last worker ends
+  if ((live || keep.length) && !wsTick) { wsTick = setInterval(stripSoon, 1000); }
+  if (!live && !keep.length && wsTick) { clearInterval(wsTick); wsTick = 0; }
   Object.keys(wsRows).forEach(function (k) {
     if (!workers[k] || workers[k].el !== wsRows[k].w.el) { wsRows[k].row.remove(); delete wsRows[k]; }
   });
-  if (!ks.length) { box.style.display = 'none'; wsWasLive = false; wsUser = false; return; }
+  // swarm batches: a live one keeps the strip up; a finished one keeps its
+  // recap for ~60 s even once the worker cards are gone (bfin -> keep above)
+  var badBy = batchBad();
+  if (!ks.length && !blive.length && !keep.length) { box.style.display = 'none'; wsWasLive = false; wsUser = false; return; }
   if (box.style.display !== 'block') { box.style.display = 'block'; }
   // open/close only on the 0->N and N->0 edges, never against a tap made during this run
   if (live && !wsWasLive && !wsUser) { wsOpen(box, true); }
@@ -891,15 +1065,19 @@ function stripRender() {
   if (!wsSum) {
     var sm = box.querySelector('summary');
     sm.textContent = '\u2699 ';
-    wsSum = { b: el('b', ''), r: el('span', '') };
-    sm.appendChild(wsSum.b); sm.appendChild(wsSum.r);
+    wsSum = { b: el('b', ''), r: el('span', ''), bt: el('span', 'bt'), bar: el('span', 'bbar') };
+    wsSum.fill = el('u');
+    wsSum.bar.appendChild(wsSum.fill);
+    sm.appendChild(wsSum.b); sm.appendChild(wsSum.r); sm.appendChild(wsSum.bt); sm.appendChild(wsSum.bar);
   }
-  wsSet(wsSum.b, live ? live + ' running' : 'workers done');
-  wsSet(wsSum.r, ' \u00B7 ' + ks.length + ' worker' + (ks.length > 1 ? 's' : '') + (box.open ? '' : ' \u2014 tap to show'));
+  wsSet(wsSum.b, live ? live + ' running' : (ks.length ? 'workers done' : 'swarm'));
+  wsSet(wsSum.r, ks.length ? ' \u00B7 ' + ks.length + ' worker' + (ks.length > 1 ? 's' : '') +
+    (box.open ? '' : ' \u2014 tap to show') : '');
+  batchHead(bs, blive, keep);
   order.forEach(function (it, i) {
     var k = it.k, w = workers[k], o = wsRows[k];
     if (!o) {
-      o = wsRows[k] = { w: w, row: el('button', 'wsr'), i: el('span', 'i'), n: el('span', 'n'), d: el('span', 'd'), t: el('span', 't'), st: '', dp: -1 };
+      o = wsRows[k] = { w: w, row: el('button', 'wsr'), i: el('span', 'i'), n: el('span', 'n'), d: el('span', 'd'), t: el('span', 't'), st: '', dp: -1, bd: null, to: null };
       o.row.type = 'button';
       [o.i, o.n, o.d, o.t].forEach(function (s) { o.row.appendChild(s); });
       o.row.onclick = function () {
@@ -911,20 +1089,176 @@ function stripRender() {
     var ref = list.children[i];
     if (ref !== o.row) { list.insertBefore(o.row, ref || null); }
     var st = w.done ? (w.el.classList.contains('ok') ? 'ok' : w.el.classList.contains('fail') ? 'fail' : 'end') : 'run';
-    var dp = Math.min(it.depth, 4);
-    if (st !== o.st || dp !== o.dp) {
-      if (st !== o.st) {
+    var dp = Math.min(it.depth, 4), bd = badBy[w.id] ? ' bad' : '';
+    var to = (w.el.classList.contains('to') || badBy[w.id] === 'timeout') && w.done;
+    if (st !== o.st || dp !== o.dp || bd !== o.bd || to !== o.to) {
+      if (st !== o.st || to !== o.to) {
         if (st === 'run') { o.i.textContent = ''; o.i.appendChild(el('span', 'spin')); }
-        else { o.i.textContent = st === 'ok' ? '\u2713' : st === 'fail' ? '\u2717' : '\u00B7'; }
+        else { o.i.textContent = st === 'ok' ? '\u2713' : st === 'fail' ? (to ? '\u23F1' : '\u2717') : '\u00B7'; }
       }
       if (dp !== o.dp) { o.row.style.paddingLeft = (8 + dp * 14) + 'px'; }
-      o.st = st; o.dp = dp;
-      o.row.className = 'wsr ' + st + (dp ? ' sub' : '');
+      o.st = st; o.dp = dp; o.bd = bd; o.to = to;
+      o.row.className = 'wsr ' + st + (dp ? ' sub' : '') + bd;
     }
     wsSet(o.n, w.nm || ('#' + w.id));
     wsSet(o.d, w.dn.textContent || w.lb.textContent || '');
     wsSet(o.t, w.done ? '' : wsAgo(Date.now() - (w.t0 || Date.now())));
   });
+}
+// ---- swarm batches: one task-tool fan-out is one batch. Its progress line
+// lives in the strip head ('⚡ 5/8 · 1 failed · 1:12' + a thin bar) so it stays
+// in sight while the worker cards scroll away. SSE 'batch' drives it live and
+// /api/state replays the same payloads after a reload.
+var batches = {};
+function fmtEl(sec) {
+  var s = Math.max(0, Math.round(+sec || 0));   // the payload's elapsed is SECONDS
+  return Math.floor(s / 60) + ':' + ('0' + (s % 60)).slice(-2);
+}
+function batchLive(d) { return !!d && !d.final; }
+function batchList() {
+  var out = [];
+  Object.keys(batches).forEach(function (k) { out.push(batches[k]); });
+  out.sort(function (a, b) { return (+a._t0 || 0) - (+b._t0 || 0); });
+  return out;
+}
+// payload 'failed' already counts timeouts; the line says how many of them
+// were: '2 failed (1 timeout)', or just '1 timeout' when all failures were.
+function batchTos(d) {
+  var n = 0;
+  ((d && d.workers) || []).forEach(function (w) { if (w && String(w.status) === 'timeout') { n++; } });
+  return n;
+}
+function failTxt(fl, to) {
+  if (!fl) { return to ? to + ' timeout' : ''; }
+  if (to && to >= fl) { return to + ' timeout'; }
+  return fl + ' failed' + (to ? ' (' + to + ' timeout)' : '');
+}
+// the agent id a batch row points at (a bare id, or {id, chat})
+function wAgentId(w) {
+  var a = w && w.agent;
+  return String(a && typeof a === 'object' && a.id != null ? a.id : a);
+}
+// agent ids a batch reported as timed out: the hub record can still say 'stopped'
+function batchToMap() {
+  var to = {};
+  batchList().forEach(function (b) {
+    (b.workers || []).forEach(function (w) {
+      if (w && String(w.status) === 'timeout') { to[wAgentId(w)] = 1; }
+    });
+  });
+  return to;
+}
+// a worker the batch timed out wears the same \u23F1 as a hub 'timeout'
+function wkMarkTo(w) {
+  if (!w) { return; }
+  if (!w.el.classList.contains('to')) { w.el.classList.add('to'); }
+  if (w.done && w.st.textContent !== '\u23F1') { w.st.textContent = '\u23F1'; }
+}
+// a finished batch is drawn, then dropped, for this long (keeps the recap short)
+var FIN_MS = 60000, FIN_KEEP = 5;
+function batchPrune() {
+  var nw = Date.now(), fin = [];
+  Object.keys(batches).forEach(function (k) {
+    var d = batches[k];
+    if (!d || !d.final) { return; }
+    if (nw - (+d._tf || 0) > FIN_MS) { delete batches[k]; return; }
+    fin.push({ k: k, t: +d._tf || 0 });
+  });
+  fin.sort(function (a, b) { return b.t - a.t; });
+  for (var i = FIN_KEEP; i < fin.length; i++) { delete batches[fin[i].k]; }
+}
+function batchApply(d) {
+  if (!d || d.batch == null) { return; }
+  var k = String(d.batch), old = batches[k];
+  d._t0 = (old && old._t0) || Date.now();
+  batches[k] = d;
+  if (d.final) { d._tf = Date.now(); }
+  (d.workers || []).forEach(function (x) {
+    if (x && String(x.status) === 'timeout') { wkMarkTo(wkById[wAgentId(x)]); }
+  });
+  // the final payload leaves a one-line recap in the log (once per batch)
+  if (d.final && !(old && old.final)) {
+    var fl = +d.failed || 0, tot = +d.total || 0, dn = +d.done || 0;
+    var ft = failTxt(fl, batchTos(d));
+    info('\u26A1 ' + (d.label ? short(d.label, 40) + ': ' : '') + 'swarm ' + dn + '/' + tot + ' done' +
+      (ft ? ' \u00B7 ' + ft : '') + ' \u00B7 ' + fmtEl(d.elapsed), fl ? 'info err' : 'info');
+  }
+  batchPrune();
+  stripSoon();
+}
+// reload resync: GET /api/state carries the batches still running (a list, or
+// an id-keyed object on a server that keeps a map)
+function batchSync(list) {
+  var arr = [];
+  if (Array.isArray(list)) { arr = list; }
+  else if (list && typeof list === 'object') {
+    arr = Object.keys(list).map(function (k) {
+      var d = list[k];
+      if (d && typeof d === 'object' && d.batch == null) { d.batch = k; }
+      return d;
+    });
+  }
+  var seen = {};
+  arr.forEach(function (d, i) {
+    if (!d || d.batch == null) { return; }
+    var k = String(d.batch), old = batches[k];
+    seen[k] = 1;
+    if (old && old.final && !d.final) { return; }   // a stale frame cannot undo a final
+    // keep the server's order, on the same clock as batchApply's Date.now()
+    d._t0 = (old && old._t0 != null) ? old._t0 : Date.now() + i;
+    if (d.final) { d._tf = (old && old._tf) || Date.now(); }
+    batches[k] = d;
+  });
+  // a batch the server no longer reports is gone, unless its recap is still young
+  Object.keys(batches).forEach(function (k) {
+    var d = batches[k];
+    if (seen[k]) { return; }
+    if (d && d.final && Date.now() - (+d._tf || 0) < FIN_MS) { return; }
+    delete batches[k];
+  });
+  batchPrune();
+  stripSoon();
+}
+// workers a batch reported as failed or timed out, by agent id (strip highlight)
+function batchBad() {
+  var bad = {};
+  batchList().forEach(function (b) {
+    (b.workers || []).forEach(function (w) {
+      if (!w || !w.agent) { return; }
+      var s = String(w.status || '');
+      // the backend's failure statuses; 'failed' is only the payload's count
+      if (s === 'limit' || s === 'stuck' || s === 'stopped' || s === 'error' || s === 'timeout') {
+        bad[wAgentId(w)] = s;
+      }
+    });
+  });
+  return bad;
+}
+// the head line: live batches win; once none is left a finished one keeps its
+// recap (dimmed) while the strip is still on screen
+function batchHead(all, live, fin) {
+  var bt = wsSum.bt, bar = wsSum.bar, fill = wsSum.fill;
+  bt.innerHTML = ''; bar.style.display = 'none';
+  var show = live.length ? live : (all.length ? fin.slice(-1) : []);
+  if (!show.length) { bt.style.display = 'none'; return; }
+  bt.style.display = '';
+  var tot = 0, dn = 0, fl = 0, to = 0, rn = 0, elap = 0, lbl = [];
+  show.forEach(function (d) {
+    tot += +d.total || 0; dn += +d.done || 0; fl += +d.failed || 0; to += batchTos(d); rn += +d.running || 0;
+    elap = Math.max(elap, +d.elapsed || 0);
+    if (d.label) { lbl.push(String(d.label)); }
+  });
+  var ft = failTxt(fl, to);
+  bt.className = 'bt' + (live.length ? '' : ' fin');
+  bt.title = lbl.join(' \u00B7 ');
+  bt.appendChild(document.createTextNode(' \u00B7 \u26A1 ' + dn + '/' + tot +
+    (ft ? ' \u00B7 ' + ft : '') + (live.length && rn ? ' \u00B7 ' + rn + ' running' : '') +
+    ' \u00B7 ' + fmtEl(elap)));
+  if (!live.length || !tot) { return; }
+  var f = Math.min(1, Math.max(0, (dn + fl) / tot));
+  bar.style.display = 'inline-block';
+  fill.style.width = (f * 100).toFixed(1) + '%';
+  fill.style.background = fl ? 'var(--bad)' : 'var(--ok)';
 }
 $('#wstrip').addEventListener('toggle', function () {
   var box = $('#wstrip');
@@ -939,17 +1273,27 @@ function wkMeta(w) {
   if (w.tps && !w.done) { p.push(w.tps + ' t/s'); }
   w.mt.textContent = p.join(' \u00B7 ');
 }
-function wkEnd(w, ok, text) {
+function wkEnd(w, ok, text, kind) {
   if (w.done) { return; }
   w.done = true;
   w.t1 = Date.now();
   w.el.classList.remove('run');
   if (ok != null) { w.el.classList.add(ok ? 'ok' : 'fail'); }
   w.st.textContent = ok == null ? '\u00B7' : ok ? '\u2713' : '\u2717';
+  if (kind === 'timeout') { w.el.classList.add('to'); w.st.textContent = '\u23F1'; }
   Array.prototype.forEach.call(w.tools.querySelectorAll('.tool.run'), function (t) { toolDone(t, null); });
   if (text) {
     w.b.appendChild(el('small', '', 'report'));
     var r = el('div', 'msg assistant'); r.innerHTML = md(text); r._raw = text; w.b.appendChild(r);
+  }
+  // a worker that never called a tool kept 'starting\u2026' in its strip row
+  var dt = w.dn.textContent || '';
+  if (!dt || dt === 'starting\u2026') {
+    var sm = [];
+    if (+w.stp || 0) { sm.push((+w.stp || 0) + ' steps'); }
+    if (w.n) { sm.push(w.n + ' tools'); }
+    if (+w.tok || 0) { sm.push(fmtN(+w.tok || 0) + ' tok'); }
+    w.dn.textContent = sm.length ? sm.join(' \u00B7 ') : 'done';
   }
   wkMeta(w);
   stripSoon();
@@ -968,13 +1312,15 @@ function wkEvent(ev, d) {
     w.n++;
     t = addTool(d.name, d.args, null, null, null, w.tools);
     if (d.id != null) { w.tl[d.id] = t; }
-    w.dn.textContent = d.name + '  ' + argSummary(d.name, d.args);
+    w.dn.textContent = friendlyText(d.name, d.args, true);
     w.raw = '';
   } else if (ev === 'tool_end') {
     toolDone(w.tl[d.id], !!d.ok, d.result);
   } else if (ev === 'media') {
     mediaShot(d, w.tl);
   } else if (ev === 'tool_output') {
+    t = findOpenTool(d.name, w.tools.querySelectorAll('details.tool'));
+    if (t) { toolOut(t, String(d.text || '')); }
     var ls = String(d.text || '').split('\n').filter(function (x) { return x.trim(); });
     if (ls.length) { w.dn.textContent = ls[ls.length - 1]; }
   } else if (ev === 'delta') {
@@ -994,8 +1340,9 @@ function wkEvent(ev, d) {
 // the agent tree (SSE 'agents' or GET /api/agents): status, doing, sizes.
 // Only these end a card: a worker is 'idle' between its 'started' line and its
 // first model call, and closing it there left a \u2717 on a worker that runs.
-var WK_END = { done: 1, limit: 1, stopped: 1, error: 1 };
+var WK_END = { done: 1, limit: 1, stopped: 1, error: 1, timeout: 1 };
 function wkTree(list) {
+  var toMap = batchToMap();   // the batch knows about a timeout before the hub does
   (list || []).forEach(function (r) {
     if (!r) { return; }
     if (String(r.id) === 'main' || r.role === 'main') {
@@ -1018,12 +1365,17 @@ function wkTree(list) {
     if (!w.par && wkPar(r.parent)) { w.par = wkPar(r.parent); wkLink(w); }
     if (r.ctx_tokens) { w.ctx = +r.ctx_tokens || 0; }
     if (r.tool_calls) { w.n = Math.max(w.n, +r.tool_calls || 0); }
+    if (+r.steps > 0) { w.stp = +r.steps || 0; }
+    if (+r.tokens > 0) { w.tok = +r.tokens || 0; }
     if (st === 'running') {
       if (r.doing && !/^calling /.test(w.dn.textContent)) {
         if (!w.raw && !w.tools.querySelector('.tool.run')) { w.dn.textContent = String(r.doing); }
       }
     } else if (WK_END[st]) {
-      wkEnd(w, st === 'done' ? true : st === 'stopped' ? null : false, r.result ? String(r.result) : '');
+      // a batch timeout outranks the hub's 'stopped': \u23F1, not a user stop
+      var wto = st === 'timeout' || !!toMap[String(r.id)];
+      wkEnd(w, st === 'done' ? true : (st === 'stopped' && !wto) ? null : false,
+        r.result ? String(r.result) : '', wto ? 'timeout' : st);
     }
     wkMeta(w);
   });
@@ -1245,6 +1597,7 @@ function refreshState() {
     renderSwarm();
     renderSub();
     if (!s.busy) { run = null; }
+    if (s.batches) { batchSync(s.batches); }   // reloaded mid-fan-out: the batches are still running
     chatRows = s.chats || [];
     showOthers(chatRows);
   }).catch(function () { $('#dot').className = 'off'; $('#sub').textContent = 'offline — retrying…'; });
@@ -1459,8 +1812,10 @@ function connect(since) {
   on('diff', function (d) { if (!agentOf(d)) { showDiff(d.path, d.diff); } });
   on('tool_output', function (d) {
     if (wkEvent('tool_output', d)) { return; }
-    var rs = col.querySelectorAll(':scope > details.tool.run');
-    if (rs.length) { toolOut(rs[rs.length - 1], String(d.text || '')); }
+    // the agent stamp already routed a worker's chunk into its own rows; here the
+    // main agent's chunk goes to the open row that carries this tool's name
+    var te = findOpenTool(d.name, col.querySelectorAll(':scope > details.tool'));
+    if (te) { toolOut(te, String(d.text || '')); }
   });
   on('tool_start', function (d) {
     var ag = agentOf(d);
@@ -1507,6 +1862,10 @@ function connect(since) {
   on('ask_closed', function (d) { closeCard('q' + d.id, d.reason === 'answered' ? 'answered' : d.reason); });
   on('agent_final', function (d) { wkEvent('agent_final', d); });
   on('agents', function (d) { wkTree(d.agents); });
+  // one task-tool fan-out: progress goes to the worker strip head (batchHead)
+  on('batch', function (d) { batchApply(d); });
+  // MCP servers changed on the PC: repaint the settings section if it is open
+  on('mcp', function (d) { mcpLive(d.servers); });
   on('done', function (d) {
     if (agentOf(d)) { return; }
     finish(d); call = null;
@@ -2126,6 +2485,94 @@ function sw(parent, label, on) {
   var l = el('label', 'sw'); var i = mkInput('checkbox'); i.checked = !!on;
   l.appendChild(i); l.appendChild(document.createTextNode(label)); parent.appendChild(l); return i;
 }
+// ---- MCP servers: GET /api/mcp, POST /api/mcp/restart {name}, SSE 'mcp'.
+// One row per server: dot, name, tool count, last error, collapsible stderr
+// tail, Restart. Repainted when the sheet opens and on every 'mcp' event.
+var mcpServers = null;
+function mcpDot(s) {
+  // the webview's rule (settings.js): a disabled server reads idle/grey, not an
+  // error; an error outranks 'running'; anything else is idle. The failure
+  // count is text on the row, never a dot colour.
+  if (s.enabled === false) { return 'off'; }
+  if (s.last_error) { return 'bad'; }
+  if (s.running) { return 'on'; }
+  return 'off';
+}
+function drawMcp(zone, list) {
+  zone.innerHTML = '';
+  var rows = list || [];
+  if (!rows.length) { zone.appendChild(el('div', 'info', 'no MCP servers configured')); return; }
+  rows.forEach(function (s) {
+    if (!s || !s.name) { return; }
+    var r = el('div', 'mrow');
+    r.appendChild(el('span', 'mdot ' + mcpDot(s)));
+    var nm = el('div', 'mn', String(s.name));
+    var nt = +s.tools || (s.tool_names || []).length || 0;
+    var bits = [nt + (nt === 1 ? ' tool' : ' tools')];
+    if (s.enabled === false) { bits.push('disabled'); }
+    if (s.running) { bits.push('running' + (s.pid ? ' \u00B7 pid ' + s.pid : '')); }
+    if (+s.calls || 0) { bits.push(s.calls + (s.calls === 1 ? ' call' : ' calls')); }
+    if (+s.failures || 0) { bits.push(s.failures + ' failed'); }
+    if (!s.running && s.enabled !== false && !s.last_error) { bits.push('idle'); }
+    nm.appendChild(el('small', '', bits.join(' \u00B7 ')));
+    if (s.last_error) { nm.appendChild(el('small', 'e', String(s.last_error))); }
+    r.appendChild(nm);
+    var rb = el('button', 'btn mb', 'Restart');
+    rb.type = 'button';
+    rb.onclick = function () {
+      rb.disabled = true;
+      var was = rb.textContent;
+      rb.textContent = '\u2026';
+      api('POST', '/api/mcp/restart', { name: s.name }).then(function (j) {
+        rb.disabled = false; rb.textContent = was;
+        if (j._status >= 400 || j.ok === false) {
+          rb.title = j.error || 'could not restart it';
+          info('MCP ' + s.name + ': ' + (j.error || 'could not restart it'), 'err');
+          return;
+        }
+        if (Array.isArray(j.servers)) { mcpServers = j.servers; if (zone.parentNode) { drawMcp(zone, j.servers); } }
+      }).catch(function (e) {
+        rb.disabled = false; rb.textContent = was;
+        info('MCP ' + s.name + ': ' + ((e && e.message) || 'could not reach the PC'), 'err');
+      });
+    };
+    r.appendChild(rb);
+    var tail = String(s.stderr_tail || '');
+    if (tail.trim()) {
+      var det = el('details');
+      det.appendChild(el('summary', '', 'stderr'));
+      det.appendChild(el('pre', '', tail.length > 4000 ? '\u2026' + tail.slice(-4000) : tail));
+      r.appendChild(det);
+    }
+    zone.appendChild(r);
+  });
+}
+function mcpSection(zone) {
+  zone.innerHTML = '';
+  // cached rows (an SSE 'mcp' landed since the last open) paint at once, then refresh
+  if (mcpServers) { drawMcp(zone, mcpServers); }
+  else { zone.appendChild(el('div', 'info', 'loading\u2026')); }
+  api('GET', '/api/mcp').then(function (j) {
+    zone.innerHTML = '';
+    if (j._status >= 400 || !Array.isArray(j.servers)) {
+      zone.appendChild(el('div', 'info err', j.error ||
+        'this GodGPT does not report MCP servers (restart it to get this section)'));
+      return;
+    }
+    mcpServers = j.servers;
+    drawMcp(zone, j.servers);
+  }).catch(function (e) {
+    zone.innerHTML = '';
+    zone.appendChild(el('div', 'info err', 'could not read the MCP servers: ' + ((e && e.message) || 'could not reach the PC')));
+  });
+}
+// SSE 'mcp': repaint the open section, and remember the rows for the next open
+function mcpLive(list) {
+  if (!Array.isArray(list)) { return; }
+  mcpServers = list;
+  var zone = document.getElementById('mcpzone');
+  if (zone) { drawMcp(zone, list); }
+}
 function openSettings() {
   var sh = $('#sheet'); sh.innerHTML = ''; sh.classList.add('open');
   var top = el('div', 'top'); var x = el('button', 'round', '✕'); x.setAttribute('aria-label', 'close');
@@ -2709,6 +3156,12 @@ function fillSettings(f, c) {
   var rs = sw(f, 'Continue the last conversation on restart', c.resume_session);
   track('resume_session', !!c.resume_session, function () { return rs.checked; });
 
+  f.appendChild(el('h3', '', 'MCP servers'));
+  var mzone = el('div');
+  mzone.id = 'mcpzone';
+  f.appendChild(mzone);
+  mcpSection(mzone);
+
   // where it is saved: this folder's godgpt.json or the user file (all folders)
   var src = c.config_sources || null, scope = '';
   if (src && !src.isolated) {
@@ -2835,9 +3288,9 @@ function openChatModel() {
 $('#model').onclick = openChatModel;
 $('#model').style.cursor = 'pointer';
 
-function boot() { if (es) { es.close(); es = null; } showPlan([]); return refreshState().then(loadHistory).then(function () { connect(histSeq); }); }
+function boot() { if (es) { es.close(); es = null; } showPlan([]); batches = {}; return refreshState().then(loadHistory).then(function () { connect(histSeq); }); }
 // missed events are gone (ring overflow, restart, a slow tab lost some): rebuild
-function resync() { if (es) { es.close(); es = null; } return loadHistory().then(refreshState).then(function () { connect(histSeq); }); }
+function resync() { if (es) { es.close(); es = null; } batches = {}; return loadHistory().then(refreshState).then(function () { connect(histSeq); }); }
 // a phone suspends background tabs and their streams. Coming back never
 // reloads the chat (that dropped the half-streamed reply and whatever arrived
 // meanwhile): a dead or long-suspended stream reconnects from the last event

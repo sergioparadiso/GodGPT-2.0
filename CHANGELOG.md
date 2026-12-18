@@ -3,6 +3,33 @@
 Notable changes per release. Earlier releases are described in the GitHub
 release notes and the git history.
 
+## 1.0.58 (2026-12-18)
+
+### Added
+
+- **Swarm progress you can watch.** Both clients show live batch progress and
+  a scoreboard line. Each worker now has a wall-clock timeout
+  (`worker_timeout`, default 1800 s; managers are exempt), and a continuation
+  never escalates again. Adds the `/swarm` command and the config keys
+  `swarm`, `worker_timeout`, `swarm_max_total_workers` and `mcp_timeout`.
+- **MCP status panel.** Both clients get a status panel with a Restart
+  button, backed by `/api/mcp` and the `/mcp` command. Errors carry the
+  server's stderr tail with env secrets redacted. Image, resource and
+  structured content are supported. Saving the config refreshes the registry
+  live, and server instances are cached by a hash of their settings.
+- **UI.** MCP tool rows are friendlier and carry a server badge. The phone
+  page gets a Gears toggle, a Swarm pill, and tool output routed by tool name
+  and agent.
+
+### Fixed
+
+- **Cut worker reports keep their conclusions.** A report over the room was
+  cut to its first N chars, so a summary written last was lost and the
+  orchestrator re-read the code to recover it. `_cut_report` now keeps the
+  head plus the last summary section, in both the batch result and the next
+  wave's prompt. Workers are told to open their report with `SUMMARY:`. The
+  full text is still saved under `.godgpt/reports/`.
+
 ## 1.0.57 (2026-12-18)
 
 ### Added

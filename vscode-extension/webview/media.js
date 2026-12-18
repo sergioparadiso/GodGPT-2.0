@@ -627,6 +627,10 @@
     showEmpty();
     state.openTools = {};
     state.readGroup = null;
+    // swarm batch lines belonged to the OLD chat's log (their nodes lived in
+    // group heads / the strip): drop them; /api/state resyncs this chat's
+    // running fan-outs on the next refreshState
+    if (typeof batchesClear === 'function') { batchesClear(); }
     lastFinal = null;
     state.plan = [];
     renderPlan();

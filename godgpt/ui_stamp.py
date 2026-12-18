@@ -7,6 +7,11 @@ reader threads are stamped too) to the worker's identity
 {"id", "uid", "role", "label", "parent"}. ServeUI._broadcast adds it to the payload
 as "agent"; ServeUI.final turns a worker's final into "agent_final" instead
 of the chat's "done". Other UIs never read _EMIT, so the CLI is unaffected.
+
+Chat-wide STATUS frames are the exception: ServeUI._broadcast never stamps the
+swarm 'batch' frame (it describes the whole fan-out, not one worker) nor the
+'mcp' frame (it describes the server process). A worker calling
+ui.batch_progress() through this proxy therefore gets no "agent" key.
 """
 from __future__ import annotations
 

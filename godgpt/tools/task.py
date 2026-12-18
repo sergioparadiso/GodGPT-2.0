@@ -6,10 +6,12 @@ worker role); importing it lazily keeps this module importable on its own.
 """
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import re
 import threading
 import time
+import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
@@ -51,10 +53,110 @@ _COND_LOCK = threading.Lock()     # guards lazy creation of the slot Condition
 
 
 def _limit(ctx) -> int:
+    """Live workers allowed tree-wide at once (0 = unlimited). Swarm mode has
+    its own backstop: with the calling agent in swarm mode and
+    max_total_workers left at 0, the cap is cfg.swarm_max_total_workers, so
+    "fan out everything" still cannot fork the machine."""
     try:
-        return int(getattr(ctx.cfg, "max_total_workers", 0) or 0)
+        lim = int(getattr(ctx.cfg, "max_total_workers", 0) or 0)
     except (TypeError, ValueError):
-        return 0
+        lim = 0
+    if lim > 0:
+        return lim
+    if _swarm_on(ctx):
+        try:
+            return max(0, int(getattr(ctx.cfg, "swarm_max_total_workers", 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+    return 0
+
+
+def _swarm_on(ctx) -> bool:
+    """Is the AGENT that owns this ctx in swarm mode? The flag lives on the
+    live Agent (Agent.set_swarm); run_task copies it onto each worker ctx so a
+    manager's team inherits its chat's mode. Falls back to cfg.swarm when no
+    live agent is reachable (a bare Ctx in tests, a one-shot run)."""
+    if getattr(ctx, "swarm", False):
+        return True
+    try:
+        inst = (getattr(ctx, "agent_index", None) or {}).get(
+            getattr(ctx, "current_agent_id", None))
+        if inst is None:
+            inst = getattr(ctx, "last_main_agent", None)
+        if inst is not None:
+            return bool(getattr(inst, "swarm", False))
+    except Exception:
+        pass
+    return bool(getattr(ctx.cfg, "swarm", False))
+
+
+def _worker_timeout(ctx) -> float:
+    """Wall-clock seconds one worker may take before it is cancelled
+    (cfg.worker_timeout; 0 or garbage = no deadline)."""
+    try:
+        return max(0.0, float(getattr(ctx.cfg, "worker_timeout", 0) or 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+# A worker that ignores its cancel event (a blocked socket read, a tool that
+# never polls it) must not hold its slot and its batch hostage: past the
+# deadline plus this grace the engine writes the timeout report itself and
+# takes the slot back — the late thread then releases nothing, because one()
+# finds box["held"] cleared.
+_TIMEOUT_GRACE = 15.0
+
+
+def _steal_slot(ctx, box) -> None:
+    """Take a stuck worker's slot back for it. Clears box["held"] first so the
+    worker's own finally releases nothing when it eventually returns."""
+    slots = getattr(ctx, "_worker_slots", None)
+    if not isinstance(box, dict) or slots is None:
+        return
+    cond = _slots_cond(slots)
+    with cond:
+        held, box["held"] = box.get("held"), False
+        box["closed"] = True
+        box["stolen"] = True
+    if held:
+        _release_slot(ctx)
+
+
+def _partial_report(handle) -> str:
+    """What a cancelled or timed-out worker DID deliver: its agent's own last
+    words (subagent._run_marked sets final_report in a finally), so a deadline
+    hands the orchestrator the partial progress instead of losing it."""
+    try:
+        text = str(getattr((handle or {}).get("agent"), "final_report", "") or "").strip()
+        if text:
+            return text
+    except Exception:
+        pass
+    return ""
+
+
+@contextlib.contextmanager
+def _pool(cap: int):
+    """A ThreadPoolExecutor that does NOT wait for a wedged worker on the way
+    out: `with ThreadPoolExecutor(...)` calls shutdown(wait=True), which would
+    hand the batch back to a thread that already ignored its cancel event (the
+    deadline reported it and took its slot back — see the engine's sweep). The
+    straggler keeps running as a daemon-ish thread and releases nothing."""
+    pool = ThreadPoolExecutor(max_workers=cap)
+    try:
+        yield pool
+    finally:
+        pool.shutdown(wait=False)
+
+
+# the status words of the batch_progress contract
+_STATUSES = ("queued", "running", "done", "limit", "stuck", "stopped", "error", "timeout")
+
+
+def _worker_status(res) -> str:
+    """The status word one worker's result maps to in the batch payload."""
+    st = str((res or {}).get("status") or "")
+    return st if st in _STATUSES else "error"
 
 
 def _slots_cond(slots):
@@ -244,6 +346,38 @@ def _save_report(ctx, text: str, n: int) -> str:
     return f".godgpt/reports/{name}"
 
 
+# a summary heading/line a worker writes: '## Summary', '**TL;DR**', 'SUMMARY:'
+_SUMMARY_RE = re.compile(
+    r"^[ \t>]*(?:#{1,6}[ \t]*|\*\*)?(?:tl;?dr|summary|bottom line|key findings)\b[^\n]*$",
+    re.I | re.M)
+_MID_CUT = "\n[... middle of the report cut ...]\n"
+
+
+def _cut_report(rep: str, room: int) -> str:
+    """Cut a worker report to at most room chars without losing its summary.
+
+    A plain head cut drops the conclusions a worker writes last, and the
+    orchestrator then re-reads the code to recover them. When the last
+    summary section lies past the head, keep the head plus that section
+    (at most half the room) instead of the first room chars only."""
+    if len(rep) <= room:
+        return rep
+    hits = list(_SUMMARY_RE.finditer(rep))
+    if not hits:
+        return rep[:room]
+    if hits[0].start() < room // 2:
+        return rep[:room]   # a summary up front (as workers are told) survives a head cut
+    m = hits[-1]
+    sec = rep[m.start():]
+    nxt = re.search(r"^#{1,6}[ \t]", rep[m.end():], re.M)
+    if nxt:
+        sec = rep[m.start():m.end() + nxt.start()]
+    sec = sec[:room // 2].rstrip()
+    if m.start() < room // 2 or m.start() + len(sec) <= room:
+        return rep[:room]   # the head cut already shows the summary
+    return rep[:room - len(sec) - len(_MID_CUT)] + _MID_CUT + sec
+
+
 def _permitted(ctx, name: str) -> bool:
     if name == "task":
         return _may_have_task(ctx)   # only managers, only within the depth cap
@@ -374,7 +508,80 @@ def _task(args, ctx):
         return (f"ERROR: task support unavailable ({type(e).__name__}: {e}); "
                 f"do it yourself with read tools.")
 
-    def one(spec, stop=None):
+    # --- swarm progress ------------------------------------------------------
+    # ui.batch_progress(payload) is the contract the server broadcasts as the
+    # SSE event "batch" (ServeUI.batch_progress). Emitted at batch start, on
+    # every worker start and finish, and once more with final=True. A UI
+    # without the method (a plain ConsoleUI, a worker's stamped UI) gets
+    # nothing: every call is guarded by the getattr below.
+    batch = {"id": "b" + uuid.uuid4().hex[:8],
+             "owner": getattr(ctx, "current_agent_id", None) or "main",
+             "label": " ".join(str(specs[0].get("prompt") or "").split())[:60],
+             "total": len(specs), "t0": time.monotonic(),
+             "workers": [{"i": k + 1,
+                          "label": " ".join(str(s.get("prompt") or "").split())[:60],
+                          "status": "queued", "agent": None}
+                         for k, s in enumerate(specs)]}
+    _progress = getattr(getattr(ctx, "ui", None), "batch_progress", None)
+    # the engine thread, worker threads (_worker_note) and the deadline sweep
+    # all touch the rows: one re-entrant lock keeps every frame consistent
+    # (done + running + queued never exceeds total) and in order
+    _emit_lock = threading.RLock()
+
+    def _emit(final: bool = False) -> None:
+        if not callable(_progress):
+            return
+        with _emit_lock:
+            _emit_locked(final)
+
+    def _emit_locked(final: bool) -> None:
+        ws = batch["workers"]
+        n = lambda *st: sum(1 for w in ws if w["status"] in st)  # noqa: E731
+        try:
+            _progress({"batch": batch["id"], "owner": batch["owner"],
+                       "label": batch["label"], "total": batch["total"],
+                       "done": n("done"),
+                       "failed": n("limit", "stuck", "stopped", "error", "timeout"),
+                       "running": n("running"), "queued": n("queued"),
+                       "elapsed": round(time.monotonic() - batch["t0"], 1),
+                       "final": bool(final), "workers": [dict(w) for w in ws]})
+        except Exception:
+            pass
+
+    def _worker_begin(i: int, seq: int) -> None:
+        """A worker really started: its row takes the task number it will be
+        reported under (start order, not spec order) and turns running."""
+        try:
+            with _emit_lock:
+                row = batch["workers"][i]
+                row["i"] = seq
+                row["status"] = "running"
+                _emit()
+        except Exception:
+            pass
+
+    def _worker_end(i: int, res) -> None:
+        try:
+            with _emit_lock:
+                batch["workers"][i]["status"] = _worker_status(res)
+                _emit()
+        except Exception:
+            pass
+
+    def _worker_note(handle, agent_id) -> None:
+        """run_task calls this (spec["_worker_handle"]["on_note"]) the moment
+        the worker has a hub id, so the UI row can point at it — that is what
+        the Agents tab's cancel button and the deadline both act on."""
+        try:
+            i = (handle or {}).get("i")
+            if i is not None:
+                with _emit_lock:
+                    batch["workers"][i]["agent"] = agent_id
+                    _emit()
+        except Exception:
+            pass
+
+    def one(spec, stop=None, handle=None):
         # max_total_workers reached: queue for a slot (woken by every release,
         # given up on Stop/cancel) instead of failing the worker
         got = _take_slot(ctx, nowait=True)
@@ -394,17 +601,81 @@ def _task(args, ctx):
         box = {"held": got == "taken", "lent": 0, "closed": False}
         spec = dict(spec)
         spec["_slot_box"] = box
+        # handle: the mailbox between this batch and the worker thread.
+        # run_task publishes the worker's OWN cancel event into it (the very
+        # signal POST /api/agent/stop uses — serve_cmds.stop_worker), so the
+        # wall-clock deadline cancels through the existing per-worker stop
+        # mechanism; it also carries the worker's hub id and Agent instance for
+        # the progress line and its partial report.
+        handle = {} if handle is None else handle
+        handle["box"] = box
+        spec["_worker_handle"] = handle
+
+        def _fire_deadline():
+            handle["timed_out"] = True
+            handle["t_out"] = time.monotonic()
+            # the batch's own event (always there, watched by the worker's
+            # interrupt — subagent._fork) and, once run_task published it, the
+            # worker's own cancel event: the same signal the Agents tab's
+            # cancel button pulls (serve_cmds.stop_worker)
+            for key in ("deadline", "stop"):
+                try:
+                    ev = handle.get(key)
+                    if ev is not None:
+                        ev.set()
+                except Exception:
+                    pass
+            try:
+                ctx.ui.info(f"task: worker over its {tmo:g}s wall-clock deadline "
+                            "— cancelling it")
+            except Exception:
+                pass
+
+        # a manager only waits on its own team, and every one of its workers
+        # carries its own deadline: cancelling the manager would just orphan
+        # their reports, so managers are exempt (see cfg.worker_timeout)
+        tmo = (0.0 if str(spec.get("role") or "").strip().lower() == "manager"
+               else _worker_timeout(ctx))
+        watchdog = None
+        if tmo > 0:
+            watchdog = threading.Timer(tmo, _fire_deadline)
+            watchdog.daemon = True
+            watchdog.name = "godgpt-worker-deadline"
+            watchdog.start()
         try:
-            return _one_inner(spec)
+            res = _one_inner(spec)
         finally:
+            if watchdog is not None:
+                watchdog.cancel()
             held = False
             slots = getattr(ctx, "_worker_slots", None)
             if slots is not None:
                 with _slots_cond(slots):
                     box["closed"] = True
-                    held, box["held"] = box["held"], False
+                    held, box["held"] = box.get("held"), False
             if held:
                 _release_slot(ctx)
+        if handle.get("timed_out"):
+            # the deadline fired: whatever came back counts as a TIMEOUT, and
+            # the partial work is kept (the worker's own words beat our note)
+            res = dict(res or {})
+            body = str(res.get("report") or "").strip() or _partial_report(handle)
+            res["report"] = ((body + "\n") if body else "") + (
+                f"[worker cancelled: over its {tmo:g}s wall-clock deadline "
+                "(cfg.worker_timeout) — the text above is partial work, not an answer]")
+            res["status"] = "timeout"
+            res["ok"] = False
+            # the deadline cancels through the worker's own stop event, so the
+            # worker closed its hub record as a user stop: say what happened
+            try:
+                from ..ui_stamp import hub_mark
+                ag = handle.get("agent")
+                if ag is not None:
+                    hub_mark(ag, status="timeout",
+                             result=f"[timed out after {tmo:g}s]")
+            except Exception:
+                pass
+        return res
 
     def _one_inner(spec):
         try:
@@ -415,7 +686,9 @@ def _task(args, ctx):
         # Divide-et-impera continuation: a worker that merely ran out of
         # budget gets ITS OWN PROGRESS handed back with a doubled budget on
         # the same model — cheaper and steadier than restarting from zero.
+        continued = False    # a job gets at most 2 attempts past the drop retry
         if res.get("status") == "limit":
+            continued = True
             try:
                 base = int(spec.get("max_steps") or 0) or int(
                     getattr(ctx.cfg, "worker_max_steps", 15) or 15)
@@ -443,8 +716,12 @@ def _task(args, ctx):
         # half-answer from a small model it mis-picked.
         # Never for a usage/rate limit or 'prompt too long' (no model fixes it),
         # and never onto Claude the user did not ask for in this chat.
+        # A continuation already gave this job its second attempt on its own
+        # model; escalating after it would be a THIRD run, on the strongest and
+        # often paid model, for the same half-answer. The orchestrator model is
+        # for a job that failed outright, not one that already resumed.
         if (not res.get("ok") and res.get("status") in ("limit", "error", "stuck")
-                and not _unfixable_error(res)):
+                and not continued and not _unfixable_error(res)):
             strong = str(getattr(ctx.cfg, "orchestrator_model", "") or "").strip()
             try:
                 unasked = bool(strong) and _claude_unasked(
@@ -516,6 +793,10 @@ def _task(args, ctx):
 
         results: dict[int, dict] = {}
         seq_of: dict[int, int] = {}     # task number = start order (stable labels)
+        handles: dict[int, dict] = {}   # i -> the worker's mailbox (see one())
+        t0 = time.monotonic()
+        deadline = _worker_timeout(ctx)
+        _emit()                         # batch start: every row queued
         done: set[int] = set()
         started_any = False
         stopped = False
@@ -531,12 +812,24 @@ def _task(args, ctx):
             head = ("EARLIER WAVE REPORTS" if deps[i] == barrier else
                     "DEPENDENCY REPORTS (" +
                     ", ".join(f"task {seq_of[j]}" for j in ds) + ")")
-            return (f"{head} (already finished):\n---\n"
-                    + "\n".join(f"task {seq_of[j]} ({results[j].get('status', '?')}): "
-                                 f"{str(results[j].get('report') or '')[:2000]}" for j in ds)
-                    + "\n---\nYour job:\n")
+            def _cut(j: int) -> str:
+                # a dependency report that gets cut must stay readable: the
+                # full text goes to a file and the cut names it, or the
+                # downstream worker silently loses the tail of its input
+                rep = str(results[j].get("report") or "")
+                if len(rep) > 2000:
+                    path = _save_report(ctx, rep, seq_of.get(j, j + 1))
+                    rep = _cut_report(rep, 2000) + (
+                        f"\n[cut — full report of task {seq_of.get(j, j + 1)} in "
+                        f"{path}, open it with read_file]" if path
+                        else "\n[report truncated]")
+                return (f"task {seq_of.get(j, j + 1)} "
+                        f"({results[j].get('status', '?')}): {rep}")
 
-        with ThreadPoolExecutor(max_workers=cap) as pool:
+            return (f"{head} (already finished):\n---\n"
+                    + "\n".join(_cut(j) for j in ds) + "\n---\nYour job:\n")
+
+        with _pool(cap) as pool:
             futs: dict = {}
             while True:
                 # a stop pressed mid-run: let the running workers finish, start
@@ -558,7 +851,12 @@ def _task(args, ctx):
                             blk = dep_block(i)
                             if blk:
                                 p["prompt"] = blk + str(p.get("prompt") or "")
-                            futs[pool.submit(one, p, ev)] = i
+                            h = {"i": i, "t0": time.monotonic(),
+                                 "on_note": _worker_note,
+                                 "deadline": threading.Event()}
+                            handles[i] = h
+                            _worker_begin(i, seq)
+                            futs[pool.submit(one, p, ev, h)] = i
                 if not futs:
                     if not pending or stopped:
                         break
@@ -567,7 +865,9 @@ def _task(args, ctx):
                                  f"'needs' of task {i + 1} to break it")
                     deps[i] = set()
                     continue
-                finished, _ = wait(list(futs), return_when=FIRST_COMPLETED)
+                # a timed wait, so a worker that never comes back (it ignored
+                # its cancel event) still lets this loop run its deadline sweep
+                finished, _ = wait(list(futs), timeout=0.5, return_when=FIRST_COMPLETED)
                 for fu in finished:
                     i = futs.pop(fu)
                     try:
@@ -577,6 +877,44 @@ def _task(args, ctx):
                                       "status": "error", "model": "", "steps": 0,
                                       "ok": False}
                     done.add(i)
+                    _worker_end(i, results[i])
+                if deadline > 0:
+                    # The deadline fired and the worker is still not back after
+                    # the grace: write its timeout report here (keeping what it
+                    # already delivered) and take its slot back, so neither the
+                    # worker budget nor the batch waits on a wedged thread. The
+                    # thread keeps running as a straggler; its own release is a
+                    # no-op, because one() finds the box cleared (_steal_slot).
+                    for fu, i in list(futs.items()):
+                        h = handles.get(i) or {}
+                        box = h.get("box")
+                        if not h.get("timed_out") or not isinstance(box, dict):
+                            continue
+                        try:
+                            slots = getattr(ctx, "_worker_slots", None)
+                            if slots is None:
+                                closed = bool(box.get("closed"))
+                            else:
+                                with _slots_cond(slots):
+                                    closed = bool(box.get("closed"))
+                        except Exception:
+                            closed = True
+                        if closed:
+                            continue    # its finally ran: the result is on its way
+                        if time.monotonic() - h.get("t_out", t0) <= _TIMEOUT_GRACE:
+                            continue
+                        futs.pop(fu)
+                        _steal_slot(ctx, box)
+                        body = _partial_report(h)
+                        results[i] = {"report": ((body + "\n") if body else "") + (
+                                      f"[worker cancelled: over its {deadline:g}s "
+                                      "wall-clock deadline (cfg.worker_timeout) — the "
+                                      "text above is partial work, not an answer]"),
+                                      "status": "timeout",
+                                      "model": str(specs[i].get("model") or ""),
+                                      "steps": 0, "ok": False}
+                        done.add(i)
+                        _worker_end(i, results[i])
             if stopped:
                 for i in sorted(pending):
                     w = int(specs[i].get("wave") or 0)
@@ -584,7 +922,9 @@ def _task(args, ctx):
                                   "[stopped before it started]",
                                   "status": "stopped", "model": str(specs[i].get("model") or ""),
                                   "steps": 0, "ok": False}
+                    _worker_end(i, results[i])   # never a "queued" row at the end
 
+        _emit()      # the last row is in: refresh the counts before the summary
         # every report must survive the tool-result limit: past ~5 tasks full
         # reports would be cut in the middle of the batch, so share the room
         # A steer or the Background button can turn this batch into a job read
@@ -602,7 +942,7 @@ def _task(args, ctx):
             report = str(res.get("report", ""))
             if len(report) > room:
                 path = _save_report(ctx, report, n)
-                report = report[:room] + (
+                report = _cut_report(report, room) + (
                     f"\n[report truncated — full text in {path}, open it with read_file]"
                     if path else "\n[report truncated]")
             status = res.get("status", "?")
@@ -618,9 +958,32 @@ def _task(args, ctx):
                          "do the rest yourself, or say so in your summary]")
             blocks.append(f"{head}\n{report}")
         out = "\n\n".join(blocks)
-        if notes:
-            out += "\n\n(" + "; ".join(notes) + ")"
-        return out
+        # the whole batch can still overflow the tool-result budget (that is
+        # what the jobs(read) room above sizes for): save it whole and point at
+        # the file, instead of losing the last workers in silence
+        # the scoreboard goes first: the one line the orchestrator reads
+        sts = {i: _worker_status(results[i]) for i in results}
+        nd = sum(1 for s in sts.values() if s == "done")
+        nt = sum(1 for s in sts.values() if s == "timeout")
+        bad = [f"{seq_of.get(i, i + 1)}:"
+               + " ".join(str(specs[i].get("prompt") or "").split())[:30]
+               for i in sorted(sts) if sts[i] not in ("done", "timeout")]
+        shown = bad[:8] + ([f"+{len(bad) - 8} more"] if len(bad) > 8 else [])
+        score = (f"{len(sts)} workers: {nd} done, {len(bad)} failed"
+                 + (f" ({', '.join(shown)})" if bad else "")
+                 + f", {nt} timed out, elapsed {time.monotonic() - t0:.0f}s")
+        tail = ("\n\n(" + "; ".join(notes) + ")") if notes else ""
+        # size the cut for EVERYTHING around it (scoreboard, notes, the pointer
+        # itself): otherwise the agent's own result cut lands on the
+        # "[batch cut — ... in <path>]" line and the pointer is lost
+        room_all = max(200, total - len(score) - len(tail) - 240)
+        if len(out) > room_all:
+            path = _save_report(ctx, out, 0)
+            out = out[:room_all] + (
+                f"\n[batch cut — the full merged report is in {path}, "
+                "open it with read_file]" if path else "\n[batch truncated]")
+        _emit(final=True)
+        return score + "\n\n" + out + tail
 
     class _BgStop:
         """Stop check for a batch: its own cancel event, or the tree-wide Stop

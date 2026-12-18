@@ -50,7 +50,7 @@ HELP_TEXT = ("""/help · /tools · /model [name] · /vision on|off · /yes (togg
 /capture [id] (turn this session into a replayable bench task) ·
 /context · /agents [id] (worker graph / one worker's transcript) · /rag status|add <path> [glob]|remove <path>|rebuild|search <q>|embed [model|download <model>|off] ·
 /memory [list|show|add [kind] <text>|forget <id>|search <q>] (what the agent remembers) ·
-/jobs · /job <id> [read|kill|wait [s]] (background jobs) ·
+/jobs · /job <id> [read|kill|wait [s]] (background jobs) · /swarm [on|off] (fan out by default) ·
 /init (draft a CLAUDE.md for this repo; a line starting with '# ' quick-adds a bullet to it) ·
 /commands (list custom commands from .godgpt/commands/) · /plugins (tool plugins) · /profile (save settings under a name, use them in other projects) · /trust [off] (let this folder's plugins, hooks and MCP servers run) · /img <path> · /files <p1> <p2>
 (stage media for the next message) · /clear · /exit.
@@ -173,6 +173,7 @@ class ConsoleUI:
         self._agent_seen = set()   # (id, status) pairs already printed
         self._agent_known = set()  # ids we have announced
         self._job_seen = set()     # (job id, status) pairs already printed
+        self._batch_seen = set()   # (batch id, counts...) already printed
         self.run_tools = 0         # per-turn counters for the reflector
         self.run_fails = 0
 
@@ -328,6 +329,36 @@ class ConsoleUI:
 
     def job_output(self, job_id, stream, text):
         pass          # too noisy for the terminal; jobs(action='read') has it
+
+    # -- swarm fan-out ---------------------------------------------------------
+    def batch_progress(self, payload):
+        """One compact line per CHANGE of the counts (tools/task.py emits the
+        same payload the webview gets as the SSE event "batch"). Quiet between
+        changes: a 24-worker fan-out would otherwise print on every start."""
+        try:
+            done = int(payload.get("done") or 0)
+            total = int(payload.get("total") or 0)
+            failed = int(payload.get("failed") or 0)
+            running = int(payload.get("running") or 0)
+            queued = int(payload.get("queued") or 0)
+            final = bool(payload.get("final"))
+            key = (str(payload.get("batch")), done, failed, running, queued, final)
+            if key in self._batch_seen:
+                return
+            self._batch_seen.add(key)
+            try:
+                secs = int(float(payload.get("elapsed") or 0))
+            except (TypeError, ValueError):
+                secs = 0
+            tail = f"{secs // 60}:{secs % 60:02d}"
+            print(C.cyan("  ⛓") + C.dim(
+                f" swarm {done}/{total} done"
+                + (f", {failed} failed" if failed else "")
+                + (f", {running} running" if running and not final else "")
+                + (f", {queued} queued" if queued and not final else "")
+                + f", {tail}" + (" · done" if final else "")))
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -1016,6 +1047,18 @@ def _repl(ctx, agent, ui) -> int:
                         ui.error(f"plugin {e}")
                 except Exception as e:
                     ui.error(f"plugins: {e}")
+            elif cmd == "swarm":
+                arg = rest.strip().lower()
+                if arg in ("on", "off"):
+                    agent.set_swarm(arg == "on")
+                elif arg:
+                    ui.note("usage: /swarm [on|off]")
+                else:
+                    agent.set_swarm(not getattr(agent, "swarm", False))
+                ui.note("swarm mode ON — fanning out with the task tool is the "
+                        "default; workers report as 'swarm n/m done' lines"
+                        if getattr(agent, "swarm", False)
+                        else "swarm mode OFF — solo work unless you ask for a fan-out")
             elif cmd == "plan":
                 ctx.plan_mode = not ctx.plan_mode
                 ui.note("plan mode ON — read-only; I will research and present a plan"
@@ -1126,7 +1169,7 @@ def _repl(ctx, agent, ui) -> int:
                 except OSError:
                     archived = ""
                 ctx.todo = []
-                agent = Agent(ctx)
+                agent = Agent(ctx, swarm=bool(getattr(agent, "swarm", False)))
                 staged = []
                 ui.note("new conversation" +
                         (f" — previous archived to {archived}" if archived else ""))
@@ -1212,7 +1255,10 @@ def main(argv=None) -> int:
     ap.add_argument("-u", "--unattended", action="store_true",
                     help="autopilot: re-prompt the agent every turn until the plan is done (overnight mode)")
     ap.add_argument("--swarm", action="store_true",
-                    help="swarm mode: parallel fan-out via the task tool is the default (prompt mode, no caps)")
+                    help="swarm mode: parallel fan-out via the task tool is the default "
+                         "(off unless the config key \"swarm\" says otherwise)")
+    ap.add_argument("--no-swarm", action="store_true",
+                    help="start without swarm mode even if config sets \"swarm\": true")
     ap.add_argument("--max-turns", type=int, default=0, help="unattended: turn cap (0 = unlimited)")
     ap.add_argument("--max-minutes", type=int, default=480, help="unattended: time cap in minutes")
     ap.add_argument("--serve", action="store_true", help="serve the agent over HTTP + SSE (see /api/events)")
@@ -1611,13 +1657,10 @@ def main(argv=None) -> int:
             print("unattended: forced exit")
         return 0
 
-    if args.swarm:
-        try:
-            agent = Agent(ctx, swarm=True)
-        except TypeError:  # agent.py predates the swarm kwarg
-            agent = Agent(ctx)
-    else:
-        agent = Agent(ctx)
+    # swarm: the flag wins, else the config default (the REPL's /swarm and the
+    # per-chat server switch can still change it mid-session)
+    _sw = bool(args.swarm or (getattr(cfg, "swarm", False) and not args.no_swarm))
+    agent = Agent(ctx, swarm=_sw)
     if args.continue_:
         block = _continue_block(cfg)
         if block:

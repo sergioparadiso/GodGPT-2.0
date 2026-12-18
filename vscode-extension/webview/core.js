@@ -733,9 +733,15 @@
       .then(function (r) { if (!r.ok) { throw new Error(String(r.status)); } })
       .catch(function () { toast('could not save the swarm choice on the server', 'warn'); });
   });
-  var swarmLbl = el('label', 'unatt', 'swarm');
+  var swarmLbl = el('label', 'unatt swarmpill', '⚡ Swarm');
   swarmLbl.title = 'Persistent fan-out mode: the agent delegates to parallel workers by default — researchers, builders, testers — and reconciles their reports (the xQc move: swarm it hard)';
-  swarmLbl.insertBefore(swarmChk, swarmLbl.firstChild);
+  // the box stays the state holder (id, persistence, /api/swarm POST, send.js
+  // all read swarmChk.checked); it is visually hidden inside the pill, and the
+  // active look is pure CSS on :checked, so refreshState's assignments light
+  // the pill up too (see .swarmpill in style.css).
+  swarmChk.id = 'swarm-toggle';
+  swarmChk.setAttribute('aria-label', 'swarm');   // the pill's text is a span, keep the name
+  swarmLbl.appendChild(swarmChk);
   var sendBtn = el('button', 'send', 'Send');
   sendBtn.disabled = true;
   // Steer: interrupt the run now and make this message the next thing it does
@@ -941,6 +947,15 @@
   mcpIn.spellcheck = false;
   mcpIn.placeholder = '{}';
   setRow('MCP servers', mcpIn, 'JSON: {"name": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "C:\\\\path"], "enabled": true}} — external tool servers; disabled entries are never started');
+  // Live status of those servers (GET /api/mcp + SSE 'mcp'), right under the
+  // JSON it describes: one row per server with a dot, tool count, call/failure
+  // counters, the last error, its stderr tail and a Restart button. settings.js
+  // fills it (it owns the Settings tab); this file only reserves the slot so
+  // the panel sits next to the textarea instead of at the end of the form.
+  var mcpPanel = el('div', 'mcpservers');
+  mcpPanel.id = 'mcp-panel';
+  mcpPanel.setAttribute('role', 'status');
+  setRow('MCP status', mcpPanel, 'running external tool servers of this project — restart one here after you fix its config');
   var orchIn = el('input', 'setin');
   orchIn.placeholder = 'e.g. a stronger model id or profile name (blank = off)';
   setRow('orchestrator model', orchIn, 'workers that hit their step limit or crash are retried once on this stronger model — the core of the auto-escalation');
@@ -1538,6 +1553,11 @@
         swarmChk.checked = false;
       }
       state.syncSwarm = false;
+      // swarm fan-outs still running: rebuild their progress lines (strip.js)
+      if (Array.isArray(s.batches) && typeof batchesResync === 'function') {
+        try { batchesResync(s.batches); }
+        catch (e) { if (window.console) { console.error('batch resync failed:', e); } }
+      }
       if (state.busy) { busyStatus(); } else { setStatus(state.connected ? 'ready' : 'disconnected'); }
       updateChatPoll();
     }).catch(function (e) {
@@ -1951,7 +1971,8 @@
     es = new EventSource(API + '/api/events?session=' + encodeURIComponent(state.chat));
     // every event re-arms the stall watchdog
     ['delta', 'reasoning', 'tool_start', 'tool_end', 'tool_output', 'media', 'info', 'agents', 'agents_reset', 'board',
-     'user_msg', 'approval_req', 'ask_req', 'done', 'job', 'job_output', 'plan', 'diff', 'usage', 'agent_final']
+     'user_msg', 'approval_req', 'ask_req', 'done', 'job', 'job_output', 'plan', 'diff', 'usage', 'agent_final',
+     'mcp', 'batch']
       .forEach(function (n) {
         es.addEventListener(n, function () {
           state.lastActivity = Date.now();
@@ -2038,6 +2059,19 @@
       }
     });
     es.addEventListener('job_output', function (e) { jobOutput(parse(e.data)); });
+    // swarm fan-out progress (one task tool = one batch): the line + bar lives
+    // in the delegation group head or the worker strip (strip.js)
+    es.addEventListener('batch', function (e) {
+      try { batchEvent(parse(e.data)); }
+      catch (err) { if (window.console) { console.error('batch event failed:', err); } }
+    });
+    // MCP servers changed (start/stop/restart/crash): refresh the Settings panel
+    es.addEventListener('mcp', function (e) {
+      var d = parse(e.data);
+      if (Array.isArray(d && d.servers) && typeof mcpStatusPaint === 'function') {
+        mcpStatusPaint(d.servers);
+      }
+    });
     // worker plans arrive with worker:true and stay out of the main plan (plan.js)
     es.addEventListener('plan', function (e) { planEvent(parse(e.data)); });
     es.addEventListener('restarting', function (e) {

@@ -3047,3 +3047,146 @@ body.vscode-high-contrast-light .bdnode.st-running {
 /* the jump pill's own strip (core.js showJump): the log stops above it */
 .logwrap.pillon > .log { margin-bottom: 28px; }
 .logwrap.pillon > .jumpbtn { bottom: 4px; }
+
+/* ---------- MCP calls, MCP status panel, swarm batch progress, Swarm pill
+   (webview items 1-5; every new class is scoped under its own parent) ---------- */
+
+/* 1. an MCP tool row in focus mode: '🔌 [filesystem] read file src/a.js'.
+   The server name is a chip so a foreign call never reads as a built-in. */
+.toolrow .thuman .mcpbadge {
+  display: inline-block;
+  margin: 0 4px 0 0;
+  padding: 0 5px;
+  border: 1px solid var(--vscode-panel-border, #4a4a4a);
+  border-radius: 7px;
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--vscode-descriptionForeground);
+  background: var(--vscode-badge-background, rgba(128,128,128,0.2));
+  max-width: 45%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  vertical-align: baseline;
+}
+
+/* 2. MCP status panel (Settings, under the MCP JSON textarea) */
+.mcpservers { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.mcpservers.empty { display: none; }   /* nothing reported: keep the form tight */
+.mcpservers .mcprow {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 8px;
+  min-width: 0;
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  border-left: 2px solid var(--vscode-descriptionForeground, #888);
+  border-radius: 5px;
+  padding: 4px 7px;
+  font-size: 12px;
+}
+.mcpservers .mcprow.st-good { border-left-color: var(--vscode-charts-green, #89d185); }
+.mcpservers .mcprow.st-bad { border-left-color: var(--vscode-errorForeground); }
+.mcpservers .mcpdot { flex: 0 0 12px; text-align: center; color: var(--vscode-descriptionForeground); }
+.mcpservers .mcprow.st-good .mcpdot { color: var(--vscode-charts-green, #89d185); }
+.mcpservers .mcprow.st-bad .mcpdot { color: var(--vscode-errorForeground); }
+.mcpservers .mcpname { flex: 0 1 auto; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mcpservers .mcpcnt { flex: 1 1 auto; min-width: 0; font-size: 10px; color: var(--vscode-descriptionForeground); }
+.mcpservers .mcperr {
+  flex: 1 0 100%;
+  font-size: 11px;
+  color: var(--vscode-errorForeground);
+  overflow-wrap: anywhere;
+}
+.mcpservers .mcptail { flex: 1 0 100%; min-width: 0; }
+.mcpservers .mcptail > summary { font-size: 10px; color: var(--vscode-descriptionForeground); cursor: pointer; }
+.mcpservers .mcptail > pre {
+  max-height: 140px; overflow: auto; margin: 2px 0 0;
+  font-size: 10px; white-space: pre-wrap; overflow-wrap: anywhere;
+  background: var(--vscode-textCodeBlock-background, rgba(128,128,128,0.1));
+  padding: 4px 6px; border-radius: 4px;
+}
+.mcpservers .mcprestart { flex: 0 0 auto; }
+.mcpservers .mcpservers-none { font-size: 11px; color: var(--vscode-descriptionForeground); }
+
+/* 3. swarm batch progress: '⚡ swarm 5/8 · 1 failed · 1:12' plus a thin bar.
+   Hosted by a delegation group head (.aggh) or by the worker strip. */
+.aggh .wsbatch, .workerstrip .wsbatch {
+  flex: 0 0 auto;
+  display: flex; align-items: center; gap: 6px;
+  min-width: 0;
+  font-size: 10px;
+  color: var(--vscode-descriptionForeground);
+  font-variant-numeric: tabular-nums;
+}
+.workerstrip .wsbbatches { flex: 0 0 auto; }
+.workerstrip .wsbatch { padding: 3px 6px; border-top: 1px solid var(--vscode-panel-border, #3c3c3c); }
+.aggh .wsbatch { margin-left: 6px; }
+.aggh.hasbatch .aggact { flex: 0 1 auto; }
+.workerstrip .wsbatch .wsbtext, .aggh .wsbatch .wsbtext {
+  flex: 0 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.workerstrip .wsbatch .wsbbar, .aggh .wsbatch .wsbbar {
+  flex: 1 1 40px; min-width: 24px; max-width: 120px; height: 3px;
+  border-radius: 2px;
+  background: rgba(128,128,128,0.22);
+  overflow: hidden;
+}
+.workerstrip .wsbatch .wsbbar > i, .aggh .wsbatch .wsbbar > i {
+  display: block; height: 100%; width: 0;
+  background: var(--vscode-charts-purple, #b180d7);
+  transition: width 0.3s ease;
+}
+.workerstrip .wsbatch.hasfail .wsbbar > i, .aggh .wsbatch.hasfail .wsbbar > i {
+  background: var(--vscode-inputValidation-warningForeground, #cca700);
+}
+.workerstrip .wsbatch.hasfail .wsbtext, .aggh .wsbatch.hasfail .wsbtext {
+  color: var(--vscode-inputValidation-warningForeground, #cca700);
+}
+.workerstrip .wsbatch.final .wsbbar > i, .aggh .wsbatch.final .wsbbar > i {
+  background: var(--vscode-charts-green, #89d185);
+}
+.workerstrip .wsbatch.final .wsbtext, .aggh .wsbatch.final .wsbtext { opacity: 0.8; }
+/* a worker a batch says went wrong keeps the highlight after the strip
+   repaints (its hub status may already read done) — the batch is the authority */
+.workerstrip .wsrow.wsb-failed { border-left-color: var(--vscode-errorForeground); }
+.workerstrip .wsrow.wsb-failed .wsicon { color: var(--vscode-errorForeground); }
+.workerstrip .wsrow.wsb-timeout { border-left-color: var(--vscode-inputValidation-warningForeground, #cca700); }
+.workerstrip .wsrow.wsb-timeout .wsicon { color: var(--vscode-inputValidation-warningForeground, #cca700); }
+
+/* 4. the swarm checkbox as a pill toggle. The box stays the state holder
+   (id, persistence, /api/swarm), visually hidden inside the label; the
+   :checked state lights the pill, so refreshState's syncs light it too. */
+.swarmpill {
+  gap: 0;
+  padding: 1px 9px;
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  border-radius: 10px;
+  user-select: none;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.swarmpill:hover { border-color: var(--vscode-focusBorder, #007fd4); color: var(--vscode-foreground); }
+.swarmpill > input[type="checkbox"] {
+  position: absolute;      /* keeps focus + keyboard toggling, drops the box */
+  width: 1px; height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+.swarmpill:has(> input:checked) {
+  background: var(--vscode-badge-background, rgba(177,128,215,0.25));
+  border-color: var(--vscode-charts-purple, #b180d7);
+  color: var(--vscode-foreground);
+  font-weight: 600;
+}
+.swarmpill:has(> input:focus-visible) { outline: 1px solid var(--vscode-focusBorder, #007fd4); }
+/* no :has() support: fall back to the plain checkbox look, still usable */
+@supports not selector(:has(*)) {
+  .swarmpill { gap: 4px; }
+  .swarmpill > input[type="checkbox"] { position: static; width: auto; height: auto; opacity: 1; pointer-events: auto; }
+}
+
+/* 5. the 'timeout' worker status: same glyph-not-colour rule as the rest of
+   the status vocabulary (⏱ in agents.js / board.js). */
+.workerstrip .wsrow.st-timeout .wsicon { color: var(--vscode-inputValidation-warningForeground, #cca700); }
+.workerstrip .wsrow.st-timeout { border-left-style: dashed; }
+.agnode.st-timeout { border-left-color: var(--vscode-inputValidation-warningForeground, #cca700); border-style: dashed; }
+.agnode.st-timeout .agic, .agnode.st-timeout .agst { color: var(--vscode-inputValidation-warningForeground, #cca700); }
+.bdnode.st-timeout { border-color: var(--vscode-inputValidation-warningForeground, #cca700); border-left-color: var(--vscode-inputValidation-warningForeground, #cca700); border-style: dashed; }
+.bdnode.st-timeout .bdnic { color: var(--vscode-inputValidation-warningForeground, #cca700); }
+.bdedge.st-timeout { stroke: var(--vscode-inputValidation-warningForeground, #cca700); opacity: 0.7; }

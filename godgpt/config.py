@@ -39,6 +39,7 @@ MANAGED_KEYS = ("provider", "base_url", "model", "tool_mode", "vision", "num_ctx
                 "claude_enabled", "self_improve", "parallel_reads", "orchestrator_model",
                 "auto_rag", "roles", "fallback_models", "allowed_tools", "api_key",
                 "tool_search", "core_tools",
+                "swarm", "worker_timeout", "swarm_max_total_workers", "mcp_timeout",
                 "free_keys", "free_accounts", "free_order", "free_exclude", "free_models")
 
 _EP_FIELDS = ("provider", "base_url", "api_key", "model", "tool_mode", "vision", "context")
@@ -86,6 +87,14 @@ class Config:
     max_workers: int = 4           # parallel task workers per fan-out
     max_delegate_depth: int = 1    # worker levels: 1=flat, 2=managers may staff their own team
     max_total_workers: int = 0     # live workers tree-wide at once (0 = unlimited)
+    # swarm mode: fanning out with the task tool is the default (prompt.py
+    # SWARM_EXTRA). With it on and max_total_workers left at 0, the tree-wide
+    # cap becomes swarm_max_total_workers — a wide fan-out still cannot fork
+    # the machine. worker_timeout is each worker's wall-clock deadline.
+    swarm: bool = False            # CLI --swarm · REPL /swarm · per-chat switch
+    worker_timeout: float = 1800.0  # seconds per worker before it is cancelled (0 = off; role 'manager' is exempt, its workers carry their own)
+    swarm_max_total_workers: int = 24  # tree-wide worker cap while swarm is on
+    mcp_timeout: float = 60.0      # seconds per MCP tools/call round trip
     worker_roles: dict = field(default_factory=dict)  # custom departments: {name: {persona, tools}}
     mcp_servers: dict = field(default_factory=dict)   # MCP servers: {name: {command, args, env, enabled}}
     fallback_models: list = field(default_factory=list)  # retry order when the main model errors (max 8)
@@ -183,6 +192,7 @@ def _from_dict(cfg: Config, d: dict) -> Config:
               "tool_result_chars", "audio_transcription", "stt", "fallback_models",
               "port", "host", "auto_restart", "folders", "phone_port", "phone_https",
               "tool_search", "core_tools",
+              "swarm", "worker_timeout", "swarm_max_total_workers", "mcp_timeout",
               "free_keys", "free_accounts", "free_order", "free_exclude", "free_models"):
         if k in d:
             kwargs[k] = d[k]

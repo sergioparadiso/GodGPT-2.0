@@ -41,10 +41,10 @@
   // Status vocabulary shared with the Board map (board.js BD_STATUS) and the
   // chat strip: state -> glyph -> class st-<state>. Every state has its own
   // glyph so status never rests on colour alone.
-  var STATUS_ICON = { running: '\u25CF', idle: '\u25CC', done: '\u2713', error: '\u2716', limit: '\u26A0', stopped: '\u25A0' };
-  var STATUS_WORD = { running: 'running', idle: 'idle', done: 'done', error: 'error', limit: 'hit its limit', stopped: 'stopped' };
+  var STATUS_ICON = { running: '\u25CF', idle: '\u25CC', done: '\u2713', error: '\u2716', limit: '\u26A0', stopped: '\u25A0', timeout: '\u23F1' };
+  var STATUS_WORD = { running: 'running', idle: 'idle', done: 'done', error: 'error', limit: 'hit its limit', stopped: 'stopped', timeout: 'timed out' };
   // live work first, then finished trouble, then clean finishes
-  var STATUS_RANK = { running: 0, idle: 1, error: 2, limit: 3, stopped: 4, done: 5 };
+  var STATUS_RANK = { running: 0, idle: 1, error: 2, limit: 3, timeout: 4, stopped: 5, done: 6 };
   // Ids collide across chats (every chat has its own main, 1, 2…), so records
   // are keyed chat/id — the shape of board.js key(chat, id) in all-chats mode.
   // A record without a chat tag came from this chat's own stream/snapshot.
@@ -72,7 +72,7 @@
     var t = r && typeof r.result === 'string' ? r.result.replace(/\s+/g, ' ').trim() : '';
     if (!t || agNum(r.ended) === null) { return null; }
     var st = String(r.status || '');
-    return { ok: !(st === 'error' || st === 'limit' || st === 'stopped' || AG_BAD_RE.test(t)), text: t };
+    return { ok: !(st === 'error' || st === 'limit' || st === 'stopped' || st === 'timeout' || AG_BAD_RE.test(t)), text: t };
   }
   // the span Agents rows and Board chips carry; live ones tick via agTick
   function agElapsedSpan(cls, r) {

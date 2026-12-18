@@ -163,7 +163,8 @@
     done: { icon: '\u2713', word: 'done' },
     error: { icon: '\u2716', word: 'error' },
     limit: { icon: '\u26A0', word: 'hit its limit' },
-    stopped: { icon: '\u25A0', word: 'stopped' }
+    stopped: { icon: '\u25A0', word: 'stopped' },
+    timeout: { icon: '\u23F1', word: 'timed out' }
   };
   function bdStatus(s) { return BD_STATUS[s] || { icon: '\u25CB', word: String(s || 'idle') }; }
   function bdK(n) {

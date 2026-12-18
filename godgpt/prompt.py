@@ -138,6 +138,7 @@ WORKER_EXTRA = (
     "- Do exactly that job with the fewest tool calls that give a trustworthy answer.\n"
     "- Your final plain-text message is your report: findings with path:line references, "
     "what you did, what you could not do. No pleasantries.\n"
+    "- Start the report with a 'SUMMARY:' paragraph (under ~600 chars: the key findings or edits with path:line), details after it. Long reports get cut, and the orchestrator must not have to re-read the code to recover your conclusions.\n"
     "- You cannot ask the user anything; state assumptions in the report.\n"
     "- You have a hard step limit. Spend it on the answer, not on exploration."
 )

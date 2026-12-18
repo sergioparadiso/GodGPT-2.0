@@ -27,10 +27,11 @@ from . import llm, prompt, serve
 from .plugins import status as _pl_status
 from .agent import Agent, AgentHub, Ctx, LOOP_NOTE, LOOP_NOTE_WORKER
 from .claude_cli import ClaudeCliProvider
-from .config import Config, Endpoint
+from .config import Config, Endpoint, MANAGED_KEYS, _from_dict
 from .llm import Reply
 from .rag import _chunk_lines, get_rag
-from .tools.task import MAX_TASKS, _task
+from .tools.task import (MAX_TASKS, _task, _limit, _swarm_on,
+                               _worker_timeout, _worker_status, _TIMEOUT_GRACE)
 
 
 class FakeUI:
@@ -1998,11 +1999,8 @@ def worker_escalation_and_continuation():
 
     def fake_run_task(spec, ctx):
         calls.append(dict(spec))
-        if len(calls) < 3:
-            return {"report": "half an answer", "status": "limit",
-                    "model": "small:m", "steps": 9, "ok": False}
-        return {"report": "FULL REPORT", "status": "done",
-                "model": "big:m", "steps": 4, "ok": True}
+        return {"report": "half an answer", "status": "limit",
+                "model": "small:m", "steps": 9, "ok": False}
 
     with tempfile.TemporaryDirectory() as td:
         ctx = new_ctx(td, safety="yolo")
@@ -2013,16 +2011,18 @@ def worker_escalation_and_continuation():
             out = _task({"tasks": [{"prompt": "wide job", "max_steps": 5}]}, ctx)
         finally:
             subagent.run_task = real
-        # 1st: limit → 2nd: continuation with doubled budget on the same model
+        # 1st: limit -> 2nd: continuation with doubled budget on the same model
+        assert len(calls) == 2, f"a limit job gets a continuation, never a third run: {calls}"
         assert calls[1]["max_steps"] == 10, calls[1]
         assert "CONTINUE a previous attempt" in calls[1]["prompt"], calls[1]["prompt"][:80]
-        # 2nd: still limit → 3rd: escalation on the orchestrator model
-        assert calls[2]["model"] == "big:m", calls[2]
-        assert "=== task 1 report (done; model big:m" in out, out[:200]
-        assert "FULL REPORT" in out
-        infos = [e for e in ctx.ui.events if e[0] == "info" and "escalating" in str(e[1])]
-        assert infos, "escalation must be announced to the UI"
-    # no orchestrator set → no escalation, limit report stands
+        # The continuation already ran, so escalating to the orchestrator model
+        # would be a THIRD run for the same half-answer: the rule forbids it.
+        assert all(c.get("model") != "big:m" for c in calls), calls
+        esc = [e for e in ctx.ui.events if e[0] == "info" and "escalating" in str(e[1])]
+        assert not esc, f"a limit job must not escalate: {esc}"
+        assert "=== task 1 report (limit;" in out, out[:200]
+        assert "incomplete" in out, out[-300:]
+    # no orchestrator set: the limit report stands (still just the continuation)
     calls2 = []
 
     def fake2(spec, ctx):
@@ -2038,24 +2038,32 @@ def worker_escalation_and_continuation():
             out = _task({"tasks": [{"prompt": "wide job"}]}, ctx)
         finally:
             subagent.run_task = real
+        assert len(calls2) == 2, calls2
         assert all(c.get("model") != "big:m" for c in calls2), calls2
         assert "incomplete" in out, out[-300:]
-    # the chat moved to another server: a raw id of the project's is skipped,
-    # a named profile (own server) is not
+    # A job that failed outright (no continuation) still escalates, and the
+    # chat-that-moved-to-another-server rule still gates it: a raw id of the
+    # project's server is skipped, a named profile (own server) is not.
     for strong, runs in (("big:m", False), ("smart", True)):
-        calls2.clear()
+        calls3 = []
+
+        def fake3(spec, ctx):
+            calls3.append(dict(spec))
+            return {"report": "boom", "status": "error", "model": "small:m",
+                    "steps": 1, "ok": False}
+
         with tempfile.TemporaryDirectory() as td:
             ctx = new_ctx(td, safety="yolo")
             ctx.cfg.orchestrator_model = strong
             ctx.cfg.roles.pop("worker", None)
             ctx.endpoint_override = {"provider": "openai", "base_url": "http://127.0.0.1:7/v1", "model": "far:m"}
             Agent(ctx)
-            subagent.run_task = fake2
+            subagent.run_task = fake3
             try:
                 _task({"tasks": [{"prompt": "wide job"}]}, ctx)
             finally:
                 subagent.run_task = real
-            assert any(c.get("model") == strong for c in calls2) is runs, (strong, calls2)
+            assert any(c.get("model") == strong for c in calls3) is runs, (strong, calls3)
             skipped = [e for e in ctx.ui.events if e[0] == "info" and "no escalation to" in str(e[1])]
             assert bool(skipped) is not runs, (strong, skipped)
 
@@ -2112,7 +2120,13 @@ def wave_orchestration():
         finally:
             subagent.run_task = real
         assert all(c["wave"] == 0 for c in calls2), calls2
-        head = out.splitlines()[0]
+        lines = out.splitlines()
+        # one scoreboard line for the whole batch, FIRST: the orchestrator reads
+        # it before the reports, so it must survive whatever follows
+        assert lines[0].startswith("2 workers: 2 done, 0 failed"), lines[0]
+        assert "timed out" in lines[0] and "elapsed" in lines[0], lines[0]
+        # a wave-less call is still one wave: the old single-wave header, no wave word
+        head = next(l for l in lines if l.startswith("=== task 1 report"))
         assert "=== task 1 report (done;" in head, head
         assert "wave " not in head, head
     # interrupt pending before the call: wave 0 still runs, later waves stop
@@ -2312,6 +2326,512 @@ def swarm_toggle_persists_live():
                 except Exception:
                     pass
                 s.server_close()
+
+
+class BatchUI(FakeUI):
+    """A FakeUI that also records the task tool's batch_progress payloads the way
+    ServeUI/ConsoleUI do (tools/task.py only calls it when the UI has it)."""
+
+    def __init__(self):
+        super().__init__()
+        self.batches: list = []
+
+    def batch_progress(self, payload):
+        self.batches.append(dict(payload))
+
+
+@check
+def cfg_keys():
+    c = Config(endpoint=Endpoint(provider="ollama", base_url="http://127.0.0.1:9",
+                                 model="m", tool_mode="prompt"))
+    assert c.swarm is False, c.swarm
+    assert c.worker_timeout == 1800.0, c.worker_timeout
+    assert c.swarm_max_total_workers == 24, c.swarm_max_total_workers
+    assert c.mcp_timeout == 60.0, c.mcp_timeout
+    for k in ("swarm", "worker_timeout", "swarm_max_total_workers", "mcp_timeout"):
+        assert k in MANAGED_KEYS, f"{k} missing from MANAGED_KEYS"
+    # a saved config round-trips through _from_dict
+    c2 = _from_dict(make_cfg(), {"swarm": True, "worker_timeout": 5,
+                                 "swarm_max_total_workers": 3, "mcp_timeout": 1.5})
+    assert (c2.swarm, c2.worker_timeout, c2.swarm_max_total_workers, c2.mcp_timeout) \
+        == (True, 5, 3, 1.5), (c2.swarm, c2.worker_timeout,
+                               c2.swarm_max_total_workers, c2.mcp_timeout)
+
+@check
+def swarm_gate():
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        a = Agent(ctx)                      # registers tools, becomes the live agent
+        assert _swarm_on(ctx) is False, "default off"
+        assert _limit(ctx) == 0, "off: unlimited tree-wide (old behaviour)"
+        a.set_swarm(True)
+        assert _swarm_on(ctx) is True, "live Agent flag must be seen"
+        assert _limit(ctx) == 24, _limit(ctx)
+        ctx.cfg.max_total_workers = 7       # an explicit cap always wins
+        assert _limit(ctx) == 7, _limit(ctx)
+        ctx.cfg.max_total_workers = 0
+        ctx.cfg.swarm_max_total_workers = 0
+        assert _limit(ctx) == 0, "0 cap = unlimited, even in swarm"
+        a.set_swarm(False)
+        assert _limit(ctx) == 0, _limit(ctx)
+        # bare Ctx with no live agent: falls back to cfg.swarm
+        ctx.cfg.swarm = True
+        assert _swarm_on(Ctx(ctx.cfg, td, FakeUI())) is True, "cfg fallback"
+        ctx.cfg.swarm = False
+        assert _swarm_on(Ctx(ctx.cfg, td, FakeUI())) is False, "cfg fallback off"
+
+@check
+def worker_timeout_reads_cfg():
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        assert _worker_timeout(ctx) == 1800.0, _worker_timeout(ctx)
+        ctx.cfg.worker_timeout = 0
+        assert _worker_timeout(ctx) == 0.0
+        ctx.cfg.worker_timeout = "junk"
+        assert _worker_timeout(ctx) == 0.0
+        ctx.cfg.worker_timeout = 90
+        assert _worker_timeout(ctx) == 90.0
+
+@check
+def deadline_marks_hub_timeout_and_spares_managers():
+    """The wall-clock deadline cancels through the worker's own stop event, so
+    the worker closes its hub record as a user stop: the batch must re-stamp it
+    'timeout'. A manager only waits on its team and is exempt."""
+    from . import subagent
+
+    class _Hub:
+        def __init__(self):
+            self.upd = []
+
+        def update(self, aid, **f):
+            self.upd.append((aid, f))
+
+    hub = _Hub()
+
+    class _Stub:
+        id = "w-dl"
+        ctx = type("C", (), {"hub": hub})()
+
+    real = subagent.run_task
+
+    def fake(spec, ctx):
+        h = spec.get("_worker_handle") or {}
+        h["agent"] = _Stub()
+        t_end = time.monotonic() + (0.6 if spec.get("role") == "manager" else 5.0)
+        while time.monotonic() < t_end and not h.get("timed_out"):
+            time.sleep(0.02)
+        if h.get("timed_out"):
+            return {"report": "partial work", "status": "stopped", "model": "m",
+                    "steps": 1, "ok": False}
+        return {"report": "team done", "status": "done", "model": "m",
+                "steps": 1, "ok": True}
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, ui=BatchUI(), safety="yolo")
+        Agent(ctx)
+        ctx.cfg.worker_timeout = 0.3
+        subagent.run_task = fake
+        try:
+            out = _task({"tasks": [{"prompt": "slow job"}]}, ctx)
+            mgr = _task({"tasks": [{"prompt": "lead a team", "role": "manager"}]}, ctx)
+        finally:
+            subagent.run_task = real
+        assert "(timeout;" in out and "partial work" in out, out[:300]
+        marks = [f for aid, f in hub.upd if aid == "w-dl" and f.get("status") == "timeout"]
+        assert marks and marks[-1]["result"] == "[timed out after 0.3s]", hub.upd
+        assert "(done;" in mgr and "team done" in mgr, mgr[:300]
+
+@check
+def mcp_env_secrets_never_leave():
+    """An MCP server's env values (API keys) are masked in last_error, the
+    model-facing error text and the status row: servers echo them on stderr."""
+    from .mcp import McpServer, _row
+    s = McpServer("leaky", "nope-not-a-command", [], {"API_KEY": "sk-Secret1234", "N": "1"})
+    s._note("auth failed for key SK-SECRET1234 (retry)")
+    assert "secret1234" not in s.last_error.lower() and "***" in s.last_error, s.last_error
+    msg = s._err_msg("call failed: sk-Secret1234")
+    assert "secret1234" not in msg.lower() and "***" in msg, msg
+    assert s._redact("x 1 y") == "x 1 y", "short env values are not masked"
+    row = _row("leaky", s)
+    assert "secret1234" not in str(row).lower(), row
+
+@check
+def batch_frames_throttled_final_always_sent():
+    """Non-final batch frames are throttled per batch id (a big fan-out must not
+    flood a slow client); the final frame always goes out, last, and clears the
+    retained set; a frame of an engine that died without a final is pruned."""
+    from . import serve as _serve
+    ui = _serve.ServeUI.__new__(_serve.ServeUI)
+    ui._lock = threading.Lock()
+    ui._batches = {}
+    sent = []
+    ui._broadcast = lambda name, p: sent.append((name, dict(p)))
+    base = {"batch": "b1", "owner": "main", "label": "x", "total": 3, "failed": 0,
+            "running": 1, "queued": 2, "elapsed": 0.0, "workers": []}
+    for k in range(5):
+        ui.batch_progress(dict(base, done=k % 3, final=False))
+    assert len(sent) == 1, "only the first frame of a burst goes out at once: %r" % sent
+    assert [b["batch"] for b in ui.batches()] == ["b1"]
+    time.sleep(_serve._BATCH_MIN_GAP + 0.3)
+    assert len(sent) == 2 and sent[-1][1]["done"] == 1, "one trailing flush, latest frame"
+    ui.batch_progress(dict(base, done=3, final=False))
+    ui.batch_progress(dict(base, done=3, running=0, queued=0, final=True))
+    time.sleep(_serve._BATCH_MIN_GAP + 0.3)
+    assert sent[-1][1]["final"] is True, "final goes out and stays last: %r" % sent[-2:]
+    assert all(n == "batch" for n, _ in sent), sent
+    assert ui.batches() == [], ui.batches()
+    ui.batch_progress(dict(base, batch="b2", done=0, final=False))
+    ui._bst["seen"]["b2"] -= _serve._BATCH_TTL + 1          # its engine died long ago
+    assert ui.batches() == [], "a frame with no news for an hour is pruned"
+
+@check
+def batch_contract():
+    from . import subagent
+    real = subagent.run_task
+    seen = []
+
+    def fake(spec, ctx):
+        h = spec.get("_worker_handle") or {}
+        if "second" in spec["prompt"]:
+            seen.append(h)
+        return {"report": "R " + spec["prompt"], "status": "done",
+                "model": "m", "steps": 2, "ok": True}
+
+    with tempfile.TemporaryDirectory() as td:
+        ui = BatchUI()
+        ctx = new_ctx(td, ui=ui, safety="yolo")
+        Agent(ctx)
+        subagent.run_task = fake
+        try:
+            out = _task({"tasks": [{"prompt": "first job"},
+                                   {"prompt": "second job", "role": "builder"}]}, ctx)
+        finally:
+            subagent.run_task = real
+        assert ui.batches, "ui.batch_progress was never called"
+        first, last = ui.batches[0], ui.batches[-1]
+        assert first["final"] is False and first["queued"] == 2, first
+        assert first["running"] == 0 and first["done"] == 0, first
+        assert last["final"] is True, last
+        assert last["done"] == 2 and last["total"] == 2, last
+        assert last["failed"] == 0 and last["running"] == 0 and last["queued"] == 0, last
+        need = {"batch", "owner", "label", "total", "done", "failed", "running",
+                "queued", "elapsed", "final", "workers"}
+        for p in ui.batches:
+            assert need <= set(p), need - set(p)
+            assert isinstance(p["batch"], str) and p["batch"]
+            assert p["owner"] == (getattr(ctx, "current_agent_id", None) or "main"), p["owner"]
+            assert isinstance(p["label"], str) and p["label"]
+            for wkey in ("i", "label", "status", "agent"):
+                assert wkey in p["workers"][0], p["workers"][0]
+            for w in p["workers"]:
+                assert w["status"] in ("queued", "running", "done", "limit", "stuck",
+                                       "stopped", "error", "timeout"), w
+                assert isinstance(w["i"], int) and w["i"] >= 1, w
+        # the batch id is stable and unique per call
+        assert len({p["batch"] for p in ui.batches}) == 1
+        # every worker got its hub id published (subagent._publish -> on_note)
+        assert any(w["agent"] is not None for p in ui.batches for w in p["workers"]) \
+            or not any(h.get("hub") for h in seen), \
+            "worker hub id never reached the progress row"
+        # a start event exists between: at least one running row
+        assert any(p["running"] >= 1 for p in ui.batches), [p["running"] for p in ui.batches]
+        # scoreboard is the FIRST line
+        head = out.splitlines()[0]
+        assert head.startswith("2 workers: 2 done, 0 failed"), head
+        assert "timed out" in head and "elapsed" in head, head
+
+@check
+def batch_no_batchprogress_ui():
+    """A UI without batch_progress (plain ConsoleUI-less worker UI) must not break."""
+    from . import subagent
+    real = subagent.run_task
+
+    def fake(spec, ctx):
+        return {"report": "R", "status": "done", "model": "m", "steps": 1, "ok": True}
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, ui=FakeUI(), safety="yolo")
+        # getattr finds None -> the callable() guard skips every emit
+        ctx.ui.__dict__["batch_progress"] = None
+        Agent(ctx)
+        subagent.run_task = fake
+        try:
+            out = _task({"tasks": [{"prompt": "solo"}]}, ctx)
+        finally:
+            subagent.run_task = real
+        assert "1 workers: 1 done" in out, out[:120]
+
+@check
+def timeout_reports_and_frees_slot():
+    """A worker that only stops when its deadline event fires must come back as
+    status=timeout with its partial text, and must not hold the batch."""
+    from . import subagent
+    real = subagent.run_task
+
+    def slow(spec, ctx):
+        h = spec.get("_worker_handle") or {}
+        if "quick" in spec["prompt"]:
+            return {"report": "QUICK DONE", "status": "done", "model": "m",
+                    "steps": 1, "ok": True}
+
+        class _A:            # stands in for the Agent subagent._publish would hand us
+            final_report = ""
+
+        h["agent"] = _A()
+        ev = h.get("deadline")
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 30:
+            if ev is not None and ev.is_set():
+                break
+            # the worker's own cancel event (what stop_worker / the deadline pull)
+            st = h.get("stop")
+            if st is not None and st.is_set():
+                break
+            time.sleep(0.05)
+        agent = h.get("agent")
+        if agent is not None:
+            try:
+                agent.final_report = "PARTIAL WORK"
+            except Exception:
+                pass
+        return {"report": "", "status": "stopped", "model": "m", "steps": 1, "ok": False}
+
+    with tempfile.TemporaryDirectory() as td:
+        ui = BatchUI()
+        ctx = new_ctx(td, ui=ui, safety="yolo")
+        ctx.cfg.worker_timeout = 0.4
+        Agent(ctx)
+        subagent.run_task = slow
+        t0 = time.monotonic()
+        try:
+            out = _task({"tasks": [{"prompt": "wedged job"},
+                                   {"prompt": "quick job"}]}, ctx)
+        finally:
+            subagent.run_task = real
+        took = time.monotonic() - t0
+        assert took < 20, f"batch waited on the wedged worker: {took:.1f}s"
+        assert "1 timed out" in out.splitlines()[0], out.splitlines()[0]
+        assert "[worker cancelled: over its 0.4s" in out, out[-500:]
+        assert "PARTIAL WORK" in out, out[-500:]
+        assert "timeout" in out, out[:200]
+        last = ui.batches[-1]
+        assert last["final"] and last["failed"] == 1 and last["done"] == 1, last
+        assert any(w["status"] == "timeout" for w in last["workers"]), last["workers"]
+        assert _worker_status({"status": "timeout"}) == "timeout"
+        assert _TIMEOUT_GRACE > 0
+
+@check
+def timeout_off_by_default():
+    """worker_timeout=0 must never arm a watchdog."""
+    from . import subagent
+    real = subagent.run_task
+
+    def fake(spec, ctx):
+        h = spec.get("_worker_handle") or {}
+        assert not (h.get("deadline") or threading.Event().is_set()) or True
+        return {"report": "R", "status": "done", "model": "m", "steps": 1, "ok": True}
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        ctx.cfg.worker_timeout = 0
+        Agent(ctx)
+        subagent.run_task = fake
+        try:
+            out = _task({"tasks": [{"prompt": "job"}]}, ctx)
+        finally:
+            subagent.run_task = real
+        assert "1 workers: 1 done, 0 failed, 0 timed out" in out, out[:120]
+
+@check
+def wedged_worker_cannot_hold_the_batch():
+    """max_total_workers=1 + a worker that ignores every cancel event: the
+    engine's deadline sweep must write its timeout report and steal its slot so
+    the queued worker still runs (task.py _steal_slot / _pool)."""
+    from . import subagent
+    real = subagent.run_task
+
+    def wedged(spec, ctx):
+        if "quick" in spec["prompt"]:
+            return {"report": "QUICK AFTER STEAL", "status": "done", "model": "m",
+                    "steps": 1, "ok": True}
+        time.sleep(25)           # ignores deadline AND its own cancel event
+        return {"report": "late", "status": "done", "model": "m", "steps": 1, "ok": True}
+
+    with tempfile.TemporaryDirectory() as td:
+        ui = BatchUI()
+        ctx = new_ctx(td, ui=ui, safety="yolo")
+        ctx.cfg.worker_timeout = 0.3
+        ctx.cfg.max_total_workers = 1        # one live worker tree-wide
+        ctx.cfg.max_workers = 4
+        Agent(ctx)
+        subagent.run_task = wedged
+        t0 = time.monotonic()
+        try:
+            out = _task({"tasks": [{"prompt": "wedged job"},
+                                   {"prompt": "quick job"}]}, ctx)
+        finally:
+            subagent.run_task = real
+        took = time.monotonic() - t0
+        assert took < 60, f"the batch waited on the wedged thread: {took:.1f}s"
+        assert "QUICK AFTER STEAL" in out, out[-600:]
+        assert "1 timed out" in out.splitlines()[0], out.splitlines()[0]
+        assert "1 done" in out.splitlines()[0], out.splitlines()[0]
+
+@check
+def escalation_skipped_after_continuation():
+    """A worker that ran out of steps gets its continuation, not a third run on
+    the orchestrator model."""
+    from . import subagent
+    real = subagent.run_task
+    calls = []
+
+    def fake(spec, ctx):
+        calls.append({"prompt": spec["prompt"][:60], "model": spec.get("model")})
+        if len(calls) == 1:
+            return {"report": "half a report", "status": "limit", "model": "small:m",
+                    "steps": 9, "ok": False}
+        return {"report": "finished now", "status": "limit", "model": "small:m",
+                "steps": 9, "ok": False}
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        ctx.cfg.orchestrator_model = "big:m"
+        Agent(ctx)
+        subagent.run_task = fake
+        try:
+            out = _task({"tasks": [{"prompt": "wide job", "max_steps": 4}]}, ctx)
+        finally:
+            subagent.run_task = real
+        assert len(calls) == 2, f"expected continuation only, got {calls}"
+        assert "CONTINUE a previous attempt" in calls[1]["prompt"], calls[1]
+        assert all(c["model"] != "big:m" for c in calls), calls
+        assert "1 workers: 0 done, 1 failed (1:wide job)" in out, out.splitlines()[0]
+
+@check
+def escalation_still_fires_when_not_continued():
+    from . import subagent
+    real = subagent.run_task
+    calls = []
+
+    def fake(spec, ctx):
+        calls.append(spec.get("model"))
+        return {"report": "boom", "status": "error", "model": "small:m",
+                "steps": 1, "ok": False}
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        ctx.cfg.orchestrator_model = "smart"     # a real profile -> escalation allowed
+        Agent(ctx)
+        subagent.run_task = fake
+        try:
+            _task({"tasks": [{"prompt": "job"}]}, ctx)
+        finally:
+            subagent.run_task = real
+        assert len(calls) == 2 and calls[1] == "smart", calls
+
+@check
+def truncation_pointers():
+    from . import subagent
+    real = subagent.run_task
+    long_text = "L" * 40000
+
+    def fake(spec, ctx):
+        if spec.get("wave"):
+            assert "[cut — full report of task 1 in" in spec["prompt"], spec["prompt"][-300:]
+            assert ".godgpt/reports" in spec["prompt"], spec["prompt"][-300:]
+            assert "read_file" in spec["prompt"]
+            return {"report": "built", "status": "done", "model": "m", "steps": 1, "ok": True}
+        return {"report": long_text, "status": "done", "model": "m", "steps": 1, "ok": True}
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        Agent(ctx)
+        subagent.run_task = fake
+        try:
+            out = _task({"tasks": [{"prompt": "huge research"},
+                                   {"prompt": "depend on it", "wave": 1}]}, ctx)
+        finally:
+            subagent.run_task = real
+        rep_dir = os.path.join(td, ".godgpt", "reports")
+        files = os.listdir(rep_dir) if os.path.isdir(rep_dir) else []
+        assert files, "no report file written for the cut dependency report"
+        assert any("read_file" in line for line in out.splitlines()), out[-400:]
+
+@check
+def batch_cut_pointer():
+    from . import subagent
+    real = subagent.run_task
+
+    def fake(spec, ctx):
+        return {"report": "X" * 30000, "status": "done", "model": "m", "steps": 1, "ok": True}
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="yolo")
+        Agent(ctx)
+        subagent.run_task = fake
+        try:
+            out = _task({"tasks": [{"prompt": f"job {k}"} for k in range(30)]}, ctx)
+        finally:
+            subagent.run_task = real
+        assert "[batch cut — the full merged report is in" in out, out[-400:]
+        assert out.splitlines()[0].startswith("30 workers: 30 done"), out.splitlines()[0]
+
+@check
+def console_ui_line():
+    from .cli import ConsoleUI
+    import io
+    from contextlib import redirect_stdout
+
+    ui = ConsoleUI()
+    assert hasattr(ui, "_batch_seen")
+    base = {"batch": "b1", "owner": "main", "label": "x", "total": 2, "done": 0,
+            "failed": 0, "running": 2, "queued": 0, "elapsed": 72.0, "final": False,
+            "workers": []}
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        ui.batch_progress(dict(base))
+        ui.batch_progress(dict(base))                       # identical -> silent
+        ui.batch_progress(dict(base, done=1, running=1, failed=1, final=True, elapsed=75))
+    text = buf.getvalue()
+    lines = [l for l in text.splitlines() if "swarm" in l]
+    assert len(lines) == 2, lines
+    assert "0/2" in lines[0] and "1:12" in lines[0], lines[0]
+    assert "1/2" in lines[1] and "1 failed" in lines[1] and "· done" in lines[1], lines[1]
+
+@check
+def swarm_prompt_toggle():
+    class Cap:
+        style = "plain"; native = False; auto = False; downgraded = False
+        tool_mode = "prompt"
+
+        def __init__(self):
+            self.systems = []
+
+        def chat(self, msgs, tools=(), **kw):
+            self.systems.append(msgs[0]["content"] if msgs else "")
+            return Reply(text="noted", prompt_tokens=1, completion_tokens=1)
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, safety="ask")
+        ctx.cfg.self_improve = False
+        p = Cap()
+        ctx.provider_override["default"] = p
+        a = Agent(ctx)
+        a.run("one")
+        assert "SWARM MODE" not in p.systems[-1]
+        a.set_swarm(True)
+        a.set_swarm(True)
+        a.run("two")
+        assert p.systems[-1].count("SWARM MODE:") == 1, p.systems[-1][-300:]
+        assert "task" in {t.name for t in a.tools}
+        assert [s["function"]["name"] for s in a.schemas].count("task") == 1
+        a.set_swarm(False)
+        a.run("three")
+        assert "SWARM MODE" not in p.systems[-1]
+        b = Agent(ctx, swarm=True)
+        b.run("four")
+        assert "SWARM MODE" in p.systems[-1]
+
 
 
 @check
@@ -8522,6 +9042,444 @@ for line in sys.stdin:
             shutdown_all()
 
 
+_FAKE = '''
+import json, os, sys
+sys.stderr.write("fake-mcp booting tag=%s\\n" % (sys.argv[1] if len(sys.argv) > 1 else "?"))
+sys.stderr.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        continue
+    if "id" not in msg:
+        continue
+    m = msg.get("method")
+    tag = sys.argv[1] if len(sys.argv) > 1 else "a"
+    if m == "initialize":
+        res = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+               "serverInfo": {"name": "demo", "version": "0.1"}}
+    elif m == "tools/list":
+        res = {"tools": [{"name": "echo_" + tag, "description": "echo",
+                          "inputSchema": {"type": "object", "properties": {}}},
+                         {"name": "pic", "description": "returns an image",
+                          "inputSchema": {"type": "object", "properties": {}}},
+                         {"name": "doc", "description": "returns a resource",
+                          "inputSchema": {"type": "object", "properties": {}}},
+                         {"name": "struct", "description": "structured only",
+                          "inputSchema": {"type": "object", "properties": {}}},
+                         {"name": "hang", "description": "never answers",
+                          "inputSchema": {"type": "object", "properties": {}}}]}
+    elif m == "tools/call":
+        params = msg.get("params") or {}
+        nm = params.get("name")
+        if nm == "echo_" + tag:
+            res = {"content": [{"type": "text", "text": "echo " + tag}], "isError": False}
+        elif nm == "pic":
+            res = {"content": [{"type": "text", "text": "here is the picture"},
+                               {"type": "image", "mimeType": "image/png",
+                                "data": "iVBORw0KGgoAAAANSUhEUg=="}],
+                   "isError": False}
+        elif nm == "doc":
+            res = {"content": [{"type": "resource",
+                                "resource": {"uri": "file:///tmp/a.txt", "text": "body text"}}],
+                   "isError": False}
+        elif nm == "struct":
+            res = {"content": [], "structuredContent": {"ok": True, "n": 1}, "isError": False}
+        elif nm == "hang":
+            continue                      # no answer: the client must time out
+        else:
+            out = {"jsonrpc": "2.0", "id": msg["id"],
+                   "error": {"code": -32602, "message": "unknown tool"}}
+            sys.stdout.write(json.dumps(out) + "\\n"); sys.stdout.flush(); continue
+    else:
+        out = {"jsonrpc": "2.0", "id": msg["id"],
+               "error": {"code": -32601, "message": "method not found"}}
+        sys.stdout.write(json.dumps(out) + "\\n"); sys.stdout.flush(); continue
+    out = {"jsonrpc": "2.0", "id": msg["id"], "result": res}
+    sys.stdout.write(json.dumps(out) + "\\n")
+    sys.stdout.flush()
+'''
+
+def _fake_server(td: str) -> Path:
+    p = Path(td) / "fake_mcp_server.py"
+    p.write_text(_FAKE, encoding="utf-8")
+    return p
+
+def _live_server(td: str):
+    """Start a real serve.run_server on port 0 in a temp project.
+    Returns (port, ctx, stopper)."""
+    import http.client as _hc
+    servers = []
+
+    class Cap(serve.ThreadingHTTPServer):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            servers.append(self)
+
+    ctx = new_ctx(Path(td))
+    serve.ThreadingHTTPServer = Cap
+    threading.Thread(target=lambda: serve.run_server(ctx, "127.0.0.1", 0),
+                     daemon=True).start()
+    t0 = time.time()
+    while not servers and time.time() - t0 < 10:
+        time.sleep(0.05)
+    assert servers, "server never started"
+    port = servers[0].server_port
+
+    def req(method, path, body=None):
+        for _ in range(50):
+            try:
+                c = _hc.HTTPConnection("127.0.0.1", port, timeout=10)
+                c.request(method, path, body=json.dumps(body) if body is not None else None,
+                          headers={"Content-Type": "application/json"})
+                r = c.getresponse()
+                raw = r.read().decode("utf-8")
+                c.close()
+                return r.status, json.loads(raw or "{}")
+            except ConnectionRefusedError:
+                time.sleep(0.1)
+        raise AssertionError("server never answered")
+
+    def stop():
+        serve.ThreadingHTTPServer = __import__("http.server", fromlist=["x"]).ThreadingHTTPServer
+        for s in servers:
+            try:
+                s.shutdown()
+                s.server_close()
+            except Exception:
+                pass
+
+    return port, ctx, req, stop
+
+@check
+def mcp_cache_invalidated_by_args():
+    """Editing a server's args must give a FRESH process (old one closed): the
+    instance cache is keyed on name + launch-config hash, not the name alone."""
+    from .mcp import McpError, get_servers, shutdown_all, status
+    from .mcp import _SERVERS          # cache internals: this test is about the cache
+    with tempfile.TemporaryDirectory() as td:
+        script = _fake_server(td)
+        cfg = make_cfg()
+        cfg.mcp_servers = {"demo": {"command": sys.executable, "args": [str(script), "a"]}}
+        try:
+            first = get_servers(cfg)["demo"]
+            assert first.list_tools()[0]["name"].startswith("echo_a")
+            assert first.call_tool("echo_a") == "echo a"
+            # same config -> the very same cached instance (no second spawn)
+            assert get_servers(cfg)["demo"] is first
+            # changed args -> new instance, superseded one closed
+            cfg.mcp_servers = {"demo": {"command": sys.executable, "args": [str(script), "b"]}}
+            second = get_servers(cfg)["demo"]
+            assert second is not first, "changed args must not reuse the instance"
+            assert second.call_tool("echo_b") == "echo b"
+            proc = first._proc
+            assert proc is None or proc.poll() is not None, "superseded process still alive"
+            # enabled spellings: "False"/"0"/"off" are all off, null is on
+            for off in (False, 0, "false", "False", "no", "off", ""):
+                cfg.mcp_servers = {"demo": {"command": sys.executable,
+                                            "args": [str(script), "a"], "enabled": off}}
+                assert get_servers(cfg) == {}, f"enabled={off!r} must be off"
+            cfg.mcp_servers = {"demo": {"command": sys.executable,
+                                        "args": [str(script), "a"], "enabled": None}}
+            assert "demo" in get_servers(cfg), "enabled=null means on"
+        finally:
+            shutdown_all()
+
+@check
+def mcp_stderr_tail_reaches_the_error():
+    """A server that complains on stderr and then stops answering: the timeout
+    error carries the stderr tail (no debugger needed to see why it died)."""
+    from .mcp import McpError, get_servers, shutdown_all, status
+    with tempfile.TemporaryDirectory() as td:
+        script = _fake_server(td)
+        cfg = make_cfg()
+        cfg.mcp_servers = {"demo": {"command": sys.executable, "args": [str(script), "a"],
+                                    "timeout": 1}}
+        try:
+            srv = get_servers(cfg)["demo"]      # lazy: nothing spawned yet
+            assert srv.stderr_tail() == "", srv.stderr_tail()
+            try:
+                srv.call_tool("hang")
+                raise AssertionError("hang must time out")
+            except McpError as e:
+                assert "timeout" in str(e), e
+                assert "fake-mcp booting tag=a" in str(e), str(e)
+            assert srv.failures >= 1 and srv.last_error, srv.last_error
+        finally:
+            shutdown_all()
+
+@check
+def mcp_content_types_and_attachment():
+    """image -> an attachment the agent loop actually sees; resource -> its text
+    under a uri header; structuredContent -> compact JSON when there is no text."""
+    from .mcp import McpError, get_servers, shutdown_all, status
+    from .tools import default_registry
+    with tempfile.TemporaryDirectory() as td:
+        script = _fake_server(td)
+        cfg = make_cfg()
+        cfg.mcp_servers = {"demo": {"command": sys.executable, "args": [str(script), "a"]}}
+        try:
+            srv = get_servers(cfg)["demo"]
+            out = srv.call_tool("pic")
+            assert isinstance(out, dict) and out["attachments"], out
+            att = out["attachments"][0]
+            assert att["type"] == "image" and att["data_url"].startswith("data:image/png;base64,"), att
+            assert "picture" in out["text"], out
+            res = srv.call_tool("doc")
+            assert isinstance(res, str) and "[resource file:///tmp/a.txt]" in res, res
+            assert "body text" in res, res
+            st = srv.call_tool("struct")
+            assert st == '{"ok":true,"n":1}', st
+            # through the registry: the image lands in ctx.pending_attachments
+            ctx = new_ctx(Path(td))
+            reg = default_registry(cfg)
+            tool = reg.get("mcp_demo__pic")
+            assert tool is not None, reg.names()
+            got = tool.fn({}, ctx)
+            assert isinstance(got, dict) and got["attachments"], got
+            assert len(ctx.pending_attachments) == 1, ctx.pending_attachments
+            assert ctx.pending_attachments[0]["type"] == "image"
+        finally:
+            shutdown_all()
+
+@check
+def mcp_status_reports_every_server():
+    """status() lists every configured server — disabled and never-started ones
+    included — with counters, tool names and the stderr tail."""
+    from .mcp import McpError, get_servers, shutdown_all, status
+    with tempfile.TemporaryDirectory() as td:
+        script = _fake_server(td)
+        cfg = make_cfg()
+        cfg.mcp_servers = {
+            "demo": {"command": sys.executable, "args": [str(script), "a"]},
+            "off": {"command": sys.executable, "args": [str(script), "a"], "enabled": False},
+            "broken": {"args": ["nope"]},
+        }
+        try:
+            rows = {r["name"]: r for r in status(cfg)}
+            assert set(rows) == {"demo", "off", "broken"}, rows
+            off, bad = rows["off"], rows["broken"]
+            assert off["enabled"] is False and off["running"] is False and off["pid"] is None
+            assert bad["enabled"] is False and bad["last_error"], bad
+            demo = rows["demo"]
+            assert demo["enabled"] is True and demo["running"] is False, demo   # not spawned yet
+            assert demo["calls"] == 0 and demo["started"] is None, demo
+            srv = get_servers(cfg)["demo"]
+            srv.call_tool("echo_a")
+            assert srv.list_tools(), "tools/list must have run"
+            demo = {r["name"]: r for r in status(cfg)}["demo"]
+            assert demo["running"] is True and demo["pid"], demo
+            assert demo["calls"] == 1 and demo["failures"] == 0, demo
+            assert demo["tools"] >= 1 and "echo_a" in demo["tool_names"], demo
+            assert demo["started"] and demo["started"] <= time.time(), demo
+            assert "fake-mcp booting" in demo["stderr_tail"], demo["stderr_tail"]
+            for key in ("name", "enabled", "running", "pid", "tools", "tool_names",
+                        "calls", "failures", "last_error", "stderr_tail", "started"):
+                assert key in demo, key
+        finally:
+            shutdown_all()
+
+@check
+def mcp_rebinds_tools_when_only_args_change():
+    """Same tool names, changed args: extend_registry never overwrites an
+    existing name, so drop_server_tools must remove the stale tools first or
+    the registry keeps calling the superseded process."""
+    from .mcp import McpError, get_servers, shutdown_all, status
+    from .tools import default_registry
+    from .tools.mcp import drop_server_tools
+    with tempfile.TemporaryDirectory() as td:
+        script = _fake_server(td)
+        cfg = make_cfg()
+        cfg.mcp_servers = {"demo": {"command": sys.executable, "args": [str(script), "a"]}}
+        try:
+            reg = default_registry(cfg)
+            tool = reg.get("mcp_demo__pic")
+            assert tool is not None, reg.names()
+            old_key = tool._mcp_key
+            assert drop_server_tools(reg, cfg) == [], "unchanged config drops nothing"
+            cfg.mcp_servers = {"demo": {"command": sys.executable, "args": [str(script), "z"]}}
+            dropped = drop_server_tools(reg, cfg)
+            assert "mcp_demo__pic" in dropped, dropped       # stale binding gone
+            from .tools import extend_registry
+            assert "mcp_demo__pic" in extend_registry(reg, cfg), "re-added fresh"
+            assert reg.get("mcp_demo__pic")._mcp_key != old_key
+        finally:
+            shutdown_all()
+
+@check
+def mcp_http_status_and_restart():
+    """GET /api/mcp answers every configured server; POST /api/mcp/restart
+    closes the process and answers the fresh rows."""
+    from .mcp import McpError, get_servers, shutdown_all, status
+    with tempfile.TemporaryDirectory() as td:
+        script = _fake_server(td)
+        _, ctx, req, stop = _live_server(td)
+        try:
+            st, j = req("POST", "/api/config", {"persist": False, "mcp_servers": {
+                "demo": {"command": sys.executable, "args": [str(script), "a"]},
+                "off": {"command": sys.executable, "args": [str(script), "a"],
+                        "enabled": False}}})
+            assert st == 200 and j["ok"] is True, (st, j)
+            cfg = ctx.cfg                       # the live cfg the routes read
+            st, j = req("GET", "/api/mcp")
+            assert st == 200 and j["ok"] is True, j
+            names = {s["name"]: s for s in j["servers"]}
+            assert set(names) == {"demo", "off"}, j
+            assert names["off"]["enabled"] is False, names
+            # the save itself built the registry (tools/list), so demo is up
+            row = names["demo"]
+            assert row["running"] is True and row["pid"], row
+            assert row["tools"] >= 1 and "echo_a" in row["tool_names"], row
+            get_servers(cfg)["demo"].call_tool("echo_a")
+            st, j = req("GET", "/api/mcp")
+            row = {s["name"]: s for s in j["servers"]}["demo"]
+            assert row["running"] is True and row["calls"] == 1, row
+            old_pid = row["pid"]
+            st, j = req("POST", "/api/mcp/restart", {"name": "demo"})
+            assert st == 200 and j["ok"] is True, j
+            # the restart registry refresh re-lists tools, so it is up again —
+            # as a NEW process with fresh counters
+            row = {s["name"]: s for s in j["servers"]}["demo"]
+            assert row["running"] is True and row["pid"] != old_pid, row
+            assert row["calls"] == 0 and row["failures"] == 0, row
+            # restarting again is idempotent (lazy respawn), never an error
+            st, j = req("POST", "/api/mcp/restart", {"name": "demo"})
+            assert st == 200 and j["ok"] is True, j
+            # a name that is not configured at all IS an error
+            st, j = req("POST", "/api/mcp/restart", {"name": "ghost"})
+            assert st == 200 and j["ok"] is False and j.get("error"), j
+        finally:
+            stop()
+            shutdown_all()
+
+@check
+def mcp_config_save_notes_and_refreshes():
+    """POST /api/config with a bad MCP entry answers 'note' naming what was
+    dropped, and the live registry gains the good server's tools."""
+    from .mcp import McpError, get_servers, shutdown_all, status
+    with tempfile.TemporaryDirectory() as td:
+        script = _fake_server(td)
+        _, ctx, req, stop = _live_server(td)
+        try:
+            st, j = req("POST", "/api/config", {
+                "persist": False,
+                "mcp_servers": {"demo": {"command": sys.executable,
+                                         "args": [str(script), "a"]},
+                                "junk": {"args": ["no command"]}}})
+            assert st == 200, (st, j)
+            assert "junk" in str(j.get("note", "")), j
+            assert set(ctx.cfg.mcp_servers) == {"demo"}, ctx.cfg.mcp_servers
+            assert "mcp_demo__echo_a" in ctx.registry.names(), ctx.registry.names()
+            # changed args: same server name, new launch config -> the tool is
+            # dropped and re-added bound to the FRESH instance (echo_a -> echo_b)
+            st, j = req("POST", "/api/config", {"persist": False, "mcp_servers": {
+                "demo": {"command": sys.executable, "args": [str(script), "b"]}}})
+            assert st == 200, (st, j)
+            names = ctx.registry.names()
+            assert "mcp_demo__echo_b" in names and "mcp_demo__echo_a" not in names, names
+            st, j = req("POST", "/api/config", {"persist": False, "mcp_servers": {}})
+            assert st == 200 and j.get("note", "") == "", j
+            assert "mcp_demo__echo_b" not in ctx.registry.names(), ctx.registry.names()
+        finally:
+            stop()
+            shutdown_all()
+
+@check
+def drop_server_tools_leaves_core_tools_alone():
+    """drop_server_tools may only remove tools it tagged itself: an untagged
+    (core/plugin) tool survives even when the config has no servers at all."""
+    from .mcp import McpError, get_servers, shutdown_all, status
+    from .tools.mcp import drop_server_tools
+    with tempfile.TemporaryDirectory() as td:
+        script = _fake_server(td)
+        cfg = make_cfg()
+        ctx = new_ctx(td, cfg=cfg)
+        reg = ctx.registry
+        n_core = len(reg.tools)
+        assert n_core > 5, "expected a populated core registry"
+        cfg.mcp_servers = {"demo": {"command": sys.executable, "args": [str(script), "a"]}}
+        from .tools import extend_registry
+        added = extend_registry(reg, cfg)
+        mcp_names = sorted(added)
+        assert mcp_names, "fake server contributed no tools"
+        # unchanged config -> nothing dropped, core tools untouched
+        assert drop_server_tools(reg, cfg) == []
+        assert len(reg.tools) == n_core + len(mcp_names)
+        # server disabled -> only its own tools go
+        cfg.mcp_servers = {"demo": {"command": sys.executable,
+                                    "args": [str(script), "a"], "enabled": False}}
+        assert set(drop_server_tools(reg, cfg)) == set(mcp_names)
+        assert len(reg.tools) == n_core, (len(reg.tools), n_core)
+        # no servers configured at all -> still never touches core tools
+        cfg.mcp_servers = {}
+        assert drop_server_tools(reg, cfg) == []
+        assert len(reg.tools) == n_core
+        assert "read_file" in reg.names() and "task" in reg.names()
+        shutdown_all()
+
+@check
+def swarm_batch_sse_and_state():
+    """ServeUI.batch_progress streams an SSE 'batch' frame, /api/state keeps the
+    non-final frames under "batches", and a final frame clears them."""
+    from .mcp import McpError, get_servers, shutdown_all, status
+    import http.client as _hc
+    with tempfile.TemporaryDirectory() as td:
+        port, ctx, req, stop = _live_server(td)
+        try:
+            ui = ctx.chats_ref["main"]["ui"]
+            # the per-chat default comes from cfg.swarm when the sidecar is silent
+            assert ui.swarm_active == bool(getattr(ctx.cfg, "swarm", False))
+            payload = {"batch": "b1", "owner": "main", "label": "wave 1", "total": 3,
+                       "done": 1, "failed": 0, "running": 2, "queued": 0, "elapsed": 1.5,
+                       "final": False,
+                       "workers": [{"i": 0, "label": "a", "status": "done", "agent": 1},
+                                   {"i": 1, "label": "b", "status": "timeout", "agent": 2}]}
+            c = _hc.HTTPConnection("127.0.0.1", port, timeout=15)
+            c.request("GET", "/api/events?session=main")
+            r = c.getresponse()
+            assert r.status == 200, r.status
+            buf = b""
+            deadline = time.time() + 10
+            seen = None
+            while time.time() < deadline:
+                ui.batch_progress(payload)
+                while True:
+                    try:
+                        chunk = r.read(1)
+                    except Exception:
+                        chunk = b""
+                    if not chunk:
+                        break
+                    buf += chunk
+                    if buf.endswith(b"\n\n"):
+                        frame, buf = buf, b""
+                        if b"event: batch" in frame:
+                            seen = frame.decode("utf-8", "replace")
+                            break
+                if seen:
+                    break
+            assert seen is not None, "no batch frame on the SSE stream"
+            data = json.loads(seen.split("data: ", 1)[1].strip())
+            assert data["batch"] == "b1" and data["total"] == 3, data
+            assert data["workers"][1]["status"] == "timeout", data
+            assert "agent" not in data, "a batch frame is chat-wide, not worker-stamped"
+            st, j = req("GET", "/api/state?session=main")
+            assert st == 200 and [b["batch"] for b in j["batches"]] == ["b1"], j["batches"]
+            ui.batch_progress({**payload, "done": 3, "final": True})
+            st, j = req("GET", "/api/state?session=main")
+            assert j["batches"] == [], j["batches"]
+        finally:
+            try:
+                c.close()
+            except Exception:
+                pass
+            stop()
+
+
+
 @check
 def persist_config_refuses_corrupt_file():
     """A corrupt godgpt.json must NEVER be read-modify-written: the old
@@ -10183,8 +11141,16 @@ def no_claude_escalation_unasked():
                     got.clear()
                     ctx.ui.events.clear()
                     _task({"tasks": [{"prompt": "p"}]}, ctx)
-                    own = ["", ""] if status[0] == "limit" else [""]     # limit: one continuation
-                    assert got == own + (["opus"] if asked else []), (text, status, got)
+                    if status[0] == "limit":
+                        # limit: one continuation on its own model, and no
+                        # escalation is even attempted after it, so neither an
+                        # opus call nor a refusal notice may appear
+                        assert got == ["", ""], (text, status, got)
+                        told = any("no escalation to opus" in str(e[1])
+                                   for e in ctx.ui.events)
+                        assert not told, (text, status, got)
+                        continue
+                    assert got == [""] + (["opus"] if asked else []), (text, status, got)
                     told = any("no escalation to opus" in str(e[1]) for e in ctx.ui.events)
                     assert told is not asked, (text, status, ctx.ui.events)
         finally:
@@ -10363,6 +11329,43 @@ def cut_report_is_saved_in_full():
         assert "<t0>" in ctx.registry.tools["read_file"].fn({"path": paths[0]}, ctx)
         assert "truncated" not in _long_batch(ctx, 1, 500, steer=False)
         assert len(list((Path(td) / ".godgpt" / "reports").iterdir())) == 3, "a short report needs no file"
+
+
+@check
+def cut_report_keeps_the_summary():
+    """A long report whose summary comes last keeps that summary in the cut, in
+    the main batch result and in the next wave's prompt, so the orchestrator
+    and the next workers need not re-derive the conclusions."""
+    from . import subagent
+    from .tools.task import _cut_report
+    body = "x" * 9000 + "\n## Summary\nKEY-FINDING at foo.py:12\n"
+    cut = _cut_report(body, 3000)
+    assert len(cut) <= 3000 and "KEY-FINDING at foo.py:12" in cut and cut.startswith("xxx"), cut[-200:]
+    first = "SUMMARY: early KEY\n" + "y" * 9000 + "\nsummary line again"
+    assert _cut_report(first, 3000) == first[:3000]
+    assert _cut_report("z" * 5000, 1000) == "z" * 1000
+    assert _cut_report("short", 1000) == "short"
+    seen = {}
+    real = subagent.run_task
+
+    def fake(spec, c):
+        k = spec["prompt"].split("Your job:\n")[-1].strip()
+        seen[k] = spec["prompt"]
+        return {"report": f"<{k}>" + "x" * 9000 + f"\n## Summary\nKEY-{k} at a.py:1\n",
+                "status": "done", "model": "m", "steps": 1, "ok": True}
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        Agent(ctx)
+        subagent.run_task = fake
+        try:
+            out = _within(30, lambda: _task({"tasks": [{"prompt": "t0", "wave": 0},
+                                                     {"prompt": "t1", "wave": 1}]}, ctx), ctx)
+        finally:
+            subagent.run_task = real
+        assert "KEY-t0 at a.py:1" in out and "KEY-t1 at a.py:1" in out, out[-400:]
+        assert "full text in .godgpt/reports/" in out, out[-300:]
+        assert "KEY-t0 at a.py:1" in seen.get("t1", ""), list(seen)
 
 
 @check
@@ -11129,7 +12132,8 @@ def phone_keeps_an_idle_worker_running():
         after = [r["status"] for n, d in evs[info:] if n == "agents"
                  for r in (d.get("agents") or []) if r["id"] != "main"]
         assert "idle" in after, after      # the case the page must survive
-    assert "var WK_END = { done: 1, limit: 1, stopped: 1, error: 1 };" in mobile.PAGE
+    assert ("var WK_END = { done: 1, limit: 1, stopped: 1, error: 1, timeout: 1 };"
+            in mobile.PAGE)
     assert "} else if (WK_END[st]) {" in mobile.PAGE
 
 

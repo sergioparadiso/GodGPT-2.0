@@ -81,12 +81,22 @@
     });
     return o;
   }
+  // a strip-hosted batch line must keep the strip visible: a fan-out whose
+  // worker records have not landed yet is exactly the case that needs it
+  function batchWantsStrip() {
+    var m = batchMap(), now = Date.now();
+    return Object.keys(m).some(function (k) {
+      var b = m[k];
+      return b && b.host === 'strip' && b.node && b.node.wrap.parentNode &&
+        (!b.final || now - (b.seenAt || 0) < 60000);
+    });
+  }
   function renderWorkers() {
     var rows = workerRows();
     var live = rows.filter(function (r) { return r.status === 'running' || r.status === 'idle'; });
     // show whenever this chat has any workers (running or finished) so they
     // stay pinned and clickable; auto-collapse when the run ends to save space
-    var show = rows.length > 0;
+    var show = rows.length > 0 || batchWantsStrip();
     var runAlive = state.busy || live.length > 0;
     // design: while the orchestrator is blocked on workers, the log itself
     // must say WHY it is quiet — one live line under the last tool row
@@ -107,12 +117,14 @@
     // agMakeRow): rebuilding them every tick dropped keyboard focus and ate
     // clicks that landed mid-rebuild
     var seen = {};
+    var badW = batchBadWorkers();   // swarm batch: failed/timeout workers stand out
     rows.forEach(function (r, i) {
       var k = wsRowKey(r);
       seen[k] = true;
       var o = wsRowMap[k] || (wsRowMap[k] = wsMakeRow());
       o.r = r;
       var cls = 'wsrow st-' + (r.status || 'idle');
+      if (badW[String(r.id)]) { cls += ' wsb-' + badW[String(r.id)]; }
       if (o.row.className !== cls) { o.row.className = cls; }
       // same per-worker hue as its chat badge/group and its board chip
       o.row.style.setProperty('--ag', agColor(agKey(r.chat || state.chat, r.id)));
@@ -137,6 +149,231 @@
       }
     });
     if (!wsTimer) { wsTimer = setInterval(renderWorkers, 5000); }  // keep elapsed honest
+  }
+
+  // ---------- swarm batch progress (SSE 'batch', /api/state batches) ----------
+  // One task-tool fan-out = one batch: '⚡ swarm 5/8 · 1 failed · 1:12' with a
+  // thin bar. It rides the delegation group's head when the payload's owner
+  // maps to a worker group on screen, otherwise the worker strip's own box, so
+  // a fan-out never looks like a frozen UI. A final payload freezes the line
+  // as a summary; frozen lines of this chat stay until the view resets.
+  var wsBatchBox = null;      // div.wsbbatches, lives inside workerPanel
+  var batchTimer = 0;
+  var BAD_WST = { limit: 1, stuck: 1, stopped: 1, error: 1, timeout: 1 };
+  // keyed 'chat:batch' -> {batch, owner, label, total, done, failed, running,
+  // queued, final, elapsed|t0, workers, node, host, gen, seenAt}. Deliberately
+  // NOT state.batches: that name is the /api/state array handed to batchesResync.
+  function batchMap() { return state.batchLines || (state.batchLines = {}); }
+  function batchKey(b) { return String(b.chat || state.chat) + ':' + String(b.batch); }
+  // 'm:ss' for a batch clock (the spec's 1:12), not the recap pill's 1m 12s
+  function batchClock(sec) {
+    sec = Math.max(0, Math.round(Number(sec) || 0));
+    return Math.floor(sec / 60) + ':' + ('0' + (sec % 60)).slice(-2);
+  }
+  // owner -> a delegation group on screen. The server may name the owner as a
+  // hub id, a 'chat/id' key or the main agent; anything unmapped returns null.
+  function batchGroup(b) {
+    var own = b.owner;
+    if (own === undefined || own === null || own === '') { return null; }
+    var id = own;
+    if (typeof own === 'object') { id = own.id !== undefined ? own.id : own.key; }
+    if (id === undefined || id === null || id === '') { return null; }
+    var chat = (typeof own === 'object' && own.chat) ? String(own.chat) : String(b.chat || state.chat);
+    var g = agGroups()[agKey(chat, id)];
+    return (g && g.wrap && g.wrap.isConnected) ? g : null;
+  }
+  function batchMakeNode() {
+    var wrap = el('div', 'wsbatch');
+    var txt = el('span', 'wsbtext', '⚡ swarm…');
+    var bar = el('div', 'wsbbar');
+    var fill = el('i');
+    bar.appendChild(fill);
+    wrap.appendChild(txt);
+    wrap.appendChild(bar);
+    return { wrap: wrap, txt: txt, fill: fill };
+  }
+  // the one line + bar of a batch: '⚡ swarm 5/8 · 1 failed (1 timeout) · 1:12'
+  function batchPaint(b) {
+    if (!b.node) { b.node = batchMakeNode(); }
+    var total = Number(b.total || 0), done = Number(b.done || 0), failed = Number(b.failed || 0);
+    var timeouts = 0;
+    (b.workers || []).forEach(function (w) { if (w && w.status === 'timeout') { timeouts++; } });
+    var parts = ['⚡ swarm ' + done + '/' + total];
+    if (failed) {
+      if (timeouts) { parts.push(failed + ' failed (' + timeouts + ' timeout' + (timeouts > 1 ? 's' : '') + ')'); }
+      else { parts.push(failed + ' failed'); }
+    }
+    if (b.running) { parts.push(b.running + ' running'); }
+    if (b.final) {
+      if (!failed && !timeouts) { parts = ['⚡ swarm ' + done + '/' + total + ' ✔']; }
+      else if (failed && timeouts && failed === timeouts) { parts = ['⚡ swarm ' + done + '/' + total + ' · ' + failed + ' timeout' + (failed > 1 ? 's' : '')]; }
+      else if (failed) { parts = ['⚡ swarm ' + done + '/' + total + ' · ' + failed + ' failed' + (timeouts ? ' (' + timeouts + ' timeout' + (timeouts > 1 ? 's' : '') + ')' : '')]; }
+    } else if (b.elapsed !== undefined || b.t0) {
+      parts.push(batchClock(b.elapsed !== undefined ? b.elapsed
+        : (Date.now() - b.t0) / 1000));
+    }
+    b.node.txt.textContent = parts.join(' · ');
+    var lab = String(b.label || '');
+    b.node.wrap.title = (lab ? lab + ' — ' : '') + 'swarm fan-out: ' + done + ' done, ' +
+      failed + ' failed' + (timeouts ? ' (' + timeouts + ' timeout' + (timeouts > 1 ? 's' : '') + ')' : '') +
+      (b.running ? ', ' + b.running + ' running' : '') +
+      (b.queued ? ', ' + b.queued + ' queued' : '') + (b.final ? ' — finished' : '');
+    var fin = Math.min(total, done + failed);
+    b.node.fill.style.width = total > 0 ? Math.round((fin / total) * 100) + '%' : '0%';
+    b.node.wrap.classList.toggle('final', !!b.final);
+    b.node.wrap.classList.toggle('hasfail', !!(failed || timeouts));
+    // the failed / timed-out workers by name, one click away in the title
+    var bad = (b.workers || []).filter(function (w) { return w && BAD_WST[w.status]; });
+    if (bad.length) {
+      b.node.txt.title = bad.slice(0, 8).map(function (w) {
+        return '#' + (w.i !== undefined ? w.i : '?') + ' ' + (w.label || '') + ' ' + w.status;
+      }).join('\n');
+    } else if (b.node.txt.title) {
+      b.node.txt.removeAttribute('title');
+    }
+    return b.node.wrap;
+  }
+  // where it goes: the delegation group head when mappable, else the strip box
+  function batchPlace(b) {
+    var node = batchPaint(b);
+    var g = batchGroup(b);
+    if (g) {
+      var head = g.head || g.wrap.querySelector('.aggh');
+      if (head) {
+        head.classList.add('hasbatch');
+        if (node.parentNode !== head) { head.appendChild(node); }
+        b.host = 'group';
+        return;
+      }
+    }
+    if (!wsBatchBox) {
+      wsBatchBox = el('div', 'wsbbatches');
+      workerPanel.insertBefore(wsBatchBox, wsBody);
+    }
+    if (node.parentNode !== wsBatchBox) { wsBatchBox.appendChild(node); }
+    b.host = 'strip';
+  }
+  // a batch whose final payload never arrived (server restarted mid-fan-out):
+  // freeze it after 5 min of silence instead of ticking a dead clock forever
+  var BATCH_STALE_MS = 300000;
+  function batchTick() {
+    var live = 0;
+    Object.keys(batchMap()).forEach(function (k) {
+      var b = batchMap()[k];
+      if (!b || b.final || !b.node) { return; }
+      if (Date.now() - (b.seenAt || 0) > BATCH_STALE_MS) {
+        b.final = true;
+        b.node.wrap.title += ' — no update for 5 minutes; the run may have ended';
+        batchPaint(b);
+        return;
+      }
+      live++;
+      // no server elapsed: repaint from the local clock so the line ticks
+      if (b.elapsed === undefined && b.t0) { batchPaint(b); }
+    });
+    if (!live && batchTimer) { clearInterval(batchTimer); batchTimer = 0; }
+  }
+  // one SSE 'batch' payload (or one /api/state entry): upsert + paint
+  function batchEvent(d) {
+    if (!d || d.batch === undefined || d.batch === null) { return; }
+    var m = batchMap();
+    var k = batchKey(d);
+    var b = m[k];
+    // a payload from before a view reset (chat switch, Clear, resync) belongs to
+    // a log that no longer exists: drop its node and start the record fresh
+    if (b && b.gen !== viewGen) {
+      if (b.node && b.node.wrap.parentNode) { b.node.wrap.parentNode.removeChild(b.node.wrap); }
+      b = null;
+    }
+    if (!b) {
+      b = m[k] = { chat: String(d.chat || state.chat), gen: viewGen };
+      // a live payload without elapsed: anchor a local clock so the line ticks
+      b.t0 = Date.now() - (Number(d.elapsed || 0) * 1000);
+    }
+    ['batch', 'owner', 'label', 'total', 'done', 'failed', 'running', 'queued', 'final'].forEach(function (f) {
+      if (d[f] !== undefined) { b[f] = d[f]; }
+    });
+    if (d.elapsed !== undefined) { b.elapsed = Number(d.elapsed) || 0; }
+    if (Array.isArray(d.workers)) { b.workers = d.workers; }
+    b.seenAt = Date.now();
+    try {
+      batchPlace(b);
+    } catch (e) {
+      if (window.console) { console.error('swarm batch render failed:', e); }
+      return;
+    }
+    // the strip may have to appear for this line (no worker records yet) and
+    // the failed/timeout highlight may have changed
+    if (typeof renderWorkers === 'function') { renderWorkers(); }
+    if (!b.final && !batchTimer) { batchTimer = setInterval(batchTick, 1000); }
+    if (b.final) {
+      batchTick();
+      // keep only the last ~5 final batch lines
+      var finals = Object.keys(batchMap()).filter(function (k) { return batchMap()[k].final; });
+      if (finals.length > 5) {
+        var toDrop = finals.slice(0, finals.length - 5);
+        toDrop.forEach(function (k) {
+          var b2 = batchMap()[k];
+          if (b2 && b2.node && b2.node.wrap.parentNode) { b2.node.wrap.parentNode.removeChild(b2.node.wrap); }
+          delete batchMap()[k];
+        });
+      }
+      var timeouts = 0;
+      (b.workers || []).forEach(function (w) { if (w && w.status === 'timeout') { timeouts++; } });
+      var word = b.failed ? (timeouts && b.failed === timeouts ? 'timeout' : 'failed') : 'done';
+      cons('⚡ swarm ' + (b.label ? b.label + ' ' : '') + b.done + '/' + b.total +
+        (b.failed ? ' · ' + b.failed + ' ' + word : '') + ' ✔ ' + word,
+        b.failed ? 'warn' : 'ok');
+    }
+  }
+  // /api/state batches (the non-final payloads): resync after a reload so a
+  // fan-out that started before the reload is on screen again
+  function batchesResync(list) {
+    if (!Array.isArray(list)) { return; }
+    // drop local lines whose id is absent from the resync list
+    var serverKeys = new Set();
+    list.forEach(function (d) {
+      if (d && d.batch !== undefined && d.batch !== null) {
+        serverKeys.add(batchKey(d));
+      }
+    });
+    var m = batchMap();
+    Object.keys(m).forEach(function (k) {
+      if (!serverKeys.has(k)) {
+        var b = m[k];
+        if (b && b.node && b.node.wrap.parentNode) { b.node.wrap.parentNode.removeChild(b.node.wrap); }
+        delete m[k];
+      }
+    });
+    list.forEach(function (d) {
+      try { batchEvent(d); } catch (e) { if (window.console) { console.error('batch resync skipped:', e); } }
+    });
+  }
+  // drop this view's batches (chat switch / Clear): the nodes go with the log
+  function batchesClear() {
+    var m = batchMap();
+    Object.keys(m).forEach(function (k) {
+      var n = m[k] && m[k].node;
+      if (n && n.wrap.parentNode) { n.wrap.parentNode.removeChild(n.wrap); }
+      delete m[k];
+    });
+    if (batchTimer) { clearInterval(batchTimer); batchTimer = 0; }
+    if (wsBatchBox) { clear(wsBatchBox); }
+  }
+  // failed / timed-out workers of a live batch, by hub id ('' = unmapped)
+  function batchBadWorkers() {
+    var bad = {};
+    Object.keys(batchMap()).forEach(function (k) {
+      var b = batchMap()[k];
+      if (!b || b.chat !== String(state.chat)) { return; }
+      (b.workers || []).forEach(function (w) {
+        if (!w || !BAD_WST[w.status]) { return; }
+        var a = w.agent;
+        if (a && typeof a === 'object') { a = a.id; }
+        if (a !== undefined && a !== null && a !== '') { bad[String(a)] = w.status; }
+      });
+    });
+    return bad;
   }
 
   // ---------- background jobs strip (Chat tab) ----------

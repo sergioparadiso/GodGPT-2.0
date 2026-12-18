@@ -421,6 +421,7 @@
   // force=true (the notice's Reload) refills even over unsaved edits
   function settingsFetch(force) {
     presetsLoad();      // the preset list is not part of the form: always refresh it
+    mcpFetch();         // same for the MCP status panel: it is not the form
     if (cfgDirty && force !== true) {
       cfgDirtyNote.hidden = false;
       return;
@@ -431,6 +432,115 @@
     }).then(settingsFill).catch(function (e) {
       setMsg.className = 'setmsg bad';
       setMsg.textContent = 'cannot read settings: ' + e;
+    });
+  }
+
+  // ---------- MCP server status (GET /api/mcp, POST /api/mcp/restart, SSE 'mcp')
+  // The textarea says what SHOULD run; this says what IS running: a dot per
+  // server, its tool count, call/failure counters, the last error, a collapsible
+  // stderr tail and a Restart button. core.js routes the SSE 'mcp' event here.
+  function mcpDot(s) {
+    if (!s) { return 'idle'; }
+    if (s.enabled === false) { return 'idle'; }   // disabled in config -> grey
+    if (s.last_error) { return 'bad'; }           // last_error -> red
+    if (s.running) { return 'good'; }             // running -> green
+    return 'idle';                                // else grey
+  }
+  function mcpStatusPaint(servers) {
+    var box = document.getElementById('mcp-panel');
+    if (!box) { return; }
+    if (!Array.isArray(servers)) { servers = []; }
+    // nothing to report (no servers configured, or an old server): hide the
+    // whole Settings row, not just the box, so the form stays tight
+    box.classList.toggle('empty', !servers.length);
+    var hostRow = box.closest ? box.closest('.setrow') : null;
+    if (hostRow) { hostRow.hidden = !servers.length; }
+    clear(box);
+    if (!servers.length) {
+      box.appendChild(el('div', 'mcpservers-none',
+        'no MCP servers reported by this server — add them above and save'));
+      return;
+    }
+    servers.forEach(function (s) {
+      if (!s || !s.name) { return; }
+      var rowEl = el('div', 'mcprow st-' + mcpDot(s));
+      rowEl.appendChild(el('span', 'mcpdot', mcpDot(s) === 'good' ? '●' : (mcpDot(s) === 'bad' ? '✖' : '○')));
+      var nm = el('span', 'mcpname', String(s.name));
+      nm.title = 'MCP server "' + s.name + '"' + (s.enabled === false ? ' — disabled in the config' : '');
+      rowEl.appendChild(nm);
+      var meta = [];
+      if (s.enabled === false) { meta.push('disabled'); }
+      meta.push(s.running ? 'running' : 'idle');
+      if (s.running && s.pid) { meta.push('pid ' + s.pid); }
+      meta.push((s.tools != null ? s.tools : (s.tool_names || []).length) + ' tools');
+      meta.push((s.calls || 0) + ' calls');
+      if (s.failures) { meta.push(s.failures + ' failed'); }
+      if (s.started) { meta.push('since ' + fmtTs(s.started)); }
+      rowEl.appendChild(el('span', 'mcpcnt', meta.join(' · ')));
+      if ((s.tool_names || []).length) {
+        rowEl.title = 'tools: ' + s.tool_names.slice(0, 30).join(', ');
+      }
+      if (s.last_error) {
+        rowEl.appendChild(el('span', 'mcperr', String(s.last_error)));
+      }
+      var tail = String(s.stderr_tail || '');
+      if (tail.trim()) {
+        var det = el('details', 'mcptail');
+        det.appendChild(el('summary', undefined, 'stderr tail'));
+        det.appendChild(el('pre', undefined, tail));
+        rowEl.appendChild(det);
+      }
+      var btn = el('button', 'hbtn mcprestart', 'Restart');
+      btn.type = 'button';
+      btn.title = 'stop and start "' + s.name + '" again — use it after editing its JSON, or when it died';
+      btn.addEventListener('click', function () {
+        btn.disabled = true;
+        btn.textContent = 'restarting…';
+        post('/api/mcp/restart', { name: s.name, session: state.chat }).then(function (r) {
+          return r.json().catch(function () { return { ok: r.ok }; });
+        }).then(function (d) {
+          d = d || {};
+          if (!d.ok) {
+            toast('restart failed: ' + String(d.error || 'refused'), 'bad');
+          } else {
+            toast('restarted ' + s.name, 'good');
+          }
+          // the POST echoes the fresh list; refresh anyway so the SSE-less
+          // case (another window restarted it) converges too
+          if (Array.isArray(d.servers)) { mcpStatusPaint(d.servers); }
+          mcpFetch();
+        }).catch(function (e) {
+          if (window.console) { console.error('mcp restart failed:', e); }
+          toast('restart failed: server unreachable', 'bad');
+          mcpFetch();
+        });
+      });
+      rowEl.appendChild(btn);
+      box.appendChild(rowEl);
+    });
+  }
+  function mcpFetch() {
+    var box = document.getElementById('mcp-panel');
+    if (!box) { return; }
+    fetch(API + '/api/mcp?session=' + encodeURIComponent(state.chat)).then(function (r) {
+      if (!r.ok) { throw new Error('HTTP ' + r.status); }
+      return r.json();
+    }).then(function (d) {
+      mcpStatusPaint((d && d.servers) || []);
+    }).catch(function (e) {
+      if (window.console) { console.error('mcp status fetch failed:', e); }
+      var hostRow = box.closest ? box.closest('.setrow') : null;
+      if (/404/.test(String(e))) {
+        // an older server has no /api/mcp at all: the row would only be noise
+        box.classList.add('empty');
+        if (hostRow) { hostRow.hidden = true; }
+        return;
+      }
+      // a live server that could not answer: say so, never silently
+      box.classList.remove('empty');
+      if (hostRow) { hostRow.hidden = false; }
+      clear(box);
+      box.appendChild(el('div', 'mcpservers-none', 'MCP status unavailable: ' + e));
     });
   }
 
@@ -599,6 +709,12 @@
            : d.scope === 'project' ? ' · saved to project (' + (d.saved_to || '') + ')'
            : d.scope === 'user' ? ' · saved for all projects (' + (d.saved_to || '') + ')'
            : (d.written ? ' · saved ' + d.written : ' · live only'));
+        // the server's own caveat (e.g. 'MCP servers restart on the next run'):
+        // a non-empty note must be visible, not swallowed
+        if (d.note) {
+          setMsg.textContent += ' · ' + d.note;
+          setMsg.title = String(d.note);
+        }
         if (d.redirected_secrets && d.redirected_secrets.length) {
           setMsg.textContent += ' · API keys were kept in your user file, not the project';
         }
