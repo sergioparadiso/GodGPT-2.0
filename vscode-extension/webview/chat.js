@@ -207,11 +207,27 @@
     var rowEl = el('div', 'toolrow running' + (String(name) === 'todo' ? ' todorow' : ''));
     var mark = el('span', 'tmark', '⚙');
     rowEl.appendChild(mark);
-    rowEl.appendChild(paintHuman(el('span', 'thuman'), name, args, true));   // past tense: toolOutcome
+    var human = paintHuman(el('span', 'thuman'), name, args, true);   // past tense: toolOutcome
+    rowEl.appendChild(human);
     var raw = el('span', 'traw');
     raw.appendChild(el('span', 'tname', String(name || '?')));
     raw.appendChild(el('span', 'targs', compactArgs(args)));
     rowEl.appendChild(raw);
+    // both lines are cut (friendly summary, 120-char args): hover shows the
+    // whole argument text, a click unfolds it under the row — while the call
+    // is still running too, unlike the result's "full text" button
+    rowEl._args = args;
+    var tip = argsText(args === undefined ? {} : args);
+    tip = (tip.length > 4000 ? tip.slice(0, 4000) + '\u2026' : tip) + '\n\n(click: show the full arguments)';
+    [human, raw].forEach(function (n) {
+      n.classList.add('targsclick');
+      n.title = tip;
+      n.addEventListener('click', function (ev) {
+        if (window.getSelection && String(window.getSelection())) { return; }   // selecting text, not toggling
+        ev.stopPropagation();
+        toggleArgs(rowEl);
+      });
+    });
     // elapsed timer: a long tool (task fan-out, big build) must visibly tick,
     // otherwise the UI reads as frozen while everything is actually working
     rowEl.appendChild(el('span', 'tstamp', fmtTs(Date.now() / 1000)));
@@ -450,6 +466,40 @@
       return k + ': ' + s;
     }).join('\n');
   }
+  // unfold/fold the complete arguments under a tool row. The row's own args
+  // show at once; main's calls (__cid) are then refreshed from GET
+  // /api/toolcall, since replayed rows only carry a shortened copy.
+  function toggleArgs(rowEl) {
+    var box = rowEl._argsBox;
+    if (box && box.parentNode) { box.remove(); rowEl._argsBox = null; return; }
+    box = el('div', 'targsfull');
+    var pre = el('pre', 'tfull', argsText(rowEl._args === undefined ? {} : rowEl._args));
+    box.appendChild(pre);
+    var copy = el('button', 'tfullbtn', 'copy');
+    copy.type = 'button';
+    copy.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      var t = pre.textContent;
+      var done = function () { copy.textContent = 'copied'; setTimeout(function () { copy.textContent = 'copy'; }, 1200); };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(t).then(done, function () { toast('copy failed', 'info'); });
+      }
+    });
+    box.appendChild(copy);
+    // right after the raw line, before stamps/buttons/result
+    var raw = rowEl.querySelector('.traw');
+    rowEl.insertBefore(box, raw ? raw.nextSibling : null);
+    rowEl._argsBox = box;
+    if (rowEl.__cid) {
+      var u = API + '/api/toolcall?session=' + encodeURIComponent(state.chat) +
+        '&id=' + encodeURIComponent(rowEl.__cid) +
+        (rowEl.__mi !== undefined && rowEl.__mi !== null ? '&mi=' + encodeURIComponent(rowEl.__mi) : '');
+      fetch(u).then(function (r) { return r.json(); }).then(function (j) {
+        if (j && j.ok && j.args !== undefined) { pre.textContent = argsText(j.args); }
+      }).catch(function () { /* the local copy stays */ });
+    }
+  }
+
   function fullTextBtn(rowEl, det) {
     var b = el('button', 'tfullbtn', '\u2922 full text');
     b.type = 'button';

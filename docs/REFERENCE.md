@@ -87,10 +87,21 @@ is the full manual. MIT-licensed — see [LICENSE](../LICENSE) and
   `read_image` tool, and `generate_image` via an OpenAI-compatible
   `/v1/images/generations` endpoint. 🎙 dictate in it/en — mic button in the composer
   and on `/m` ([Media](#media)).
-- **Browser**: a `browser` tool drives a real headless Chromium (playwright,
-  optional) — open a page, snapshot its text and clickable elements, click, type,
-  screenshot into `.godgpt/browser/` for `read_image`. http(s) only; without
-  playwright it tells you the one command to install it.
+- **Browser, with your sign-ins**: a `browser` tool drives your installed Chrome or
+  Edge (playwright, optional; `pip install playwright` is all it needs) — open a page,
+  snapshot its text and clickable elements, click, type, screenshot into
+  `.godgpt/browser/` for `read_image`. It runs in a **visible window on its own GodGPT
+  profile** (`~/.godgpt/browser-profile`): sign in to a site there once
+  (**GodGPT2: Open Browser for Sign-in** in VS Code, or let the agent ask you with
+  `show`) and the agent is signed in too, across chats and restarts. Each chat and
+  worker gets its own tab. The agent never types passwords: it brings its tab to the
+  front and waits for you. `godgpt.json` → `"browser": {"mode": …}`:
+  `profile` (default), `attach` (a Chrome you started with `--remote-debugging-port`,
+  `cdp_url`, loopback only) or `fresh` (headless, no sign-ins; also the fallback with
+  no Chrome/Edge installed); `"prefer": "edge"` picks Edge first. The executable and
+  profile folder come from `GODGPT_BROWSER_EXE` / `GODGPT_BROWSER_PROFILE` only, never
+  from a project's config. A VS Code webview cannot do this: login pages refuse to be
+  framed. http(s) only.
 - **MCP client**: external Model Context Protocol servers are launched on demand and
   driven over stdio by a dependency-free JSON-RPC client — their tools appear as
   `mcp_<server>__<tool>` and pass the same approval gates as the built-ins. The config
@@ -1331,7 +1342,7 @@ that spawn worker Agents](architecture.png)
 | `godgpt/tools/media.py` | `read_image`, `generate_image` |
 | `godgpt/tools/git.py` | `git_status`, `git_diff`, `git_log` (read) · `git_commit`, `git_push` (approval-gated, argv-only, never force) |
 | `godgpt/tools/web.py` | `web_fetch` — http(s) page as plain text, no JS; `web_search` — Bing results (title/url/snippet), no API key |
-| `godgpt/tools/browser.py` | `browser` — headless Chromium via playwright (optional): open/snapshot/click/type/screenshot/back/close; one page per session on its own thread, http(s)-only jail, install hint when playwright is missing |
+| `godgpt/tools/browser.py` | `browser` — playwright (optional) over CDP to a visible Chrome/Edge on the GodGPT profile (sign-ins persist; one tab per ctx), or `attach`/`fresh` headless: open/snapshot/click/type/screenshot/back/show/close; refuses password fields; one thread per session, http(s)-only jail; `open_signin_window` backs `POST /api/browser/show` |
 | `godgpt/mcp.py` | MCP client: dependency-free JSON-RPC 2.0 over stdio — spawn an external MCP server, `initialize` handshake, `tools/list`, `tools/call`; one live instance per configured server, atexit cleanup |
 | `godgpt/tools/mcp.py` | turns each enabled MCP server's tools into registry `Tool`s named `mcp_<server>__<tool>` (same approval gates; `read` iff the tool is annotated read-only) |
 | `godgpt/jobs.py` | background-job registry: detached processes/tasks, output capture, completion notice + `job_wake`, `adopt` (hand a running foreground command over mid-flight) |

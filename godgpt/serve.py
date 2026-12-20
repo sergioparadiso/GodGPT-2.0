@@ -3202,6 +3202,13 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                 ui.mcp_status(rows)
                 self._send(200, {"ok": ok, "servers": rows,
                                  **({"error": err} if err else {})})
+            elif path == "/api/browser/show":
+                # VS Code 'Open Browser for Sign-in': the visible GodGPT browser
+                # window, where the user signs in for the browser tool
+                from .tools.browser import open_signin_window
+                ok, msg = open_signin_window(ctx.cfg, str(body.get("url") or ""))
+                self._send(200 if ok else 400,
+                           {"ok": ok, ("note" if ok else "error"): msg})
             elif path == "/api/chat/close":
                 cid = str(body.get("id") or "").strip()
                 # All the logic lives in module-level close_chat() so the

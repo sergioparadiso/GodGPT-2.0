@@ -3,6 +3,32 @@
 Notable changes per release. Earlier releases are described in the GitHub
 release notes and the git history.
 
+## 1.0.63 (2026-12-20)
+
+### Added
+
+- **The browser tool uses your sign-ins.** By default `browser` now drives your
+  installed Chrome or Edge in a visible window on its own GodGPT profile
+  (`~/.godgpt/browser-profile`), attached over a loopback DevTools port. Sign in to
+  a site there once and the agent is signed in too, across chats and restarts; each
+  chat gets its own tab. New command **GodGPT2: Open Browser for Sign-in**
+  (`POST /api/browser/show`), new `show` action (the agent brings its tab forward and
+  asks you to sign in). The agent never fills password fields. `browser.mode`:
+  `profile` (default) | `attach` | `fresh` (the old headless behaviour, also the
+  fallback without Chrome/Edge). Only `pip install playwright` is needed in profile
+  mode.
+
+## 1.0.62 (2026-12-20)
+
+### Fixed
+
+- **Webview: the full arguments of a tool call are one click away.** The
+  friendly line and the raw `name {args}` line of a tool row were cut (120
+  chars), and "full text" only appeared once the call finished. Clicking either
+  line now unfolds the complete arguments under the row, with a copy button,
+  while the call is still running too; hovering shows them as a tooltip.
+  Replayed rows fetch the uncut arguments from `GET /api/toolcall`.
+
 ## 1.0.61 (2026-12-20)
 
 ### Added

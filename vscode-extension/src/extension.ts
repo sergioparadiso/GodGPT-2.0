@@ -879,6 +879,31 @@ class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 }
 
+/** GodGPT2: Open Browser for Sign-in — the visible Chrome/Edge window on the
+ *  GodGPT profile. Sites signed in to there are signed in for the agent's
+ *  browser tool (a webview cannot do this: login pages refuse to be framed). */
+async function openBrowserForSignIn(): Promise<void> {
+  const url = await vscode.window.showInputBox({
+    title: 'GodGPT2: Open Browser for Sign-in',
+    prompt:
+      'Site to sign in to (empty = new tab). The agent\'s browser tool uses the sign-ins you make in this window.',
+    placeHolder: 'https://github.com/login',
+    ignoreFocusOut: true
+  });
+  if (url === undefined) {
+    return;
+  }
+  const port = chosenPort || panelPort || settings().port;
+  const r = await requestJson(port, 'POST', '/api/browser/show', { url: url.trim() });
+  if (!r) {
+    void vscode.window.showErrorMessage('GodGPT2: the server is not running - open the chat first.');
+  } else if (r.ok) {
+    void vscode.window.showInformationMessage(`GodGPT2: ${r.note}`);
+  } else {
+    void vscode.window.showErrorMessage(`GodGPT2: ${r.error || 'could not open the browser'}`);
+  }
+}
+
 export function activate(context: vscode.ExtensionContext): void {
   extCtx = context;
   const chatViewProvider = new ChatViewProvider();
@@ -894,6 +919,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
     vscode.commands.registerCommand('godgpt2.checkForUpdates', () => checkForUpdates(context, true)),
+    vscode.commands.registerCommand('godgpt2.openBrowser', () => openBrowserForSignIn()),
     vscode.window.registerWebviewViewProvider('godgpt2.chatView', chatViewProvider, {
       webviewOptions: { retainContextWhenHidden: true }
     })

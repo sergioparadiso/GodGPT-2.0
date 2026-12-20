@@ -3236,3 +3236,21 @@ body.vscode-high-contrast-light .bdnode.st-running {
 .tfulllab { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; color: var(--vscode-descriptionForeground); }
 .tres pre.tfull { max-height: 70vh; }
 pre.tlive.jobfull { max-height: 60vh; }
+
+/* full arguments of a tool row (chat.js toggleArgs): the friendly line and the
+   raw args line are cut, a click unfolds the whole call — running or done */
+.targsclick { cursor: pointer; }
+.targsclick:hover { text-decoration: underline dotted; text-underline-offset: 2px; }
+.targsfull { display: block; margin: 3px 0 2px; }
+.targsfull pre.tfull {
+  margin: 0;
+  padding: 6px;
+  background: var(--vscode-textCodeBlock-background, #1e1e1e);
+  border-radius: 4px;
+  max-height: 50vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  cursor: text;
+  user-select: text;
+}

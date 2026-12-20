@@ -8891,12 +8891,16 @@ def browser_tool_registered():
     assert t is not None and t.level == "shell", t
     assert t.params.get("required") == ["action"], t.params
     assert {"action", "url", "selector", "text", "name"} <= set(t.params["properties"]), t.params
+    cfg = make_cfg()
+    cfg.browser = {"mode": "fresh"}     # headless: a selftest never opens a window
     with tempfile.TemporaryDirectory() as td:
-        ctx = new_ctx(td)
+        ctx = new_ctx(td, cfg)
         r = _browser({"action": "open", "url": "file:///C:/Windows/win.ini"}, ctx)
         assert r.startswith("ERROR") and "http/https" in r, r
         assert _browser({"action": "fly"}, ctx).startswith("ERROR: unknown action"), "bad action"
         assert _browser({"action": "close"}, ctx) == "no browser open"
+        r = _browser({"action": "show"}, ctx)
+        assert r.startswith("ERROR") and "'profile'" in r, r
         if importlib.util.find_spec("playwright") is None:
             r = _browser({"action": "open", "url": "http://127.0.0.1:9/"}, ctx)
             assert r == INSTALL_HINT and "pip install playwright" in r, r
@@ -8905,7 +8909,8 @@ def browser_tool_registered():
         site.mkdir()
         (site / "index.html").write_text(
             "<html><head><title>bt-page</title></head><body><p>hello browser</p>"
-            "<input id='q' name='q'><button>Go</button></body></html>", encoding="utf-8")
+            "<input id='q' name='q'><input id='pw' type='password'><button>Go</button>"
+            "</body></html>", encoding="utf-8")
 
         class H(http.server.SimpleHTTPRequestHandler):
             def __init__(self, *a, **k):
@@ -8927,6 +8932,8 @@ def browser_tool_registered():
             assert "hello browser" in snap and "#q" in snap and "text=Go" in snap, snap
             r = _browser({"action": "type", "selector": "#q", "text": "hi"}, ctx)
             assert r.startswith("typed"), r
+            r = _browser({"action": "type", "selector": "#pw", "text": "hunter2"}, ctx)
+            assert r.startswith("ERROR: password fields"), r
             shot = _browser({"action": "screenshot", "name": "../../evil"}, ctx)
             assert shot.startswith("saved .godgpt/browser/evil.png"), shot
             assert (Path(td) / ".godgpt" / "browser" / "evil.png").is_file(), shot
@@ -8934,6 +8941,58 @@ def browser_tool_registered():
             _browser({"action": "close"}, ctx)
             srv.shutdown()
             srv.server_close()
+
+
+@check
+def browser_profile_plumbing():
+    """browser profile/attach modes, no window opened: the exe comes from
+    GODGPT_BROWSER_EXE (a missing one finds nothing and profile falls back to
+    fresh), DevToolsActivePort parses, attach refuses a non-loopback cdp_url,
+    the sign-in endpoint refuses file:// and attach mode, and the env mode wins."""
+    from .tools.browser import (_devtools_port, attach_url, find_browser, mode_of,
+                                open_signin_window)
+    keep = {k: os.environ.get(k) for k in ("GODGPT_BROWSER_EXE", "GODGPT_BROWSER_MODE",
+                                            "GODGPT_BROWSER_PROFILE")}
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "chrome.exe"
+            exe.write_bytes(b"")
+            os.environ.pop("GODGPT_BROWSER_MODE", None)
+            os.environ["GODGPT_BROWSER_PROFILE"] = str(Path(td) / "prof")
+            os.environ["GODGPT_BROWSER_EXE"] = str(exe)
+            assert find_browser() == str(exe)
+            cfg = make_cfg()
+            assert mode_of(cfg) == "profile", mode_of(cfg)
+            cfg.browser = {"mode": "attach", "cdp_url": "http://127.0.0.1:9333"}
+            assert mode_of(cfg) == "attach"
+            assert attach_url(cfg.browser) == "http://127.0.0.1:9333"
+            ok, msg = open_signin_window(cfg, "github.com")
+            assert not ok and "attach" in msg, msg
+            try:
+                attach_url({"cdp_url": "http://10.0.0.5:9222"})
+                raise AssertionError("remote cdp_url accepted")
+            except RuntimeError as e:
+                assert "loopback" in str(e), e
+            os.environ["GODGPT_BROWSER_MODE"] = "fresh"
+            assert mode_of(cfg) == "fresh"
+            os.environ.pop("GODGPT_BROWSER_MODE")
+            ok, msg = open_signin_window(make_cfg(), "file:///etc/passwd")
+            assert not ok and "http/https" in msg, msg
+            os.environ["GODGPT_BROWSER_EXE"] = str(Path(td) / "missing.exe")
+            assert find_browser() == "" and mode_of(make_cfg()) == "fresh"
+            pdir = Path(td) / "p"
+            pdir.mkdir()
+            assert _devtools_port(pdir) == 0
+            (pdir / "DevToolsActivePort").write_text("54321\n/devtools/browser/x", encoding="utf-8")
+            assert _devtools_port(pdir) == 54321
+            (pdir / "DevToolsActivePort").write_text("nope", encoding="utf-8")
+            assert _devtools_port(pdir) == 0
+    finally:
+        for k, v in keep.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 @check

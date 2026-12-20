@@ -143,6 +143,10 @@ class Config:
     # phone_tls): phones need a secure context before Chrome grants the mic
     phone_https: bool = False
     image_gen: dict = field(default_factory=dict)  # {base_url, api_key, model} for generate_image
+    # browser tool (tools/browser.py): {mode: profile|attach|fresh, prefer: chrome|edge,
+    # cdp_url}. profile (default) = a visible Chrome/Edge window on its own GodGPT
+    # profile that keeps the user's sign-ins; the exe/profile folder come from env only
+    browser: dict = field(default_factory=dict)
     rag_sources: list = field(default_factory=list)  # seed only: [{path, glob}]; edits live in rag.db
     rag: dict = field(default_factory=dict)     # {auto, k, embed_base_url, embed_model, embed_api_key, embed_prefixes, archive_keep}
     claude_command: str = "claude"              # claude-cli provider: path to the Claude Code CLI
@@ -185,7 +189,7 @@ def _from_dict(cfg: Config, d: dict) -> Config:
     kwargs = {}
     for k in ("temperature", "num_ctx", "max_tokens", "max_steps", "worker_max_steps", "max_workers", "max_result_chars",
               "compact_ratio", "keep_alive", "think", "request_timeout", "safety",
-              "allowed_tools", "root", "image_gen", "roles", "plugins",
+              "allowed_tools", "root", "image_gen", "browser", "roles", "plugins",
               "rag_sources", "rag", "claude_command", "claude_enabled", "self_improve", "parallel_reads",
               "resume_session", "orchestrator_model", "auto_rag", "max_workers",
               "max_delegate_depth", "max_total_workers", "worker_roles", "mcp_servers",
