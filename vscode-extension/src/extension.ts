@@ -6,7 +6,7 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
-import { checkForUpdates } from './updater';
+import { checkForUpdates, onUpdateStatus, lastUpdateStatus, UpdateStatus } from './updater';
 
 /** Last-resort interpreter: the Microsoft Store build, if installed.
  *  Override with the godgpt2.pythonPath setting. */
@@ -567,7 +567,7 @@ function webviewHtml(webview: vscode.Webview, extUri: vscode.Uri, port: number, 
 <link rel="stylesheet" href="${styleUri}">
 <title>GodGPT2</title>
 </head>
-<body data-port="${port}" data-chat="${chat}">
+<body data-port="${port}" data-chat="${chat}" data-extver="${String(extCtx?.extension.packageJSON.version || '')}">
 <div id="app"></div>
 <script src="${mdUri}"></script>
 ${scripts.map((s) => `<script src="${s}"></script>`).join('\n')}
@@ -583,7 +583,35 @@ function workRoot(): string {
 
 /** Messages from the chat webview (plain JS posts {type:'openDiff', path}
  *  or {type:'openChatWindow', chat}). */
+/** Every open chat webview: the update button in each Settings tab shows the
+ *  updater's status (checking / up to date / available / installed). */
+function postUpdateStatus(st: UpdateStatus | undefined): void {
+  if (!st) {
+    return;
+  }
+  const m = { type: 'updateStatus', ...st };
+  void panel?.webview.postMessage(m);
+  void sidebarView?.webview.postMessage(m);
+  for (const wp of chatPanels.values()) {
+    void wp.webview.postMessage(m);
+  }
+}
+
 async function handleWebviewMessage(msg: any): Promise<void> {
+  if (msg && msg.type === 'checkForUpdates') {
+    if (extCtx) {
+      await checkForUpdates(extCtx, true, msg.install === true);
+    }
+    return;
+  }
+  if (msg && msg.type === 'reloadWindow') {
+    await vscode.commands.executeCommand('workbench.action.reloadWindow');
+    return;
+  }
+  if (msg && msg.type === 'updateHello') {
+    postUpdateStatus(lastUpdateStatus());   // a (re)loaded webview asks for the current state
+    return;
+  }
   if (msg && msg.type === 'openChatWindow' && typeof msg.chat === 'string') {
     if (extCtx) {
       await openChatPanel(extCtx, msg.chat, msg.chat);
@@ -919,6 +947,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
     vscode.commands.registerCommand('godgpt2.checkForUpdates', () => checkForUpdates(context, true)),
+    vscode.commands.registerCommand('godgpt2.installUpdate', () => checkForUpdates(context, true, true)),
     vscode.commands.registerCommand('godgpt2.openBrowser', () => openBrowserForSignIn()),
     vscode.window.registerWebviewViewProvider('godgpt2.chatView', chatViewProvider, {
       webviewOptions: { retainContextWhenHidden: true }
@@ -926,6 +955,7 @@ export function activate(context: vscode.ExtensionContext): void {
   );
   // Background update check (throttled, silent unless a newer release exists).
   // Delayed so it never competes with the server start on activation.
+  context.subscriptions.push(onUpdateStatus(postUpdateStatus));
   const t = setTimeout(() => void checkForUpdates(context, false), 15_000);
   context.subscriptions.push({ dispose: () => clearTimeout(t) });
 }

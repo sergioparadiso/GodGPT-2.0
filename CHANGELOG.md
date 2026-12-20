@@ -3,6 +3,21 @@
 Notable changes per release. Earlier releases are described in the GitHub
 release notes and the git history.
 
+## 1.0.64 (2026-12-20)
+
+### Added
+
+- **A visible update button.** The chat's Settings tab shows the installed
+  extension version with **Check for updates**; when a newer release exists it
+  turns into **Update to x.y.z** (installs at once, no second prompt), then
+  **Reload to use x.y.z**. The GodGPT2 side bar has an update icon in its title
+  bar, and an available update stays in the status bar (click to install) until
+  you take it. New command **GodGPT2: Install Update**.
+- **Release notes come from CHANGELOG.md.** The release workflow titles each
+  GitHub release with the commit summary and uses the matching CHANGELOG
+  sections (every version since the previous tag) plus install steps as its
+  notes, instead of a bare "Full Changelog" link.
+
 ## 1.0.63 (2026-12-20)
 
 ### Added

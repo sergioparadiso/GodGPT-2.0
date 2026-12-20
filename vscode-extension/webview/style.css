@@ -3254,3 +3254,11 @@ pre.tlive.jobfull { max-height: 60vh; }
   cursor: text;
   user-select: text;
 }
+
+/* extension version + update button in the Settings header (core.js updBox) */
+.updbox { display: inline-flex; align-items: center; gap: 6px; flex: none; margin-left: 8px; }
+.updbtn.updnew {
+  background: var(--vscode-button-background, #0e639c);
+  color: var(--vscode-button-foreground, #fff);
+}
+.updbtn.updnew:hover { background: var(--vscode-button-hoverBackground, #1177bb); }

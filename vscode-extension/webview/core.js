@@ -812,6 +812,49 @@
   setHead.appendChild(el('span', 'spacer'));
   var setFile = el('span', 'aghint', '');
   setHead.appendChild(setFile);
+  // extension version + update button. VS Code only: the extension host owns
+  // the updater (src/updater.ts) and answers with 'updateStatus' messages.
+  if (vscodeApi) {
+    var extVer = document.body.getAttribute('data-extver') || '';
+    var updBox = el('span', 'updbox');
+    var updLab = el('span', 'aghint updlab', 'extension ' + (extVer || '?'));
+    var updBtn = el('button', 'hbtn updbtn', '\u21bb Check for updates');
+    updBtn.type = 'button';
+    updBtn._act = 'check';
+    updBtn.addEventListener('click', function () {
+      if (updBtn._act === 'reload') { vscodeApi.postMessage({ type: 'reloadWindow' }); return; }
+      updBtn.disabled = true;
+      vscodeApi.postMessage({ type: 'checkForUpdates', install: updBtn._act === 'install' });
+    });
+    updBox.appendChild(updLab);
+    updBox.appendChild(updBtn);
+    setHead.appendChild(updBox);
+    window.addEventListener('message', function (ev) {
+      var m = ev.data || {};
+      if (m.type !== 'updateStatus') { return; }
+      var v = 'extension ' + (m.current || extVer || '?');
+      updBtn.disabled = m.state === 'checking';
+      updBtn.classList.toggle('updnew', m.state === 'available' || m.state === 'installed');
+      updBtn.title = String(m.message || '');
+      updLab.title = String(m.message || '');
+      if (m.state === 'available') {
+        updLab.textContent = v + ' \u00b7 ' + m.latest + ' available';
+        updBtn.textContent = '\u2913 Update to ' + m.latest;
+        updBtn._act = 'install';
+      } else if (m.state === 'installed') {
+        updLab.textContent = v + ' \u00b7 ' + m.latest + ' installed';
+        updBtn.textContent = '\u21bb Reload to use ' + m.latest;
+        updBtn._act = 'reload';
+      } else {
+        updLab.textContent = v + (m.state === 'checking' ? ' \u00b7 checking\u2026' :
+          m.state === 'current' ? ' \u00b7 up to date' :
+          m.state === 'error' ? ' \u00b7 check failed' : '');
+        updBtn.textContent = '\u21bb Check for updates';
+        updBtn._act = 'check';
+      }
+    });
+    vscodeApi.postMessage({ type: 'updateHello' });   // the state a check already found
+  }
   var setForm = el('div', 'setform');
   var setMsg = el('span', 'setmsg', '');
   var saveBtn = el('button', 'send', 'Save & apply');

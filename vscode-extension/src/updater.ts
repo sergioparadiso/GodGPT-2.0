@@ -183,14 +183,85 @@ async function downloadAndInstall(rel: Release, token?: string): Promise<boolean
   );
 }
 
+/** What the last check found, for the webview's update button and the status
+ *  bar. 'installed' = a newer version is installed and waits for a reload. */
+export interface UpdateStatus {
+  state: 'checking' | 'current' | 'available' | 'installed' | 'error' | 'none';
+  current: string;
+  latest?: string;
+  message: string;
+}
+
+let lastStatus: UpdateStatus | undefined;
+const listeners: Array<(s: UpdateStatus) => void> = [];
+let statusItem: vscode.StatusBarItem | undefined;
+
+/** Subscribe to status changes; the callback gets the last known status at once. */
+export function onUpdateStatus(cb: (s: UpdateStatus) => void): vscode.Disposable {
+  listeners.push(cb);
+  if (lastStatus) {
+    cb(lastStatus);
+  }
+  return { dispose: () => { const i = listeners.indexOf(cb); if (i >= 0) { listeners.splice(i, 1); } } };
+}
+
+export function lastUpdateStatus(): UpdateStatus | undefined {
+  return lastStatus;
+}
+
+function report(s: UpdateStatus): void {
+  lastStatus = s;
+  // A newer version waiting (or installed, waiting for a reload) stays visible
+  // in the status bar: the notification alone is easy to miss.
+  if (s.state === 'available' || s.state === 'installed') {
+    if (!statusItem) {
+      statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+    }
+    if (s.state === 'available') {
+      statusItem.text = `$(cloud-download) GodGPT2 ${s.latest}`;
+      statusItem.tooltip = `GodGPT2 ${s.latest} is available (you have ${s.current}). Click to update.`;
+      statusItem.command = 'godgpt2.installUpdate';
+    } else {
+      statusItem.text = `$(refresh) GodGPT2 ${s.latest}: reload`;
+      statusItem.tooltip = `GodGPT2 ${s.latest} is installed. Click to reload the window and start using it.`;
+      statusItem.command = 'workbench.action.reloadWindow';
+    }
+    statusItem.show();
+  } else if (statusItem && s.state !== 'checking') {
+    statusItem.hide();
+  }
+  for (const cb of listeners.slice()) {
+    try {
+      cb(s);
+    } catch {
+      /* a closed webview: ignore */
+    }
+  }
+}
+
 /**
- * Check GitHub for a newer release. `manual` = run from the command palette:
- * may prompt a GitHub sign-in, ignores the throttle and "skip this version",
- * and reports "up to date" / errors. Background checks stay silent unless an
- * update is actually available.
+ * Check GitHub for a newer release. `manual` = run from the command palette,
+ * the sidebar button, the status bar or the chat's Settings tab: may prompt a
+ * GitHub sign-in, ignores the throttle and "skip this version", and reports
+ * "up to date" / errors. Background checks stay silent unless an update is
+ * actually available. `install` = the user already chose to update (the
+ * webview's "Update to x" button, the status bar): skip the prompt.
  */
-export async function checkForUpdates(ctx: vscode.ExtensionContext, manual: boolean): Promise<void> {
+export async function checkForUpdates(ctx: vscode.ExtensionContext, manual: boolean,
+                                      install = false): Promise<void> {
   const cfg = vscode.workspace.getConfiguration('godgpt2');
+  const current = String(ctx.extension.packageJSON.version || '0.0.0');
+  if (lastStatus && lastStatus.state === 'installed') {
+    // already updated: only a reload is left to do
+    if (manual) {
+      const r = await vscode.window.showInformationMessage(
+        `GodGPT2 ${lastStatus.latest} is installed. Reload the window to start using it.`, 'Reload Window');
+      if (r === 'Reload Window') {
+        await vscode.commands.executeCommand('workbench.action.reloadWindow');
+      }
+    }
+    return;
+  }
   if (!manual) {
     if (!cfg.get<boolean>('checkForUpdates', true)) {
       return;
@@ -205,30 +276,34 @@ export async function checkForUpdates(ctx: vscode.ExtensionContext, manual: bool
       return;
     }
   }
-  const current = String(ctx.extension.packageJSON.version || '0.0.0');
+  report({ state: 'checking', current, message: 'checking GitHub…' });
   let rel: Release | undefined;
   let token: string | undefined;
   try {
     ({ rel, token } = await latestRelease(manual));
     await ctx.globalState.update(LAST_CHECK_KEY, Date.now());
   } catch (e: any) {
+    const msg = String(e?.message ?? e);
+    report({ state: 'error', current, message: `update check failed: ${msg}` });
     if (manual) {
-      vscode.window.showErrorMessage(`GodGPT2: update check failed — ${e?.message ?? e}`);
+      vscode.window.showErrorMessage(`GodGPT2: update check failed — ${msg}`);
     }
     return;
   }
   if (!rel || compareVersions(rel.version, current) <= 0) {
+    const msg = rel ? `${current} is up to date` : `no release with a .vsix on ${updateRepo()}`;
+    report({ state: rel ? 'current' : 'none', current, latest: rel?.version, message: msg });
     if (manual) {
-      vscode.window.showInformationMessage(
-        rel ? `GodGPT2 ${current} is up to date.`
-            : `GodGPT2 ${current}: no release with a .vsix found on ${updateRepo()}.`);
+      vscode.window.showInformationMessage(`GodGPT2 ${current}: ${rel ? 'up to date.' : msg + '.'}`);
     }
     return;
   }
+  report({ state: 'available', current, latest: rel.version,
+           message: `${rel.version} is available (you have ${current})` });
   if (!manual && ctx.globalState.get<string>(SKIPPED_KEY) === rel.version) {
-    return;
+    return;   // skipped: no popup, but the status bar still shows it
   }
-  const pick = await vscode.window.showInformationMessage(
+  const pick = install ? 'Update now' : await vscode.window.showInformationMessage(
     `GodGPT2 ${rel.version} is available (you have ${current}).`,
     'Update now', 'Release notes', 'Skip this version'
   );
@@ -246,9 +321,13 @@ export async function checkForUpdates(ctx: vscode.ExtensionContext, manual: bool
   try {
     await downloadAndInstall(rel, token);
   } catch (e: any) {
-    vscode.window.showErrorMessage(`GodGPT2: update failed — ${e?.message ?? e}`);
+    const msg = String(e?.message ?? e);
+    report({ state: 'error', current, latest: rel.version, message: `update failed: ${msg}` });
+    vscode.window.showErrorMessage(`GodGPT2: update failed — ${msg}`);
     return;
   }
+  report({ state: 'installed', current, latest: rel.version,
+           message: `${rel.version} installed: reload the window to use it` });
   const again = await vscode.window.showInformationMessage(
     `GodGPT2 ${rel.version} installed. Reload the window to start using it.`, 'Reload Window');
   if (again === 'Reload Window') {

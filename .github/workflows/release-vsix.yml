@@ -24,6 +24,8 @@ jobs:
         working-directory: vscode-extension
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # all tags: the notes cover every version since the previous one
 
       - uses: actions/setup-node@v4
         with:
@@ -50,10 +52,26 @@ jobs:
           npx --yes @vscode/vsce package --skip-license --allow-missing-repository \
             -o "godgpt2-${{ steps.ver.outputs.version }}.vsix"
 
+      - name: Release notes from CHANGELOG.md
+        id: notes
+        run: |
+          VERSION=${{ steps.ver.outputs.version }}
+          # previous release tag (skipped versions are included in the notes)
+          PREV=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "v$VERSION^" 2>/dev/null || true)
+          node scripts/release-notes.js "$VERSION" "${PREV#v}" > "$RUNNER_TEMP/notes.md"
+          # title: the commit summary after "x.y.z: ", like the hand-made releases
+          SUBJECT=$(git log -1 --format=%s "v$VERSION" 2>/dev/null || git log -1 --format=%s)
+          SUMMARY=$(printf '%s' "$SUBJECT" | sed -E 's/^v?[0-9]+\.[0-9]+\.[0-9]+:[[:space:]]*//')
+          if [ -n "$SUMMARY" ] && [ "$SUMMARY" != "$SUBJECT" ]; then
+            echo "name=GodGPT2 $VERSION: $SUMMARY" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=GodGPT2 $VERSION" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.version }}
-          name: GodGPT2 ${{ steps.ver.outputs.version }}
-          generate_release_notes: true
+          name: ${{ steps.notes.outputs.name }}
+          body_path: ${{ runner.temp }}/notes.md
           files: vscode-extension/godgpt2-${{ steps.ver.outputs.version }}.vsix

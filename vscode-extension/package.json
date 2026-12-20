@@ -2,7 +2,7 @@
   "name": "godgpt2",
   "displayName": "GodGPT2",
   "description": "Chat with the GodGPT2 local coding agent (Ollama / vLLM / any OpenAI-compatible server) inside VS Code",
-  "version": "1.0.63",
+  "version": "1.0.64",
   "publisher": "godgpt2",
   "license": "MIT",
   "repository": {
@@ -21,6 +21,7 @@
     "onCommand:godgpt2.open",
     "onCommand:godgpt2.openChatWindow",
     "onCommand:godgpt2.checkForUpdates",
+    "onCommand:godgpt2.installUpdate",
     "onCommand:godgpt2.openBrowser",
     "onView:godgpt2.chatView"
   ],
@@ -44,7 +45,12 @@
       },
       {
         "command": "godgpt2.checkForUpdates",
-        "title": "GodGPT2: Check for Updates"
+        "title": "GodGPT2: Check for Updates",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "godgpt2.installUpdate",
+        "title": "GodGPT2: Install Update"
       },
       {
         "command": "godgpt2.openBrowser",
@@ -66,6 +72,15 @@
           "type": "webview",
           "id": "godgpt2.chatView",
           "name": "Chat"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "godgpt2.checkForUpdates",
+          "when": "view == godgpt2.chatView",
+          "group": "navigation"
         }
       ]
     },
