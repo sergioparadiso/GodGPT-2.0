@@ -2416,6 +2416,7 @@ def spawn_folder_server(root: str, port: int):
     pkg_parent = str(Path(__file__).resolve().parent.parent)
     env = dict(os.environ)
     env.pop("GODGPT_SUPERVISED", None)   # nobody respawns it on a restart exit code
+    env[PHONE_PARENT_ENV] = str(os.getpid())   # it stops itself once idle (start_idle_exit)
     env["PYTHONPATH"] = pkg_parent + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     log_dir = Path.home() / ".godgpt"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -2430,6 +2431,84 @@ def spawn_folder_server(root: str, port: int):
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     finally:
         log.close()   # the child holds its own handle
+
+
+# A folder server the phone hub started has no window of its own: nobody
+# stops it when the phone moves on or the hub's server goes away, so it
+# stops itself once idle (no request, no open stream, no running turn).
+PHONE_PARENT_ENV = "GODGPT_PHONE_PARENT"   # pid of the server that spawned it
+IDLE_EXIT_S = 30 * 60          # idle this long: nobody uses it any more
+ORPHAN_IDLE_EXIT_S = 2 * 60    # ... much sooner once the spawning server is gone
+
+
+def pid_alive(pid) -> bool:
+    """Whether process `pid` still runs (unknown = True). Never os.kill(pid, 0)
+    on Windows: there it TERMINATES the process."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.OpenProcess.restype = wintypes.HANDLE
+            k.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            k.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+            k.CloseHandle.argtypes = (wintypes.HANDLE,)
+            h = k.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return ctypes.get_last_error() == 5   # access denied: it exists
+            try:
+                code = wintypes.DWORD()
+                if not k.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return True
+                return code.value == 259   # STILL_ACTIVE
+            finally:
+                k.CloseHandle(h)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True   # EPERM: it exists, it is just not ours
+    return True
+
+
+def idle_exit_due(idle_s: float, busy: bool, clients: int, parent_alive: bool,
+                  limit: float = IDLE_EXIT_S, orphan_limit: float = ORPHAN_IDLE_EXIT_S) -> bool:
+    """True when a phone-spawned folder server should stop itself: nothing
+    runs, no page streams from it, and no request came for `limit` seconds
+    (`orphan_limit` once the server that spawned it is gone)."""
+    if busy or clients > 0:
+        return False
+    return idle_s >= (limit if parent_alive else orphan_limit)
+
+
+def start_idle_exit(activity, on_exit, parent_pid, poll: float = 15.0,
+                    limit: float = IDLE_EXIT_S, orphan_limit: float = ORPHAN_IDLE_EXIT_S):
+    """Daemon thread: every `poll` s ask activity() -> (idle_s, busy, clients)
+    and call on_exit(reason) once idle_exit_due() says so. Returns the thread."""
+    def loop():
+        while True:
+            time.sleep(poll)
+            try:
+                idle_s, busy, clients = activity()
+                alive = pid_alive(parent_pid)
+                if idle_exit_due(idle_s, busy, clients, alive, limit, orphan_limit):
+                    on_exit(f"idle {int(idle_s)}s" + ("" if alive else ", spawning server gone"))
+                    return
+            except Exception:
+                pass
+
+    t = threading.Thread(target=loop, daemon=True, name="godgpt-idle-exit")
+    t.start()
+    return t
 
 
 def tailscale_exe() -> str:

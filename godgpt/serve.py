@@ -1229,6 +1229,7 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
     note_recent_folder(ctx.root)
     chats: dict = {}
     chats_lock = threading.Lock()   # guards the registry; held only for dict work
+    last_hit = {"t": time.time()}   # last request: a phone-spawned server stops once idle
     # serve_cmds' /mcp restart has no closure over these; hand it a reference
     ctx.chats_ref = chats
     ctx.chats_lock = chats_lock
@@ -2202,6 +2203,7 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
             """Remote-access gate, run before ANY route: a client on this machine
             passes as before; anything else needs the remote token. Answers 401
             itself and returns False when the request must stop here."""
+            last_hit["t"] = time.time()
             if ((is_loopback(self.client_address[0]) and not proxied(self.headers))
                     or self._remote_authed()):
                 return True
@@ -3757,6 +3759,30 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
         threading.Thread(target=_code_watcher, args=(ctx, request_restart),
                          daemon=True).start()
         ui.info("auto-restart is ON: edits under godgpt/*.py restart the server when idle")
+    # A folder server the phone hub started (no window owns it): stop once
+    # nobody uses it, sooner when the hub's server is gone (serve_cmds).
+    _ppid = os.environ.get("GODGPT_PHONE_PARENT", "")
+    if _ppid.isdigit():
+        from .serve_cmds import start_idle_exit
+
+        def _idle_activity():
+            with chats_lock:
+                uis = [ui] + [c["ui"] for c in chats.values() if c.get("ui") is not None]
+            busy = any(getattr(u, "busy", False) or getattr(u, "unattended_active", False)
+                       for u in uis)
+            clients = sum(len(getattr(u, "_clients", ()) or ()) for u in set(uis))
+            return time.time() - last_hit["t"], busy, clients
+
+        def _idle_exit(why):
+            print(f"phone folder server: stopping ({why})", flush=True)
+            try:
+                from . import mcp as _mcp
+                _mcp.shutdown_all()
+            except Exception:
+                pass
+            os._exit(0)
+
+        start_idle_exit(_idle_activity, _idle_exit, int(_ppid))
     try:
         # A restart that paused an unattended run: pick it up on the new code.
         resumed: set = set()

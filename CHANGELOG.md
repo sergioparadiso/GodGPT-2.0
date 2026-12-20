@@ -3,6 +3,23 @@
 Notable changes per release. Earlier releases are described in the GitHub
 release notes and the git history.
 
+## 1.0.65 (2026-12-20)
+
+### Fixed
+
+- **The plan strip stays put while the agent works.** It folded at every run
+  boundary, re-opened when the next queued message started, and vanished for a
+  moment on every Send, jumping the whole chat each time. It now folds only once
+  the chat has been idle for a moment, re-opens only when the agent posts a
+  changed plan, and stays pinned when you send.
+- **Phone: folders that are not open no longer look open.** The drawer splits
+  **Open folders** (this server's folder and folders a GodGPT server runs in
+  now) from **Recent folders** (history, marked "not open").
+- **Folder servers the phone started stop themselves.** A server the phone hub
+  started for a folder ran forever after the phone moved on; it now stops after
+  30 minutes with no request, open page or running turn, and after 2 minutes
+  once the server that started it is gone.
+
 ## 1.0.64 (2026-12-20)
 
 ### Added
@@ -44,6 +61,12 @@ release notes and the git history.
   while the call is still running too; hovering shows them as a tooltip.
   Replayed rows fetch the uncut arguments from `GET /api/toolcall`.
 
+### Changed
+
+- **The extension updater reads the public mirror by default**
+  (`godgpt2.updateRepo` = `sergioparadiso/GodGPT-2.0`), so no GitHub sign-in is
+  needed.
+
 ## 1.0.61 (2026-12-20)
 
 ### Added
@@ -52,8 +75,8 @@ release notes and the git history.
   after activation (at most every 6 hours) it checks the latest release and,
   when it is newer, offers to download the attached `.vsix`, install it and
   reload the window. **GodGPT2: Check for Updates** runs the check on demand.
-  No sign-in is needed for this public repo; a private `godgpt2.updateRepo` is
-  read with the GitHub account signed in to VS Code. New settings
+  The private repo is read with the GitHub account signed in to VS Code
+  (`repo` scope); background checks never prompt for sign-in. New settings
   `godgpt2.checkForUpdates` and `godgpt2.updateRepo`.
 - **Release workflow.** Pushing a `v*` tag that matches `package.json` builds the
   vsix (with the bundled `godgpt` package) in GitHub Actions and attaches it to

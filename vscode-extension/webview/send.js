@@ -47,9 +47,8 @@
   function dispatch(body) {
     setQueued(body, false);
     state.sentAt = Date.now();
-    // a fresh run starts with a fresh checklist; the agent re-emits its plan
-    state.plan = [];
-    renderPlan();
+    // the pinned plan stays put until the agent posts a new one: clearing it
+    // here hid the strip and re-showed it a moment later, jumping the chat
     setBusy(true);
     body.session = state.chat;
     var sentChat = state.chat;   // responses must not corrupt a DIFFERENT
@@ -284,9 +283,7 @@
         state.steering = false;
         // the run had already ended: it simply started
         state.sentAt = Date.now();
-        state.plan = [];
-        renderPlan();
-        setBusy(true);
+        setBusy(true);   // the plan stays pinned (see dispatch)
       }
     }).catch(function () {
       state.steering = false;

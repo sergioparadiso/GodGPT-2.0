@@ -4076,6 +4076,67 @@ def phone_folder_choices():
 
 
 @check
+def phone_folder_server_idle_exit():
+    """A folder server the phone hub started stops itself once idle: never
+    while a turn runs or a page streams from it, after IDLE_EXIT_S idle,
+    after ORPHAN_IDLE_EXIT_S once the spawning server is gone; the spawner
+    hands it its pid in GODGPT_PHONE_PARENT. pid_alive never kills."""
+    import subprocess
+    import threading
+    from pathlib import Path
+    from . import serve_cmds as sc
+    due = sc.idle_exit_due
+    assert sc.ORPHAN_IDLE_EXIT_S < sc.IDLE_EXIT_S
+    assert not due(10 ** 6, True, 0, False)       # a turn runs
+    assert not due(10 ** 6, False, 1, False)      # a page streams from it
+    assert not due(sc.IDLE_EXIT_S - 1, False, 0, True)
+    assert due(sc.IDLE_EXIT_S, False, 0, True)
+    assert not due(sc.ORPHAN_IDLE_EXIT_S - 1, False, 0, False)
+    assert due(sc.ORPHAN_IDLE_EXIT_S, False, 0, False)
+    # pid_alive: this process yes (and still alive after the probe: on Windows
+    # os.kill(pid, 0) would have terminated it), a finished child no, junk no
+    assert sc.pid_alive(os.getpid()) and sc.pid_alive(os.getpid())
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait(30)
+    assert not sc.pid_alive(p.pid)
+    assert not sc.pid_alive(0) and not sc.pid_alive("x")
+    # the watchdog: a running turn, then an open stream keep it up; once both
+    # end, the dead parent (the finished child above) trips the short limit
+    state = {"busy": True, "clients": 0}
+    fired = []
+    done = threading.Event()
+
+    def _fire(why):
+        fired.append(why)
+        done.set()
+
+    sc.start_idle_exit(lambda: (999.0, state["busy"], state["clients"]), _fire,
+                       p.pid, poll=0.05, limit=10 ** 6, orphan_limit=5)
+    time.sleep(0.3)
+    assert not fired, fired
+    state.update(busy=False, clients=1)
+    time.sleep(0.3)
+    assert not fired, fired
+    state["clients"] = 0
+    assert done.wait(5) and "spawning server gone" in fired[0], fired
+    # the spawner marks the child with its own pid (Popen stubbed, and the
+    # log redirected so the real ~/.godgpt/phone-servers.log is untouched)
+    seen = {}
+    real_popen, real_home = subprocess.Popen, Path.__dict__["home"]
+    with tempfile.TemporaryDirectory() as td:
+        subprocess.Popen = lambda args, **kw: seen.update(kw, args=args) or "proc"
+        Path.home = classmethod(lambda cls: Path(td))
+        try:
+            assert sc.spawn_folder_server(td, 8799) == "proc"
+        finally:
+            subprocess.Popen = real_popen
+            Path.home = real_home
+    assert seen["env"][sc.PHONE_PARENT_ENV] == str(os.getpid()), seen
+    assert "GODGPT_SUPERVISED" not in seen["env"]
+    assert "--root" in seen["args"] and "8799" in seen["args"]
+
+
+@check
 def phone_folder_switch_live():
     """POST /api/folder: a folder with a running GodGPT server is ATTACHED
     (/api/* forwarded, one live chat shared with the editor); its own folder

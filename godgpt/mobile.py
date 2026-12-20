@@ -2618,24 +2618,34 @@ $('#menu').onclick = function () {
   item(p, '⚙  Settings', 'model, server, safety · for this folder', 'act', function () {
     drawer(false); openSettings();
   });
-  var fhead = head(p, 'Folders');   // header first, so its rows sit under it
+  var fhead = head(p, 'Open folders');   // header first, so its rows sit under it
   var flist = el('div'); p.appendChild(flist);
+  // folders GodGPT ran in before (or the config list): history, NOT open
+  // windows — their own section, so they are never mistaken for open ones
+  var rlist = el('div'); p.appendChild(rlist);
   var fsk = skel(flist, 3);   // shimmer until the folders answer
   settled(api('GET', '/api/folders'), 700, t0).then(function (j) {
     fhead(); fsk.remove();
     if (j._status >= 400 || j.ok === false) { flist.appendChild(el('div', 'info', 'could not load folders' + (j.error ? ': ' + j.error : ''))); return; }
     var rows = j.folders || [];
-    if (!rows.length) { flist.appendChild(el('div', 'info', 'none yet')); return; }
-    rows.forEach(function (f, i) {
+    var isOpen = function (f) { return f.source === 'home' || f.source === 'running'; };
+    var open = rows.filter(isOpen), past = rows.filter(function (f) { return !isOpen(f); });
+    var paint = function (list, f, i) {
       var note = f.source === 'home' ? 'hosts the phone page' + (f.current ? '' : ' · tap to come back')
         : f.source === 'running' ? 'open now · live, shared with VS Code'
-        : (f.source === 'config' ? 'from your folders list' : 'used before') + ' · tap to start GodGPT there';
-      var b = item(flist, (f.current ? '● ' : '') + f.name, note + ' · ' + f.path, f.current ? 'on' : '', function () {
+        : (f.source === 'config' ? 'from your folders list' : 'used before') + ' · not open · tap to start GodGPT there';
+      var b = item(list, (f.current ? '● ' : '') + f.name, note + ' · ' + f.path, f.current ? 'on' : '', function () {
         if (f.current) { drawer(false); return; }
         switchFolder(f);
       });
       b.style.animationDelay = Math.min(i, 8) * 0.05 + 's';   // cascade in, not a block pop
-    });
+    };
+    if (!open.length) { flist.appendChild(el('div', 'info', 'none open')); }
+    open.forEach(function (f, i) { paint(flist, f, i); });
+    if (past.length) {
+      rlist.appendChild(el('h3', '', 'Recent folders'));
+      past.forEach(function (f, i) { paint(rlist, f, open.length + i); });
+    }
   }).catch(function () { fhead(); fsk.remove(); flist.appendChild(el('div', 'info', 'could not load folders')); });
   if (chatRows.length > 1) {
     p.appendChild(el('h3', '', 'Open chats'));
