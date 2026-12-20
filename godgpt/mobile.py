@@ -188,6 +188,10 @@ border:1px solid var(--line);border-radius:var(--r);background:var(--card)}
 .tool .tm,.tool .tps{flex:none;font-variant-numeric:tabular-nums;font-size:11.5px;opacity:.85}
 .tool.ok .st{color:var(--ok)}.tool.fail .st{color:var(--bad)}.tool.fail .nm{color:var(--bad)}
 .tool .tail{padding:0 10px 7px 2.5em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11.5px}
+.tool.draft{padding:7px 10px}.tool.draft .dh{display:flex;gap:7px;align-items:center}
+.tool.draft .st{animation:p .9s ease-in-out infinite alternate}
+.tool.draft .dt{margin:5px 0 0;max-height:6.2em;overflow:hidden;white-space:pre-wrap;word-break:break-all;font-size:11.5px;opacity:.85}
+.tool.draft .dt:empty{display:none}
 .tool .tail:empty,.tool[open] .tail,.tool:not(.run) .tail{display:none}
 .tool .bd{border-top:1px solid var(--line);padding:4px 10px 8px}
 .tool .bd small{display:block;font:11px ui-sans-serif,system-ui,sans-serif;text-transform:uppercase;
@@ -273,6 +277,25 @@ font-size:13px;display:none}
 .wsr.ok .i{color:var(--ok)}
 .wsr.fail .i{color:var(--bad)}
 .wsr.sub .n::before{content:"\21B3\00a0";color:var(--muted);font-weight:400}
+#jobs{max-width:48rem;margin:0 auto 6px;background:var(--card);border:1px solid var(--line);border-radius:14px;
+font-size:13px;display:none}
+#jobs summary{list-style:none;padding:7px 14px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#jobs summary::-webkit-details-marker{display:none}
+#jobs summary b{font-weight:600}
+#jobs .jl{max-height:50vh;overflow:auto;padding:0 8px 8px}
+.jr{display:flex;gap:8px;align-items:center;padding:6px 4px 2px;flex-wrap:wrap}
+.jr .i{flex:none;width:1.1em;text-align:center}.jr .n{flex:none;font-weight:600}
+.jr .d{flex:1;min-width:8em;color:var(--muted);overflow-wrap:anywhere}
+.jr .t{flex:none;color:var(--muted);font-variant-numeric:tabular-nums}
+.jr.running .i{color:var(--ok)}.jr.error .i{color:var(--bad)}
+.jo{margin:2px 0 6px;padding:6px 8px;max-height:30vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;
+font:11.5px/1.45 ui-monospace,"Cascadia Code",Consolas,monospace;background:var(--line);border-radius:8px}
+.jo.full{max-height:60vh}
+.jb,.fullb,.bgb{flex:none;font:12px ui-sans-serif,system-ui,sans-serif;padding:3px 10px;border-radius:8px;
+border:1px solid var(--line);background:transparent;color:var(--fg);cursor:pointer}
+.jb.kill{color:var(--bad)}.jb:disabled,.fullb:disabled,.bgb:disabled{opacity:.5}
+.fullb{margin-top:6px}
+.tool .bgb{padding:1px 8px;font-size:11px}
 #plan{max-width:48rem;margin:0 auto 6px;background:var(--card);border:1px solid var(--line);border-radius:14px;
 font-size:13px;display:none}
 #plan summary{list-style:none;padding:7px 14px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -410,7 +433,7 @@ width:38px;height:38px}
 <button id="others" type="button"></button>
 <div id="log" aria-live="polite"><div id="col"></div></div>
 <button class="round" id="jump" aria-label="scroll to the end"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg></button>
-<div id="foot"><details id="wstrip"><summary></summary><div class="wsl"></div></details><details id="plan"><summary></summary><ol></ol></details><div id="composer">
+<div id="foot"><details id="jobs"><summary></summary><div class="jl"></div></details><details id="wstrip"><summary></summary><div class="wsl"></div></details><details id="plan"><summary></summary><ol></ol></details><div id="composer">
   <div id="chips"></div>
   <textarea id="in" rows="1" placeholder="Type a message…"></textarea>
   <div id="crow">
@@ -431,7 +454,7 @@ var $ = function (s) { return document.querySelector(s); };
 var log = $('#log'), col = $('#col'), inp = $('#in');
 var chat = localStorage.getItem('godgpt.chat') || 'main';
 var es = null, cur = null, curRaw = '', lastFinal = null, busy = false, root = '';
-var ownSent = [], toolEls = {}, cards = {}, media = [], gen = 0, stick = true;
+var ownSent = [], drafts = {}, toolEls = {}, cards = {}, media = [], gen = 0, stick = true;
 // swarm mode: per-chat persistent fan-out default; the server is the truth
 var swarmOn = false, swarmDirty = false;
 // photos still being read from disk, and a send tapped while they were
@@ -903,13 +926,156 @@ function toolDone(e, ok, result) {
   if (ok != null) { e.classList.add(ok ? 'ok' : 'fail'); }
   e._st.textContent = ok == null ? '\u00B7' : ok ? '\u2713' : '\u2717';
   if (now() - e._t0 > 40) { e._tm.textContent = fmtMs(now() - e._t0); }
-  if (result) { toolResult(e, result); }
+  if (result) { toolResult(e, result); } else { addFull(e); }
+  if (e._bgb) { e._bgb.remove(); e._bgb = null; }
   if (ok === false) { e.open = true; }
 }
 function toolResult(d, text) {
   d._bd.appendChild(el('small', '', 'result'));
   d._bd.appendChild(el('pre', '', String(text)));
+  addFull(d);
 }
+// the row holds a preview (400 chars live, 160 replayed): load the whole call,
+// every argument and the full result, from GET /api/toolcall
+// full arguments for reading: a string argument (a file body, a command) is
+// shown as the text it is, not as one JSON line full of \n escapes
+function argsText(a) {
+  if (!a || typeof a !== 'object' || Array.isArray(a)) {
+    try { return JSON.stringify(a, null, 2); } catch (e) { return String(a); }
+  }
+  return Object.keys(a).map(function (k) {
+    var v = a[k];
+    if (typeof v === 'string') { return v.indexOf('\n') >= 0 ? k + ':\n' + v.replace(/\n$/, '') + '\n' : k + ': ' + v; }
+    var s; try { s = JSON.stringify(v, null, 2); } catch (e) { s = String(v); }
+    return k + ': ' + s;
+  }).join('\n');
+}
+function addFull(d) {
+  if (!d || !d._cid || d._fullBtn) { return; }
+  var b = el('button', 'fullb', '\u2922 full text'); b.type = 'button';
+  d._fullBtn = b;
+  b.onclick = function (ev) {
+    ev.preventDefault(); ev.stopPropagation();
+    b.disabled = true; b.textContent = 'loading\u2026';
+    api('GET', q('/api/toolcall') + '&id=' + encodeURIComponent(d._cid) + (d._mi != null ? '&mi=' + encodeURIComponent(d._mi) : ''))
+      .then(function (j) {
+        if (!j || j.ok === false || j._status >= 300) { throw new Error((j && j.error) || 'not found'); }
+        var bd = d._bd;
+        Array.prototype.slice.call(bd.children, 2).forEach(function (n) { if (n !== d._out && n !== b) { n.remove(); } });
+        var aj = argsText(j.args);
+        bd.insertBefore(el('small', '', 'arguments'), b);
+        bd.insertBefore(el('pre', '', aj), b);
+        bd.insertBefore(el('small', '', 'result \u00B7 ' + fmtN(j.len || 0) + ' chars' + (j.done === false ? ' (still running)' : '')), b);
+        bd.insertBefore(el('pre', '', String(j.result || '')), b);
+        d.open = true; b.remove();
+      })
+      .catch(function (e) { b.disabled = false; b.textContent = '\u2922 full text'; info('full text: ' + e.message, 'err'); });
+  };
+  d._bd.appendChild(b);
+}
+// "Background it": a running foreground command or fan-out becomes a job (the
+// Jobs strip then shows its live output and can cancel it) — POST /api/tool/bg
+function bgButton(d, id) {
+  var b = el('button', 'bgb', '\u2913 background'); b.type = 'button';
+  b.title = 'keep it running as a background job, with its own live output and cancel';
+  b.onclick = function (ev) {
+    ev.preventDefault(); ev.stopPropagation();
+    b.disabled = true;
+    api('POST', '/api/tool/bg', { id: String(id), session: chat }).then(function (j) {
+      if (j.ok) { b.textContent = '\u2913 backgrounded'; } else { b.disabled = false; info('could not background: ' + (j.error || 'refused'), 'err'); }
+    }).catch(function () { b.disabled = false; });
+  };
+  d._bgb = b;
+  d.querySelector('summary').insertBefore(b, d._tm);
+}
+
+// ---------- background jobs (terminals the agent left running) ----------
+// 'job' / 'job_output' SSE + GET /api/jobs: one row per job with its live
+// output, the whole kept output on demand and cancel while it runs
+var jobs = {}, jobOut = {}, jobFull = {}, jobPre = {}, jobTimer = 0;
+var JOB_ICON = { running: '\u25B6', done: '\u2713', error: '\u2717', stopped: '\u25A0' };
+function jobAge(j) {
+  var s = Math.max(0, Math.round((j.ended || Date.now() / 1000) - (j.started || Date.now() / 1000)));
+  return j.status + ' \u00B7 ' + (s < 60 ? s + 's' : Math.floor(s / 60) + 'm' + ('0' + (s % 60)).slice(-2)) +
+    (j.status === 'error' && j.exit != null ? ' \u00B7 exit ' + j.exit : '');
+}
+function jobsReset() { jobs = {}; jobOut = {}; jobFull = {}; jobPre = {}; jobsRender(); }
+function jobsFetch() {
+  var asked = chat;
+  api('GET', q('/api/jobs')).then(function (r) {
+    if (asked !== chat) { return; }
+    (r.jobs || []).forEach(function (j) { jobs[j.id] = j; });
+    jobsRender();
+    // a page opened mid-job: seed the running terminals with what they printed
+    Object.keys(jobs).forEach(function (k) { if (jobs[k].status === 'running') { jobLoad(k, false); } });
+  }).catch(function () { });
+}
+function jobLoad(id, full) {
+  var asked = chat;
+  return api('GET', q('/api/jobs/output') + '&id=' + encodeURIComponent(id)).then(function (r) {
+    if (asked !== chat || !r.ok) { if (!r.ok && full) { info('job output: ' + (r.error || 'not found'), 'err'); } return; }
+    var t = String(r.text || '');
+    t = t.slice(t.indexOf('\n') + 1);   // drop read_job's header line
+    if (full) { jobFull[id] = true; }
+    jobOut[id] = full ? t : t.slice(-16000);
+    jobsRender();
+  });
+}
+function jobsRender() {
+  var box = $('#jobs'), list = box.querySelector('.jl'), now = Date.now() / 1000;
+  var all = Object.keys(jobs).map(function (k) { return jobs[k]; }).sort(function (a, b) { return a.id - b.id; });
+  var vis = all.filter(function (j) { return j.status === 'running' || !j.ended || now - j.ended < 900 || box.open; });
+  var run = vis.filter(function (j) { return j.status === 'running'; }).length;
+  if (jobTimer && !run) { clearInterval(jobTimer); jobTimer = 0; }
+  if (run && !jobTimer) { jobTimer = setInterval(function () {
+    Array.prototype.forEach.call(document.querySelectorAll('#jobs .jr'), function (r) { if (jobs[r._jid]) { r.querySelector('.t').textContent = jobAge(jobs[r._jid]); } });
+  }, 1000); }
+  if (!vis.length) { box.style.display = 'none'; return; }
+  box.style.display = 'block';
+  box.querySelector('summary').innerHTML = '\u29C9 <b>' + vis.length + ' background job' + (vis.length === 1 ? '' : 's') + '</b>' +
+    (run ? ' \u00B7 ' + run + ' running' : '');
+  list.innerHTML = ''; jobPre = {};
+  vis.forEach(function (j) {
+    var r = el('div', 'jr ' + j.status); r._jid = j.id;
+    r.appendChild(el('span', 'i', JOB_ICON[j.status] || '\u00B7'));
+    r.appendChild(el('span', 'n', '#' + j.id));
+    r.appendChild(el('span', 'd', (j.kind || '?') + ' ' + (j.label || '')));
+    r.appendChild(el('span', 't', jobAge(j)));
+    var fb = el('button', 'jb', jobFull[j.id] ? 'full \u2713' : 'full output'); fb.type = 'button';
+    fb.onclick = function () { fb.disabled = true; jobLoad(j.id, true); };
+    r.appendChild(fb);
+    if (j.status === 'running') {
+      var kb = el('button', 'jb kill', 'cancel'); kb.type = 'button';
+      kb.onclick = function () {
+        kb.disabled = true;
+        api('POST', '/api/jobs/kill', { id: j.id, session: chat }).then(function (x) {
+          if (!x.ok) { kb.disabled = false; info('cancel: ' + (x.error || 'refused'), 'err'); }
+        }).catch(function () { kb.disabled = false; });
+      };
+      r.appendChild(kb);
+    }
+    list.appendChild(r);
+    if (jobOut[j.id]) {
+      var pre = el('pre', 'jo' + (jobFull[j.id] ? ' full' : ''), jobOut[j.id]);
+      list.appendChild(pre); jobPre[j.id] = pre;
+      pre.scrollTop = pre.scrollHeight;
+    }
+  });
+}
+function jobOutput(d) {
+  var id = d.job;
+  if (id == null) { return; }
+  var t = (jobOut[id] || '') + (d.stream === 'stderr' ? String(d.text || '') : String(d.text || ''));
+  jobOut[id] = jobFull[id] ? t : t.slice(-16000);
+  var pre = jobPre[id];
+  if (pre && pre.isConnected) {
+    var end = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 30;
+    pre.textContent = jobOut[id];
+    if (end) { pre.scrollTop = pre.scrollHeight; }
+  } else { jobsRender(); }
+}
+$('#jobs').addEventListener('toggle', jobsRender);
+
 function toolOut(d, text) {
   if (!d._out) { d._bd.appendChild(el('small', '', 'output')); d._out = el('pre'); d._bd.appendChild(d._out); d._raw = ''; }
   d._raw = (d._raw + text).slice(-16000);
@@ -1353,6 +1519,8 @@ function wkEvent(ev, d) {
     w.dn.textContent = '\u270E ' + w.raw.replace(/\s+/g, ' ').slice(-160);
   } else if (ev === 'reasoning') {
     if (w.dn.textContent.indexOf('thinking') !== 0) { w.dn.textContent = 'thinking\u2026'; }
+  } else if (ev === 'tool_draft') {
+    w.dn.textContent = '\u270D writing ' + String(d.name || 'a tool call') + '\u2026 ' + fmtN(d.chars) + ' chars';
   } else if (ev === 'speed') {
     if (d.gen_tps) { w.tps = d.gen_tps; }
   } else if (ev === 'agent_final') {
@@ -1450,11 +1618,37 @@ function paint() {
 }
 function schedule() { if (!dirty) { dirty = true; requestAnimationFrame(paint); } }
 function newCall() { call = { t0: now(), tf: 0, n: 0 }; }
-function showWait() {
-  if (!busy || cur || think || runTools > 0 || waitEl || col.querySelector('.wk.run')) { return; }
+// force: a prompt_progress frame — the model IS reading a prompt, so show it
+// even after tools ran (otherwise every step but the first had no % at all)
+function showWait(force) {
+  if (!busy || cur || think || (runTools > 0 && !force) || waitEl || col.querySelector('.wk.run')) { return; }
   if (!call) { newCall(); }
   waitEl = push(el('div', 'typing'));
   waitEl.innerHTML = '<i><b></b><b></b><b></b></i><span class="wt">processing prompt</span><s class="pb"><u></u></s>';
+}
+// a native tool call whose arguments are still streaming (SSE tool_draft): one
+// row per call index with the tool, its size so far and the last lines typed;
+// tool_start replaces it. Before this a big edit_file looked like a hang.
+function draftTail(s) {
+  var t = String(s || '').replace(/\\n/g, '\n').replace(/\\t/g, '  ').replace(/\\"/g, '"');
+  return t.split('\n').slice(-4).join('\n');
+}
+function toolDraft(d) {
+  var k = String(d.index || 0), r = drafts[k];
+  if (!r || !r.isConnected) {
+    closeCur(); dropWait(); thinkEnd();
+    r = drafts[k] = push(el('div', 'tool draft'));
+    r.innerHTML = '<div class="dh"><span class="st">\u270D</span><span class="dl"></span></div><pre class="dt"></pre>';
+  }
+  r.querySelector('.dl').textContent = 'writing ' + String(d.name || 'a tool call') + '\u2026 ' + fmtN(d.chars) + ' chars';
+  r.querySelector('.dt').textContent = draftTail(d.tail);
+  if (!busy) { setBusy(true); }
+  sub('writing ' + String(d.name || 'a tool call'));
+  if (stick) { toEnd(); }
+}
+function dropDrafts() {
+  Object.keys(drafts).forEach(function (k) { if (drafts[k].isConnected) { drafts[k].remove(); } });
+  drafts = {};
 }
 function dropWait() { if (waitEl) { waitEl.remove(); waitEl = null; } }
 function dropLive() { if (liveEl) { liveEl.remove(); liveEl = null; } }
@@ -1548,7 +1742,7 @@ function setBusy(b) {
   if (busy && !ticker) { ticker = setInterval(tick, 250); }
   if (!busy) {
     if (ticker) { clearInterval(ticker); ticker = null; }
-    dropWait(); dropLive(); thinkEnd(); call = null; runTools = 0; phase = '';
+    dropWait(); dropLive(); thinkEnd(); dropDrafts(); call = null; runTools = 0; phase = '';
     Array.prototype.forEach.call(col.querySelectorAll(':scope > details.tool.run'), function (t) { toolDone(t, null); });
   }
   if (busy && !was) { showWait(); }
@@ -1627,6 +1821,30 @@ function refreshState() {
     showOthers(chatRows);
   }).catch(function () { $('#dot').className = 'off'; $('#sub').textContent = 'offline — retrying…'; });
 }
+// a message this page sent: {text, chat, el (its bubble), at}. The user_msg the
+// server echoes for it is skipped; a history reload (chat switch, resync) that
+// wiped the bubble before the server had the message puts it back.
+function ownAdd(text, bubble) { var o = { text: text, chat: chat, el: bubble, at: Date.now() }; ownSent.push(o); return o; }
+function ownDrop(o) { var i = ownSent.indexOf(o); if (i >= 0) { ownSent.splice(i, 1); } }
+function ownTake(text) {
+  for (var i = 0; i < ownSent.length; i++) {
+    if (ownSent[i].chat === chat && ownSent[i].text === text) { ownSent.splice(i, 1); return true; }
+  }
+  return false;
+}
+// after the column was rebuilt from /api/history: a message sent while the
+// history was in flight is not in it, and its echo (if already replayed) was
+// skipped — without this the user's message vanished, mostly on a chat switch
+function ownRestore(rows) {
+  var recent = rows.slice(-8).filter(function (r) { return r.role === 'user'; })
+    .map(function (r) { return String(r.text || '').trim(); });
+  ownSent = ownSent.filter(function (o) {
+    if (o.chat !== chat || Date.now() - o.at > 1800000) { return false; }
+    if (recent.indexOf(o.text) >= 0) { return false; }   // the history has it now
+    if (o.el && !o.el.isConnected) { push(o.el); }
+    return true;
+  });
+}
 function switchChat(id) { closeChatSheet(); chat = id; swarmDirty = false; localStorage.setItem('godgpt.chat', id); drawer(false); boot(); }
 
 function loadHistory() {
@@ -1636,7 +1854,8 @@ function loadHistory() {
     histSeq = lastId = String(j.seq || '');
     col.innerHTML = ''; cur = null; curRaw = ''; toolEls = {}; cards = {};
     waitEl = null; liveEl = null; think = null; runTools = 0; dirty = false;
-    workers = {}; wkById = {}; stripSoon();
+    workers = {}; wkById = {}; drafts = {}; stripSoon();
+    jobsReset(); jobsFetch();
     var rows = j.rows || [];
     // the server replays the last 240 rows (agent.history_view)
     if (rows.length >= 240) { col.appendChild(el('div', 'info', '(older messages not shown)')); }
@@ -1655,10 +1874,12 @@ function loadHistory() {
         // is busy that is the call in flight (a task waiting on its workers)
         var open = r.result === '(stopped here)';
         if (open && busy) { runTools++; }
-        addTool(r.name, r.args, open ? (busy ? null : false) : r.ok !== false, null, open ? '' : r.result);
+        var tr = addTool(r.name, r.args, open ? (busy ? null : false) : r.ok !== false, null, open ? '' : r.result);
+        if (r.id) { tr._cid = String(r.id); tr._mi = r.mi; if (!open) { addFull(tr); } }
       }
     });
     flushW(Infinity);
+    ownRestore(rows);
     // the main agent's step in flight (newer servers). The stream resumes
     // from seq, so later 'reasoning'/'delta' events continue these blocks:
     // thinkAdd() keeps appending to `think`, the delta handler to cur/curRaw
@@ -1670,7 +1891,7 @@ function loadHistory() {
       if (lr && lt) { thinkPast(lr); } else if (lr) { thinkAdd(lr); }
       if (lt) { cur = addMsg('assistant', ''); curRaw = lt; schedule(); }
     }
-    if (!rows.length && !wl.length && !cur && !think) { hello(); }
+    if (!rows.length && !wl.length && !cur && !think && !ownSent.length) { hello(); }
     if (wl.length) { wkPoll(); }
     if (busy) { call = null; showWait(); }
     stick = true; toEnd();
@@ -1789,8 +2010,8 @@ function connect(since) {
   on('resync', function () { resync(); });
   me.onerror = function () { dropped = true; $('#dot').className = 'off'; };
   on('user_msg', function (d) {
-    var t = String(d.text || '').trim(), i = ownSent.indexOf(t);
-    if (i >= 0) { ownSent.splice(i, 1); return; }
+    var t = String(d.text || '').trim();
+    if (ownTake(t)) { return; }
     var imgs = (d.images || []).filter(function (p) { return p && p.data_url; });
     if (!t && !imgs.length) { return; }
     closeCur(); addMsg('user', t, imgs);
@@ -1825,7 +2046,7 @@ function connect(since) {
     if (!call) { newCall(); }
     call.pp = d;
     if (!busy) { setBusy(true); }
-    showWait();
+    showWait(true);
     if (d.total) {
       var f = Math.min(1, Math.max(0, d.processed - d.cache) / Math.max(1, d.total - d.cache));
       sub('processing prompt ' + Math.round(f * 100) + '%');
@@ -1845,12 +2066,26 @@ function connect(since) {
   on('tool_start', function (d) {
     var ag = agentOf(d);
     if (ag) { wkEvent('tool_start', d); return; }
-    closeCur(); dropWait();
+    closeCur(); dropWait(); dropDrafts();
     runTools++;
     lastTool = addTool(d.name, d.args, null, d.id);
+    if (d.id != null && d.id !== '') { lastTool._cid = String(d.id); }
+    if ((d.name === 'run_command' || d.name === 'task') && d.id) { bgButton(lastTool, d.id); }
     if (pendingSpeed) { attachSpeed(lastTool, pendingSpeed); pendingSpeed = null; }
     if (!busy) { setBusy(true); }
     sub('running ' + d.name);
+  });
+  on('job', function (d) {
+    if (!d.job || d.job.id == null) { return; }
+    var prev = jobs[d.job.id];
+    jobs[d.job.id] = d.job;
+    if (!prev && d.job.status === 'running') { $('#jobs').open = true; }   // a new terminal: show it
+    jobsRender();
+  });
+  on('job_output', function (d) { jobOutput(d); });
+  on('tool_draft', function (d) {
+    if (wkEvent('tool_draft', d)) { return; }
+    toolDraft(d);
   });
   on('tool_end', function (d) {
     if (wkEvent('tool_end', d)) { return; }
@@ -1923,19 +2158,18 @@ function send() {
   // bubble + own-sent mark BEFORE the request: the server broadcasts user_msg
   // as the run starts, which can beat the POST's answer to this page
   var imgs = mediaImgs(sent);
-  var bubble = null;
+  var bubble = null, own = null;
   if (text || imgs.length) {
-    ownSent.push(text);
     closeCur();
     bubble = addMsg('user', text, imgs);
+    own = ownAdd(text, bubble);
   }
   media = []; chips();   // a photo added from here on belongs to the next message
   inp.value = ''; grow();
   stick = true; toEnd();
   function failed(msg) {
     media = sent.concat(media); chips();
-    var i = ownSent.indexOf(text);
-    if (i >= 0) { ownSent.splice(i, 1); }
+    if (own) { ownDrop(own); }
     if (bubble) { bubble.remove(); }
     if (!inp.value) { inp.value = text; grow(); }   // nothing typed is lost
     info(msg, 'err');
@@ -1966,14 +2200,14 @@ function steer() {
   body.swarm = swarmOn;    // per-chat persistent choice; the server stores it
   if (sent.length) { body.media = sent; }
   $('#send').disabled = true;
-  ownSent.push(text); closeCur();
+  closeCur();
   var bubble = addMsg('user', text, mediaImgs(sent));
+  var own = ownAdd(text, bubble);
   media = []; chips();
   inp.value = ''; grow();
   stick = true; toEnd();
   function failed(msg) {
-    var i = ownSent.indexOf(text);
-    if (i >= 0) { ownSent.splice(i, 1); }
+    ownDrop(own);
     if (bubble) { bubble.remove(); }
     media = sent.concat(media); chips();
     if (!inp.value) { inp.value = text; grow(); }

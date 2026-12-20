@@ -523,6 +523,8 @@
             emit(tb);
           }
           var tr = makeToolRow(String(r.name || '?'), r.args || {});
+          // GET /api/toolcall finds the uncut call from these (chat.js fullTextBtn)
+          if (r.id) { tr.__cid = String(r.id); tr.__mi = r.mi; }
           var res = String(r.result || '');
           // a pending call of the run still in progress: a RUNNING row,
           // registered as open so the live tool_end closes it normally

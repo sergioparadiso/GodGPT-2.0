@@ -275,6 +275,59 @@
     if (tel && tel.nextSibling) { r.insertBefore(b, tel.nextSibling); } else { r.appendChild(b); }
   }
 
+  // the main agent stopped talking/thinking and is calling a tool
+  function sealForTools() {
+    var a = state.assistant;
+    if (a && (a.got || pendingDelta || a.thinkChars)) { closeAssistant(); }
+  }
+
+  // ---------- tool calls being written (SSE 'tool_draft') ----------
+  // A native tool call streams its arguments before tool_start; an edit_file
+  // with a big body takes minutes and the log looked frozen. One row per call
+  // index shows the tool's name, size so far and the last lines typed; the
+  // real tool row replaces it at tool_start (dropDrafts).
+  var drafts = {};
+  function draftTail(s) {
+    // JSON-escaped argument text: unescape the common sequences so code reads as code
+    var t = String(s || '').replace(/\\n/g, '\n').replace(/\\t/g, '  ').replace(/\\"/g, '"');
+    return t.split('\n').slice(-4).join('\n');
+  }
+  function toolDraft(d, ag) {
+    d = d || {};
+    var label = 'writing ' + String(d.name || 'a tool call') + '\u2026 ' + fmtTok(d.chars || 0) + ' chars';
+    if (ag) {   // a worker: its group's activity line, never main's log
+      agActivity(ensureAgentGroup(ag), '\u270d ' + label);
+      return;
+    }
+    sealForTools();
+    var k = String(d.index || 0);
+    var r = drafts[k];
+    if (!r || !r.el.parentNode) {
+      closeReadGroup();
+      var row = el('div', 'toolrow running tooldraft');
+      row.appendChild(el('span', 'tmark', '\u270d'));
+      var lab = el('span', 'thuman', '');
+      row.appendChild(lab);
+      row.appendChild(el('span', 'telapsed', '0s'));
+      var pre = el('pre', 'tdraft', '');
+      row.appendChild(pre);
+      row._t0 = Date.now();
+      push(row);
+      startElapsed();
+      r = drafts[k] = { el: row, lab: lab, pre: pre };
+    }
+    r.lab.textContent = label;
+    r.pre.textContent = draftTail(d.tail);
+    scrollToBottom();
+  }
+  function dropDrafts() {
+    Object.keys(drafts).forEach(function (k) {
+      var n = drafts[k].el;
+      if (n.parentNode) { n.parentNode.removeChild(n); }
+    });
+    drafts = {};
+  }
+
   // ag = agentOf(payload) (core.js): null for the main agent / old servers.
   function toolStart(name, args, callId, ag) {
     // The model stopped talking and started acting: seal the streaming bubble so
@@ -282,9 +335,13 @@
     // opens a fresh bubble. (pendingDelta covers a delta still waiting on its
     // animation frame — closeAssistant flushes it into this bubble.)
     // A WORKER's call never seals main's bubble: it would cut main mid-sentence.
-    if (!ag && state.assistant && (state.assistant.got || pendingDelta)) { closeAssistant(); }
+    // A step that only THOUGHT is sealed too: left open, every later step's
+    // reasoning piled into this one block above all the tool rows.
+    if (!ag) { sealForTools(); dropDrafts(); }
     var isRead = !!READ_TOOLS[String(name)];
     var rowEl = makeToolRow(name, args);
+    // main's calls: the uncut args/result can be fetched later (fullTextBtn)
+    if (!ag && callId !== undefined && callId !== null && callId !== '') { rowEl.__cid = String(callId); }
     // a foreground run_command or task can be handed to the jobs registry mid-flight
     // (POST /api/tool/bg needs the tool-call id); the ticker offers it at 8s
     // main's calls only: /api/tool/bg cannot reach a worker's call, so a
@@ -372,8 +429,61 @@
     det.appendChild(el('summary', undefined, todo ? 'full list' :
       text.replace(/\s+/g, ' ').slice(0, 140) || (ok ? 'ok' : 'failed')));
     det.appendChild(el('pre', undefined, text));
+    if (rowEl.__cid) { det.appendChild(fullTextBtn(rowEl, det)); }
     rowEl.appendChild(det);
     if (name === 'task') { taskSummary(rowEl); }
+  }
+
+  // The row shows a preview (the live tool_end carries 400 chars, a replayed
+  // row 160, the args line 120): this button loads the whole call — every
+  // argument and the full result — from GET /api/toolcall into the expander.
+  // full arguments for reading: a string argument (a file body, a command) is
+  // shown as the text it is, not as one JSON line full of \n escapes
+  function argsText(a) {
+    if (!a || typeof a !== 'object' || Array.isArray(a)) {
+      try { return JSON.stringify(a, null, 2); } catch (e) { return String(a); }
+    }
+    return Object.keys(a).map(function (k) {
+      var v = a[k];
+      if (typeof v === 'string') { return v.indexOf('\n') >= 0 ? k + ':\n' + v.replace(/\n$/, '') + '\n' : k + ': ' + v; }
+      var s; try { s = JSON.stringify(v, null, 2); } catch (e) { s = String(v); }
+      return k + ': ' + s;
+    }).join('\n');
+  }
+  function fullTextBtn(rowEl, det) {
+    var b = el('button', 'tfullbtn', '\u2922 full text');
+    b.type = 'button';
+    b.title = 'load the complete arguments and result of this call';
+    b.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      if (b.disabled) { return; }
+      b.disabled = true;
+      b.textContent = 'loading\u2026';
+      var u = API + '/api/toolcall?session=' + encodeURIComponent(state.chat) +
+        '&id=' + encodeURIComponent(rowEl.__cid) +
+        (rowEl.__mi !== undefined && rowEl.__mi !== null ? '&mi=' + encodeURIComponent(rowEl.__mi) : '');
+      fetch(u).then(function (r) { return r.json(); }).then(function (j) {
+        if (!j || !j.ok) { throw new Error((j && j.error) || 'not found'); }
+        Array.prototype.forEach.call(det.querySelectorAll('pre'), function (p) { p.remove(); });
+        var a = argsText(j.args);
+        var args = el('div', 'tfullsec');
+        args.appendChild(el('div', 'tfulllab', 'arguments'));
+        args.appendChild(el('pre', 'tfull', a));
+        var res = el('div', 'tfullsec');
+        res.appendChild(el('div', 'tfulllab', 'result \u00b7 ' + fmtTok(j.len || 0) + ' chars' +
+          (j.done === false ? ' (still running)' : '')));
+        res.appendChild(el('pre', 'tfull', String(j.result || '')));
+        det.insertBefore(args, b);
+        det.insertBefore(res, b);
+        det.open = true;
+        b.remove();
+      }).catch(function (e) {
+        b.disabled = false;
+        b.textContent = '\u2922 full text';
+        toast('full text unavailable: ' + (e && e.message ? e.message : e), 'info');
+      });
+    });
+    return b;
   }
 
   function toolEnd(name, ok, result, extra, ag) {

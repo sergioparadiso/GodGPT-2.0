@@ -607,6 +607,17 @@ class ServeUI:
             self._broadcast("prompt_progress", {k: int(p.get(k) or 0) for k in
                                                 ("total", "cache", "processed", "time_ms")})
 
+    def tool_draft(self, d):
+        """A native tool call whose arguments are still streaming (llm.py
+        _tool_draft, throttled): SSE 'tool_draft' so the windows show "writing
+        edit_file…" with a live tail instead of nothing until tool_start."""
+        if isinstance(d, dict):
+            self._broadcast("tool_draft", {"index": int(d.get("index") or 0),
+                                           "id": str(d.get("id") or ""),
+                                           "name": str(d.get("name") or "?")[:80],
+                                           "chars": int(d.get("chars") or 0),
+                                           "tail": str(d.get("tail") or "")[-400:]})
+
     def batch_progress(self, payload) -> None:
         """Swarm fan-out progress (tools/task.py calls this on the chat's UI):
         broadcast one 'batch' frame and keep the latest per batch id so
@@ -743,7 +754,8 @@ class ServeUI:
                     self._run["fails"] += 1
         self._broadcast("tool_end", {"name": getattr(call, "name", "?"), "ok": bool(ok),
                                      "id": getattr(call, "id", None),   # same id as tool_start
-                                     "result": (result or "")[:400]})
+                                     "result": (result or "")[:400],
+                                     "len": len(result or "")})   # > 400: GET /api/toolcall has the rest
 
     def media(self, name: str, data_url: str):
         """An image a tool opened for the model (read_image): broadcast the
@@ -2470,6 +2482,51 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                 with c["ui"]._lock:
                     rows = list(c["ui"].board)
                 self._send(200, {"ok": True, "board": rows})
+            elif path == "/api/toolcall":
+                # the whole call behind a tool row: the live tool_end carries a
+                # 400-char preview and /api/history 160 chars — the UIs fetch
+                # the rest on demand (?id=<call id>&mi=<history message index>)
+                qs = parse_qs(urlsplit(self.path).query)
+                c = self._chat((qs.get("session") or [""])[0])
+                if c is None:
+                    self._send(404, {"ok": False, "error": "no such chat"})
+                    return
+                from .agent import tool_call_full, load_msgs
+                cid = (qs.get("id") or [""])[0]
+                mi = (qs.get("mi") or [None])[0]
+                ag = c["state"].get("agent")
+                got = None
+                if ag is not None:
+                    got = tool_call_full(getattr(ag, "msgs", None), cid, mi)
+                if got is None:
+                    try:
+                        got = tool_call_full(load_msgs(c["ctx"], restore=False), cid, mi)
+                    except Exception:
+                        got = None
+                if got is None:
+                    self._send(404, {"ok": False, "error": "call not in this chat's history "
+                                     "(a worker's calls live in its own transcript)"})
+                    return
+                self._send(200, dict(got, ok=True, id=cid))
+            elif path == "/api/jobs/output":
+                # a background job's whole kept output (jobs.py keeps ~64 KB):
+                # the strips show an 8k tail, this is the full terminal
+                qs = parse_qs(urlsplit(self.path).query)
+                c = self._chat((qs.get("session") or [""])[0])
+                if c is None:
+                    self._send(404, {"ok": False, "error": "no such chat"})
+                    return
+                from .jobs import read_job
+                try:
+                    jid = int((qs.get("id") or [""])[0])
+                except ValueError:
+                    self._send(400, {"ok": False, "error": "bad job id"})
+                    return
+                txt = read_job(c["ctx"], jid, max_chars=10_000_000)
+                if txt.startswith("ERROR:"):
+                    self._send(404, {"ok": False, "error": txt[6:].strip()})
+                    return
+                self._send(200, {"ok": True, "id": jid, "text": txt})
             elif path == "/api/jobs":
                 c = self._chat((parse_qs(urlsplit(self.path).query).get("session") or [""])[0])
                 if c is None:
@@ -3246,6 +3303,24 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                 self._send(200 if ok else 409,
                            {"ok": True} if ok else
                            {"ok": False, "error": "approval already closed"})
+            elif path == "/api/jobs/kill":
+                # cancel a running background job (a terminal the agent left
+                # running): its fn tears the process down and the registry
+                # broadcasts the terminal 'job' event
+                c = self._chat(body.get("session"))
+                if c is None:
+                    self._send(404, {"ok": False, "error": "no such chat"})
+                    return
+                from .jobs import kill_job
+                try:
+                    jid = int(body.get("id"))
+                except (TypeError, ValueError):
+                    self._send(400, {"ok": False, "error": "bad job id"})
+                    return
+                if kill_job(c["ctx"], jid):
+                    self._send(200, {"ok": True, "id": jid})
+                else:
+                    self._send(409, {"ok": False, "error": "job is not running"})
             elif path == "/api/tool/bg":
                 # "Background it": flag a FOREGROUND run_command or task already
                 # running. shell.py's wait loop sees the id on its next poll and

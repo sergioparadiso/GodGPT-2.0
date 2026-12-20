@@ -960,6 +960,36 @@ details.apdiff > summary { cursor: pointer; color: var(--vscode-descriptionForeg
 @media (prefers-reduced-motion: reduce) {
   .waitingdots .wdot { animation: none; opacity: .6; }
 }
+/* prompt processing (SSE prompt_progress): label + thin bar after the dots */
+.waitingdots .wpp {
+  margin-left: 6px;
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground, #9d9d9d);
+}
+.waitingdots .wppbar {
+  width: 80px; height: 3px; border-radius: 2px; overflow: hidden;
+  background: rgba(127, 127, 127, .25);
+}
+.waitingdots .wppfill {
+  display: block; height: 100%; width: 0;
+  background: var(--vscode-charts-blue, #3794ff);
+  transition: width .2s linear;
+}
+/* a tool call whose arguments are still streaming (chat.js toolDraft) */
+.toolrow.tooldraft .tmark { animation: wdotblink 1.2s ease-in-out infinite; }
+.toolrow.tooldraft .telapsed { margin-left: 8px; color: var(--vscode-descriptionForeground); }
+.toolrow.tooldraft pre.tdraft {
+  margin: 3px 0 0; padding: 4px 8px; max-height: 6.2em; overflow: hidden;
+  font: 11px/1.45 Consolas, Menlo, monospace; white-space: pre-wrap; word-break: break-all;
+  background: rgba(127, 127, 127, .08); border-radius: 3px;
+  color: var(--vscode-descriptionForeground);
+}
+.toolrow.tooldraft pre.tdraft:empty { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .toolrow.tooldraft .tmark { animation: none; }
+}
+/* a step that only thought before calling tools: just the thinking block */
+.msg.assistant.thinkonly { padding-top: 2px; padding-bottom: 2px; }
 
 /* live per-worker activity in the strip (thinking… / calling read_file) */
 .wsdoing {
@@ -3190,3 +3220,19 @@ body.vscode-high-contrast-light .bdnode.st-running {
 .bdnode.st-timeout { border-color: var(--vscode-inputValidation-warningForeground, #cca700); border-left-color: var(--vscode-inputValidation-warningForeground, #cca700); border-style: dashed; }
 .bdnode.st-timeout .bdnic { color: var(--vscode-inputValidation-warningForeground, #cca700); }
 .bdedge.st-timeout { stroke: var(--vscode-inputValidation-warningForeground, #cca700); opacity: 0.7; }
+
+/* "full text" on a finished tool row (chat.js fullTextBtn) and background-job
+   actions (strip.js jobButtons): the previews are cut, these load the rest */
+.tfullbtn, .jobbtn {
+  margin: 4px 6px 0 0; padding: 1px 8px; font-size: 11px; cursor: pointer;
+  background: transparent; color: var(--vscode-textLink-foreground, #3794ff);
+  border: 1px solid rgba(127, 127, 127, .35); border-radius: 3px;
+}
+.tfullbtn:hover, .jobbtn:hover { background: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, .31)); }
+.tfullbtn:disabled, .jobbtn:disabled { opacity: .5; cursor: default; }
+.jobbtn.jobkill { color: var(--vscode-errorForeground, #e06c75); }
+.jobbtns { margin-left: auto; display: inline-flex; flex: none; }
+.tfullsec { margin-top: 4px; }
+.tfulllab { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; color: var(--vscode-descriptionForeground); }
+.tres pre.tfull { max-height: 70vh; }
+pre.tlive.jobfull { max-height: 60vh; }

@@ -359,6 +359,7 @@ class FreeRouter(llm.Provider):
     """provider 'free': fail over across the free hosted presets."""
     style = "openai"
     supports_progress = False
+    supports_tool_draft = False   # chat() fans out to sub-providers; no draft plumbing
 
     def __init__(self, ep, cfg):
         super().__init__(ep, cfg)

@@ -1472,7 +1472,11 @@
     steerBtn.disabled = !ta.value.trim() && !state.pending.length;
     renderQueue();
     if (!b || !stopBtn.classList.contains('stopping')) { stopBtn.disabled = !b; }
-    if (!b) { stopUi(false); state.idleAt = Date.now(); }
+    if (!b) {
+      stopUi(false); state.idleAt = Date.now();
+      // a stopped/failed run never sends the tool_start that replaces a draft
+      if (typeof dropDrafts === 'function') { dropDrafts(); }
+    }
     stopBtn.hidden = !b;   // idle: no dead red button next to Send
     if (b) { busyStatus(); } else { setStatus(state.connected ? 'ready' : 'disconnected'); }
     // log-level '…' placeholder until the first token — covers runs started in
@@ -1858,7 +1862,8 @@
   // resume) streams into this chat while the view still says 'ready' and Stop
   // is dead: activity for THIS chat means a run is live; its done ends it.
   // 1.5 s grace after a local idle so straggler chunks do not re-arm it.
-  var ACTIVITY_EV = { delta: 1, reasoning: 1, tool_start: 1, tool_output: 1, approval_req: 1, ask_req: 1 };
+  var ACTIVITY_EV = { delta: 1, reasoning: 1, tool_start: 1, tool_output: 1, approval_req: 1, ask_req: 1,
+                      tool_draft: 1, prompt_progress: 1 };
   // an approval (ask=false) / ask (ask=true) card for this request id is
   // already on screen (log or a worker group; chat.js sets card.__apId)
   function hasApCard(id, ask) {
@@ -1888,6 +1893,19 @@
         return;
       case 'reasoning':
         if (ag) { agentText(ag, d.text || '', true); } else { appendReasoning(d.text || ''); }
+        return;
+      case 'tool_draft':
+        // a tool call whose arguments are still streaming (chat.js toolDraft)
+        toolDraft(d, ag);
+        return;
+      case 'prompt_progress':
+        // the model is reading the prompt: % on the waiting line (media.js)
+        if (ag) {
+          if (d.total) {
+            var ppf = Math.max(0, (d.processed || 0) - (d.cache || 0)) / Math.max(1, d.total - (d.cache || 0));
+            agActivity(ensureAgentGroup(ag), 'processing prompt ' + Math.round(Math.min(1, ppf) * 100) + '%');
+          }
+        } else { promptProgress(d); }
         return;
       case 'tool_start':
         toolStart(d.name, d.args, d.id || d.call_id, ag);
@@ -1972,7 +1990,7 @@
     // every event re-arms the stall watchdog
     ['delta', 'reasoning', 'tool_start', 'tool_end', 'tool_output', 'media', 'info', 'agents', 'agents_reset', 'board',
      'user_msg', 'approval_req', 'ask_req', 'done', 'job', 'job_output', 'plan', 'diff', 'usage', 'agent_final',
-     'mcp', 'batch']
+     'mcp', 'batch', 'tool_draft', 'prompt_progress']
       .forEach(function (n) {
         es.addEventListener(n, function () {
           state.lastActivity = Date.now();
@@ -2038,7 +2056,8 @@
     // agent-aware events: one dispatcher (sseEvent) — worker payloads carry
     // `agent` and render into that worker's group, never main's bubble
     ['delta', 'reasoning', 'tool_start', 'tool_end', 'tool_output', 'media', 'info', 'diff',
-     'approval_req', 'ask_req', 'approval_closed', 'ask_closed', 'agent_final'].forEach(function (n) {
+     'approval_req', 'ask_req', 'approval_closed', 'ask_closed', 'agent_final',
+     'tool_draft', 'prompt_progress'].forEach(function (n) {
       es.addEventListener(n, function (e) { sseEvent(n, parse(e.data)); });
     });
     // background jobs: upsert the dict, paint the strip, announce terminals

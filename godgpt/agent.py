@@ -499,6 +499,48 @@ def open_session(cfg, name: str) -> tuple[list, str]:
     return load_msgs(cfg), archived
 
 
+def tool_call_full(msgs, cid, mi=None, cap: int = 2_000_000):
+    """{name, args, result} of tool call `cid` in msgs, uncut (GET
+    /api/toolcall: the UIs show a 160/400-char preview, this is the rest).
+    mi: the tool message's index from history_view — providers that number
+    calls per step (c0, c1, ...) reuse ids, so the index pins the right one;
+    without it the NEWEST match wins (a live row is the latest call). None
+    when the call is not in msgs."""
+    cid = str(cid or "")
+    if not cid:
+        return None
+    msgs = list(msgs or [])
+    at = None
+    try:
+        i = int(mi)
+        if 0 <= i < len(msgs) and msgs[i].get("role") == "tool" \
+                and str(msgs[i].get("tool_call_id") or "") == cid:
+            at = i
+    except (TypeError, ValueError):
+        pass
+    if at is None:
+        for i in range(len(msgs) - 1, -1, -1):
+            if msgs[i].get("role") == "tool" and str(msgs[i].get("tool_call_id") or "") == cid:
+                at = i
+                break
+    name, args = "", None
+    # the call itself: the nearest assistant message before the result
+    for j in range((at if at is not None else len(msgs)) - 1, -1, -1):
+        m = msgs[j]
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            hit = [t for t in m["tool_calls"] if str(t.get("id") or "") == cid]
+            if hit:
+                name, args = hit[0].get("name") or "", hit[0].get("args")
+                break
+    if at is None and args is None:
+        return None
+    res = llm._text_of(msgs[at].get("content")) if at is not None else ""
+    if at is not None and not name:
+        name = msgs[at].get("name") or ""
+    return {"name": name, "args": args if args is not None else {},
+            "result": res[:cap], "len": len(res), "done": at is not None}
+
+
 def history_view(cfg, limit: int = 240, name: str = ""):
     """(rows, total_messages): the saved history as chat rows for the webview,
     in the same shape Agent.transcript() gives the graph UI. `name` previews
@@ -515,6 +557,7 @@ def history_view(cfg, limit: int = 240, name: str = ""):
         # MBs of base64 per row on every /api/history
         msgs = load_msgs(cfg, restore=False)
     rows, pending = [], {}
+    mi = -1   # message index: GET /api/toolcall finds the full call from it
     # thinking of a message that has no text row of its own (tool calls only)
     # rides on the next row; rows stay 1:1 so worker groups keep their place
     carry = [""]
@@ -526,6 +569,7 @@ def history_view(cfg, limit: int = 240, name: str = ""):
             row["reasoning"] = t
         rows.append(row)
     for m in msgs:
+        mi += 1
         role, content = m.get("role"), m.get("content")
         ts = m.get("ts")
         think = str(m.get("reasoning") or "") if role == "assistant" else ""
@@ -535,7 +579,8 @@ def history_view(cfg, limit: int = 240, name: str = ""):
             res = llm._text_of(content)
             add({"role": "tool", "name": pa[0] or name, "args": pa[1],
                          "ts": ts or pa[2], "ok": _replay_ok(res),
-                         "result": res[:160]})
+                         "result": res[:160], "id": m.get("tool_call_id") or "",
+                         "mi": mi, "len": len(res)})
         elif role == "assistant" and m.get("tool_calls"):
             txt = llm._text_of(content)
             if txt.strip():
@@ -1720,6 +1765,12 @@ class Agent:
             on_progress = (getattr(self.ctx.ui, "prompt_progress", None)
                            if live_stream and getattr(provider, "supports_progress", False) else None)
             prog_kw = {"on_progress": on_progress} if on_progress is not None else {}
+            # tool-call arguments as they stream (native calls only): the user
+            # sees "writing edit_file…" instead of a silent screen for minutes
+            on_draft = (getattr(self.ctx.ui, "tool_draft", None)
+                        if live_stream and getattr(provider, "supports_tool_draft", False) else None)
+            if on_draft is not None:
+                prog_kw["on_tool_draft"] = on_draft
             # Did this step show the user anything yet? Re-running a step that
             # already streamed would duplicate output, so model fallback below
             # only fires while this stays False.

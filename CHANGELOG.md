@@ -3,6 +3,33 @@
 Notable changes per release. Earlier releases are described in the GitHub
 release notes and the git history.
 
+## 1.0.60 (2026-12-20)
+
+### Added
+
+- **Tool calls are visible while the model writes them.** Native tool-call
+  arguments stream as SSE `tool_draft` (OpenAI-compatible providers, throttled):
+  the webview and `/m` show "writing edit_file… 1.2k chars" with the last lines
+  typed, replaced by the real tool row at `tool_start`.
+- **Background terminals in `/m`.** A Jobs strip with live output, full output
+  and cancel; running `run_command`/`task` rows get a Background button. The
+  webview Jobs panel gains full output and cancel. New `GET /api/jobs/output`
+  and `POST /api/jobs/kill`.
+- **Full text of a tool call.** Tool rows (live and replayed) have a "full text"
+  button that loads every argument and the whole result from the new
+  `GET /api/toolcall` (the previews cut results at 400 / 160 chars). History
+  tool rows carry `id`, `mi` and `len`; `tool_end` carries `len`.
+
+### Fixed
+
+- **Webview: one thinking block per step.** A step that only thought before
+  calling a tool left its bubble open, so every later step's reasoning piled
+  into it above all the tool rows.
+- **Webview: prompt processing is shown.** `prompt_progress` drives a % and bar
+  on the waiting line, on every step; `/m` now shows it after the first tool too.
+- **`/m`: a message sent during a chat switch no longer vanishes.** The history
+  reload wiped its bubble and its `user_msg` echo was skipped as already shown.
+
 ## 1.0.59 (2026-12-18)
 
 ### Fixed

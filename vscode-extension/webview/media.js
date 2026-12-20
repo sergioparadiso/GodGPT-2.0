@@ -250,6 +250,38 @@
     waitObs.observe(log, { childList: true });
     waitTimer = setTimeout(hideWaiting, 120000);
   }
+  // prompt processing (SSE 'prompt_progress': llama-server's real counts or
+  // the server's estimate): the waiting dots say how far the prefill is. A
+  // step after a tool call has no placeholder yet — this brings one back.
+  function promptProgress(d) {
+    d = d || {};
+    showWaiting();
+    if (!waitDotLine) { return; }
+    if (waitTimer) { clearTimeout(waitTimer); }
+    waitTimer = setTimeout(hideWaiting, 120000);   // a long prefill keeps it alive
+    var total = Number(d.total) || 0;
+    if (!total) { return; }
+    var cache = Number(d.cache) || 0;
+    var todo = Math.max(1, total - cache);
+    var got = Math.max(0, (Number(d.processed) || 0) - cache);
+    var f = Math.min(1, got / todo);
+    var txt = 'processing prompt ' + Math.round(f * 100) + '% \u00b7 ' + fmtTok(got) + ' / ' + fmtTok(todo) + ' tok';
+    if (cache) { txt += ' (+' + fmtTok(cache) + ' cached)'; }
+    var ms = Number(d.time_ms) || 0;
+    if (ms > 0 && got > 0 && f < 1) { txt += ' \u00b7 ~' + Math.ceil(ms / got * (todo - got) / 1000) + 's left'; }
+    var lab = waitDotLine.querySelector('.wpp');
+    if (!lab) {
+      lab = el('span', 'wpp', '');
+      waitDotLine.appendChild(lab);
+      var bar = el('span', 'wppbar', '');
+      bar.appendChild(el('span', 'wppfill', ''));
+      waitDotLine.appendChild(bar);
+    }
+    lab.textContent = txt;
+    waitDotLine.querySelector('.wppfill').style.width = (f * 100).toFixed(1) + '%';
+    waitDotLine.title = txt;
+  }
+
   // explicit pair for callers outside this file (core.js setBusy is the
   // natural wiring point; addUser below already covers the local Send path)
   window.showWaiting = showWaiting;
@@ -344,6 +376,9 @@
   }
   function appendReasoning(t) {
     if (!t) { return; }
+    // a new step's thinking opens its own block BELOW the last tool row: the
+    // reads after it start a fresh exploring group, so the log stays in order
+    if (!state.assistant) { closeReadGroup(); }
     var a = assistantEl();
     a.thinkChars += t.length;
     a.thinkText += t;
@@ -420,7 +455,12 @@
         a.think.open = false;                    // collapse once the answer starts
       }
     }
-    if (!a.got) {
+    if (!a.got && a.thinkChars) {
+      // a step that only thought and then called tools: the thinking block is
+      // the whole bubble (toolStart seals it so the next step thinks anew)
+      a.text.remove();
+      a.root.classList.add('thinkonly');
+    } else if (!a.got) {
       a.text.classList.add('dim');
       a.text.textContent = '(no text — tool calls only)';
     } else if (window.mdRender) {

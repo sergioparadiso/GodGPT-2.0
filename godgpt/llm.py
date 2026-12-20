@@ -722,9 +722,13 @@ class Provider:
     # prompt_progress, ESTIMATED from the measured prefill speed on other
     # OpenAI-compatible servers): the agent passes it only to providers that say so here
     supports_progress = True
+    # chat() takes on_tool_draft (a native tool call while its arguments are
+    # still streaming: {index, id, name, chars, tail}, throttled) so the UI can
+    # show "writing edit_file…" instead of a frozen screen. Same opt-in rule.
+    supports_tool_draft = True
 
     def chat(self, msgs, tools=(), *, model=None, temperature=None, on_delta=None, interrupt=None,
-             use_tools=None, on_reasoning=None, on_progress=None):
+             use_tools=None, on_reasoning=None, on_progress=None, on_tool_draft=None):
         model = model or self.ep.model
         temp = self.cfg.temperature if temperature is None else temperature
         tools = list(tools) if tools else []
@@ -747,6 +751,9 @@ class Provider:
             else:
                 filt = None
             payload = self._payload(msgs, tools if want_native else [], model, temp, want_native)
+            # only a native call streams tool arguments; passed only when set
+            # (stubbed _request()s keep their old signature)
+            draft_kw = {"on_tool_draft": on_tool_draft} if (on_tool_draft is not None and want_native) else {}
             # speed: the first streamed token (answer or thinking) ends the
             # prompt phase. Wrapping the callbacks costs one compare per delta.
             t0, first = time.monotonic(), []
@@ -765,7 +772,7 @@ class Provider:
                     reply = self._request(payload, mark(cb),
                                           interrupt, bool(tools) and want_native,
                                           on_reasoning=mark(on_reasoning),
-                                          on_progress=on_progress)
+                                          on_progress=on_progress, **draft_kw)
                     vision_off = False
                 except ProviderError as e:
                     # the server cannot read images (llama-server without
@@ -782,7 +789,7 @@ class Provider:
                     reply = self._request(payload, mark(cb),
                                           interrupt, bool(tools) and want_native,
                                           on_reasoning=mark(on_reasoning),
-                                          on_progress=on_progress)
+                                          on_progress=on_progress, **draft_kw)
                     vision_off = True
                 reply.vision_off = vision_off
                 try:
@@ -846,7 +853,7 @@ class Provider:
         return rep
 
     def _request(self, payload, on_delta, interrupt, used_tools, on_reasoning=None,
-                 on_progress=None, on_chunk=None) -> Reply:
+                 on_progress=None, on_chunk=None, on_tool_draft=None) -> Reply:
         """The HTTP exchange runs on a helper thread so Stop is instant even
         while the server is still chewing a long prompt (no bytes arrive, so
         a check inside the read loop would never run). On interrupt we shut
@@ -855,7 +862,8 @@ class Provider:
         next run."""
         if interrupt is None:
             return self._request_sync(payload, on_delta, None, used_tools, {},
-                                      on_reasoning=on_reasoning, on_progress=on_progress, on_chunk=on_chunk)
+                                      on_reasoning=on_reasoning, on_progress=on_progress, on_chunk=on_chunk,
+                                      on_tool_draft=on_tool_draft)
         cancel = threading.Event()
         done = threading.Event()
         box: dict = {}
@@ -872,12 +880,17 @@ class Provider:
             if not cancel.is_set() and on_progress:
                 on_progress(p)
 
+        def guarded_t(d):
+            if not cancel.is_set() and on_tool_draft:
+                on_tool_draft(d)
+
         def body():
             try:
                 box["reply"] = self._request_sync(payload, guarded if on_delta else None,
                                                   cancel, used_tools, box,
                                                   on_reasoning=(guarded_r if on_reasoning else None),
-                                                  on_progress=(guarded_p if on_progress else None), on_chunk=on_chunk)
+                                                  on_progress=(guarded_p if on_progress else None), on_chunk=on_chunk,
+                                                  on_tool_draft=(guarded_t if on_tool_draft else None))
             except BaseException as e:  # handed to the caller's thread below
                 box["err"] = e
             finally:
@@ -894,7 +907,7 @@ class Provider:
         return box["reply"]
 
     def _request_sync(self, payload, on_delta, interrupt, used_tools, box,
-                      on_reasoning=None, on_progress=None, on_chunk=None) -> Reply:
+                      on_reasoning=None, on_progress=None, on_chunk=None, on_tool_draft=None) -> Reply:
         url = self._url()
         req = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                                      method="POST", headers=self._headers())
@@ -957,7 +970,8 @@ class Provider:
             why = getattr(e, "reason", e)
             err.timed_out = isinstance(why, TimeoutError) or "timed out" in str(why)
             raise err
-        st = {"text": [], "calls": [], "usage": {}, "reasoning": [], "on_progress": on_progress, "on_chunk": on_chunk}
+        st = {"text": [], "calls": [], "usage": {}, "reasoning": [], "on_progress": on_progress, "on_chunk": on_chunk,
+              "on_tool_draft": on_tool_draft}
         try:
             with resp:
                 for raw in resp:
@@ -1133,7 +1147,7 @@ class OpenAIProvider(Provider):
         return p
 
     def _request(self, payload, on_delta, interrupt, used_tools, on_reasoning=None,
-                 on_progress=None, on_chunk=None) -> Reply:
+                 on_progress=None, on_chunk=None, on_tool_draft=None) -> Reply:
         """Servers without llama-server's prompt_progress (vLLM, ...): while
         the prompt is processed, report ESTIMATED progress from this
         endpoint's prefill speed measured on earlier calls; every call
@@ -1156,7 +1170,8 @@ class OpenAIProvider(Provider):
                 on_chunk()
         try:
             reply = super()._request(payload, on_delta, interrupt, used_tools, on_reasoning=on_reasoning,
-                                     on_progress=on_progress, on_chunk=chunk)
+                                     on_progress=on_progress, on_chunk=chunk,
+                                     **({"on_tool_draft": on_tool_draft} if on_tool_draft else {}))
         finally:
             if est is not None:
                 est.stop()
@@ -1211,9 +1226,33 @@ class OpenAIProvider(Provider):
                     slot["name"] += f["name"]
                 if f.get("arguments"):
                     slot["raw"] += f["arguments"]
+                _tool_draft(st, idx, slot)
         if "tmap" in st:
             st["calls"] = [dict(id=s["id"] or f"c{i}", name=s["name"], args=None, raw=s["raw"])
                            for i, s in sorted(st["tmap"].items())]
+
+
+_DRAFT_EVERY = 0.15   # seconds between two tool_draft reports for one call
+
+
+def _tool_draft(st, idx, slot) -> None:
+    """Report a native tool call whose arguments are still streaming (an
+    edit_file with a 5k-line body takes a while): throttled per call index,
+    the first fragment that names the tool reports at once. Never raises."""
+    cb = st.get("on_tool_draft")
+    if cb is None or not slot.get("name"):
+        return
+    now = time.monotonic()
+    last = st.setdefault("draft_at", {})
+    if idx in last and now - last[idx] < _DRAFT_EVERY:
+        return
+    last[idx] = now
+    raw = slot.get("raw") or ""
+    try:
+        cb({"index": int(idx or 0), "id": slot.get("id") or "", "name": slot["name"],
+            "chars": len(raw), "tail": raw[-400:]})
+    except Exception:
+        pass
 
 
 # base_urls whose server refused image input (no mmproj / text-only model):

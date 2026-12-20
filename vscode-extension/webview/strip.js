@@ -394,10 +394,11 @@
     return (j.status || '?') + ' · ' + dur +
       (j.status === 'error' && j.exit !== null && j.exit !== undefined ? ' · exit ' + j.exit : '');
   }
+  var jobFull = {};   // job id -> true once its whole output was loaded (no 8k tail cap)
   function jobTailAppend(id, text) {
     var key = String(id);
     var txt = (state.jobOut[key] || '') + String(text || '');
-    if (txt.length > 8000) { txt = '…' + txt.slice(txt.length - 7999); }
+    if (!jobFull[key] && txt.length > 8000) { txt = '…' + txt.slice(txt.length - 7999); }
     state.jobOut[key] = txt;
   }
   function renderJobs() {
@@ -447,10 +448,11 @@
           rowEl.appendChild(el('span', 'wsjob', String(j.kind || '?') + ' ' + String(j.label || '')));
           rowEl.appendChild(el('span', 'wsmeta', jobMeta(j, now)));
           rowEl.title = (j.label || ('job #' + j.id)) + ' — ' + (j.kind || '?');
+          rowEl.appendChild(jobButtons(j));
           jobBody.appendChild(rowEl);
           var tail = state.jobOut[String(j.id)];
           if (tail) {
-            var pre = el('pre', 'tlive', tail);
+            var pre = el('pre', 'tlive' + (jobFull[String(j.id)] ? ' jobfull' : ''), tail);
             pre.setAttribute('data-job', String(j.id));
             jobBody.appendChild(pre);
           }
@@ -469,6 +471,46 @@
     } else if (!keepTimer && jobTimer) {
       clearInterval(jobTimer); jobTimer = 0;
     }
+  }
+  // per-row actions: the whole kept output (GET /api/jobs/output) and, while
+  // it runs, cancel (POST /api/jobs/kill) — a terminal the agent left running
+  function jobButtons(j) {
+    var box = el('span', 'jobbtns');
+    var full = el('button', 'jobbtn', jobFull[String(j.id)] ? 'full \u2713' : 'full output');
+    full.type = 'button';
+    full.title = 'load everything this job printed (not just the last 8k)';
+    full.addEventListener('click', function () {
+      full.disabled = true;
+      fetch(API + '/api/jobs/output?session=' + encodeURIComponent(state.chat) + '&id=' + encodeURIComponent(j.id))
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          if (!d || !d.ok) { throw new Error((d && d.error) || 'not found'); }
+          jobFull[String(j.id)] = true;
+          state.jobOut[String(j.id)] = String(d.text || '');
+          jobsSig = '';
+          renderJobs();
+        })
+        .catch(function (e) { full.disabled = false; toast('job output: ' + (e.message || e), 'info'); });
+    });
+    box.appendChild(full);
+    if (j.status === 'running') {
+      var kill = el('button', 'jobbtn jobkill', 'cancel');
+      kill.type = 'button';
+      kill.title = 'stop this background job';
+      kill.addEventListener('click', function () {
+        kill.disabled = true;
+        fetch(API + '/api/jobs/kill', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify({ session: state.chat, id: j.id }) })
+          .then(function (r) { return r.json(); })
+          .then(function (d) {
+            if (d && d.ok) { toast('job #' + j.id + ' cancelled', 'good'); }
+            else { kill.disabled = false; toast('cancel: ' + ((d && d.error) || 'refused'), 'info'); }
+          })
+          .catch(function () { kill.disabled = false; toast('server unreachable', 'bad'); });
+      });
+      box.appendChild(kill);
+    }
+    return box;
   }
   // live output arrived: buffer it, refresh the visible tail only when open
   function jobOutput(d) {
