@@ -74,6 +74,27 @@ python -m godgpt --serve --port 8712
 
 — the webview will just attach to the running server instead.
 
+## Updates from GitHub
+
+The extension updates itself from this repo's **GitHub Releases**. About 15 s
+after activation (at most every 6 hours) it reads the latest release. If that
+version is newer than the installed one, it offers **Update now**, which
+downloads the attached `.vsix`, installs it and asks you to reload the window.
+**GodGPT2: Check for Updates** runs the same check on demand.
+
+This repo is public, so no sign-in is needed. If you point `godgpt2.updateRepo`
+at a private fork, the check uses the GitHub account signed in to VS Code
+(`repo` scope); background checks never open a sign-in prompt.
+
+To publish a release, bump `version` in `package.json`, commit, then push a
+matching tag. `.github/workflows/release-vsix.yml` builds the vsix (with the
+bundled `godgpt` package) and attaches it to the release:
+
+```
+git tag v1.0.61
+git push origin main v1.0.61
+```
+
 ## Settings (`godgpt2.*`)
 
 | Setting | Default | Meaning |
@@ -84,6 +105,8 @@ python -m godgpt --serve --port 8712
 | `godgpt2.extraArgs` | `""` | appended to `--serve` (space-separated), e.g. `--root C:\proj --safety auto` |
 | `godgpt2.autoStart` | `true` | start the server when it's not already running |
 | `godgpt2.liveWebview` | `true` | load the chat UI from the repo's `vscode-extension/webview` instead of the installed copy, so UI edits show after a restart or **Reload Chat UI** without repackaging |
+| `godgpt2.checkForUpdates` | `true` | check GitHub Releases for a newer extension in the background and offer to install it |
+| `godgpt2.updateRepo` | `sergioparadiso/GodGPT-2.0` | `owner/repo` whose releases carry the `.vsix` |
 
 Commands: **GodGPT2: Open Chat** (panel; starts the server if needed; also on the
 activity-bar GodGPT2 icon and `ctrl+alt+g`, which opens the chat as a side-bar view),

@@ -6,6 +6,7 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
+import { checkForUpdates } from './updater';
 
 /** Last-resort interpreter: the Microsoft Store build, if installed.
  *  Override with the godgpt2.pythonPath setting. */
@@ -892,10 +893,15 @@ export function activate(context: vscode.ExtensionContext): void {
         void openChat(context);
       }
     }),
+    vscode.commands.registerCommand('godgpt2.checkForUpdates', () => checkForUpdates(context, true)),
     vscode.window.registerWebviewViewProvider('godgpt2.chatView', chatViewProvider, {
       webviewOptions: { retainContextWhenHidden: true }
     })
   );
+  // Background update check (throttled, silent unless a newer release exists).
+  // Delayed so it never competes with the server start on activation.
+  const t = setTimeout(() => void checkForUpdates(context, false), 15_000);
+  context.subscriptions.push({ dispose: () => clearTimeout(t) });
 }
 
 export function deactivate(): void {

@@ -3,6 +3,21 @@
 Notable changes per release. Earlier releases are described in the GitHub
 release notes and the git history.
 
+## 1.0.61 (2026-12-20)
+
+### Added
+
+- **The VS Code extension updates itself from GitHub Releases.** About 15 s
+  after activation (at most every 6 hours) it checks the latest release and,
+  when it is newer, offers to download the attached `.vsix`, install it and
+  reload the window. **GodGPT2: Check for Updates** runs the check on demand.
+  No sign-in is needed for this public repo; a private `godgpt2.updateRepo` is
+  read with the GitHub account signed in to VS Code. New settings
+  `godgpt2.checkForUpdates` and `godgpt2.updateRepo`.
+- **Release workflow.** Pushing a `v*` tag that matches `package.json` builds the
+  vsix (with the bundled `godgpt` package) in GitHub Actions and attaches it to
+  the release (`.github/workflows/release-vsix.yml`).
+
 ## 1.0.60 (2026-12-20)
 
 ### Added

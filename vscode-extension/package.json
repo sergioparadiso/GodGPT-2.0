@@ -2,7 +2,7 @@
   "name": "godgpt2",
   "displayName": "GodGPT2",
   "description": "Chat with the GodGPT2 local coding agent (Ollama / vLLM / any OpenAI-compatible server) inside VS Code",
-  "version": "1.0.60",
+  "version": "1.0.61",
   "publisher": "godgpt2",
   "license": "MIT",
   "repository": {
@@ -20,6 +20,7 @@
   "activationEvents": [
     "onCommand:godgpt2.open",
     "onCommand:godgpt2.openChatWindow",
+    "onCommand:godgpt2.checkForUpdates",
     "onView:godgpt2.chatView"
   ],
   "contributes": {
@@ -39,6 +40,10 @@
       {
         "command": "godgpt2.openChatWindow",
         "title": "GodGPT2: Open Chat in New Window"
+      },
+      {
+        "command": "godgpt2.checkForUpdates",
+        "title": "GodGPT2: Check for Updates"
       }
     ],
     "viewsContainers": {
@@ -98,6 +103,16 @@
           "type": "boolean",
           "default": true,
           "description": "Load the chat UI from the repo's vscode-extension/webview (found like repoPath) instead of the installed copy, so UI edits show up after a restart or 'Reload Chat UI' without repackaging."
+        },
+        "godgpt2.checkForUpdates": {
+          "type": "boolean",
+          "default": true,
+          "description": "Check GitHub Releases for a newer GodGPT2 extension (at most every 6 hours) and offer to install it. 'GodGPT2: Check for Updates' always works."
+        },
+        "godgpt2.updateRepo": {
+          "type": "string",
+          "default": "sergioparadiso/GodGPT-2.0",
+          "description": "GitHub owner/repo whose Releases carry the extension's .vsix. A private repo is read with the GitHub account signed in to VS Code."
         }
       }
     }
