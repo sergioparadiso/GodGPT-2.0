@@ -3,6 +3,18 @@
 Notable changes per release. Earlier releases are described in the GitHub
 release notes and the git history.
 
+## 1.0.69 (2026-12-22)
+
+### Fixed
+
+- **Phone pairing works on a PC that uses Tailscale subnet routes.** When the
+  PC reached its own LAN through a Tailscale subnet router ("Use Tailscale
+  subnets" / `--accept-routes`), its discovery reply went out through the
+  router, so the phone saw the router's address: pairing was refused, and a PC
+  paired by its Tailscale IP showed "PC unreachable" in the app. The reply now
+  leaves from the PC's own address on the phone's network. No phone update
+  needed.
+
 ## 1.0.68 (2026-12-22)
 
 ### Added

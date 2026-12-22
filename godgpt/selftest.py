@@ -5008,6 +5008,18 @@ def phone_pairing_beacon():
         # the per-IP map is hard-capped (cleared when full)
         g._last = {f"10.8.{i // 250}.{i % 250}": 0.0 for i in range(discovery.MAX_TRACKED)}
         assert g.answer(disc, ("10.9.9.10", 1), now=600.0) is not None and len(g._last) == 1, len(g._last)
+        # the reply leaves from this PC's address on the phone's subnet, so a VPN
+        # route for the LAN (Tailscale subnet router + accept-routes) cannot carry
+        # it through the router's NAT (the phone would pair with the router)
+        rs = discovery.reply_source
+        local = ["172.20.0.5", "192.168.8.143", "192.168.56.1"]
+        assert rs("192.168.8.233", local) == "192.168.8.143", rs("192.168.8.233", local)
+        assert rs("172.20.9.9", local) == "172.20.0.5"
+        assert rs("10.0.0.9", local) == "", "no address shares a /16: use the listening socket"
+        for peer in ("127.0.0.1", "fe80::1", "not-an-ip"):
+            assert rs(peer, local) == "", peer
+        assert rs("192.168.8.233", []) == ""
+        assert all(not ip.startswith("127.") for ip in discovery.local_ipv4s())
         assert b.start(), "the beacon did not bind an ephemeral port"
         try:
             c = _so.socket(_so.AF_INET, _so.SOCK_DGRAM)

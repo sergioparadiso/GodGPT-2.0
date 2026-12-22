@@ -14,6 +14,7 @@ fatal.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import socket
 import threading
@@ -25,6 +26,8 @@ MAX_DATAGRAM = 1024
 REPLY_GAP = 1.0       # seconds between two replies to one source IP
 GLOBAL_RATE = 20      # replies per second, all sources together
 MAX_TRACKED = 4096    # per-IP map entries; cleared when full
+LOCAL_TTL = 30.0      # seconds the list of this PC's LAN addresses is reused
+MIN_SHARED_BITS = 16  # a local address shares at least this prefix with the phone
 
 
 def _encode(payload: dict) -> bytes:
@@ -44,6 +47,55 @@ def beacon_payload(port: int, scheme: str = "https", fp: str = "", sid=None, nam
     while len(_encode(p)) >= MIN_DATAGRAM and p["name"]:
         p["name"] = p["name"][:-1]
     return p
+
+
+def local_ipv4s() -> list:
+    """This PC's private / link-local IPv4 addresses (Wi-Fi, Ethernet...),
+    loopback excluded. Tailscale's 100.64/10 is not private, so not listed."""
+    out = []
+    try:
+        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+    except OSError:
+        return out
+    for info in infos:
+        ip = info[4][0]
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if (a.is_private or a.is_link_local) and not a.is_loopback and ip not in out:
+            out.append(ip)
+    return out
+
+
+def reply_source(peer, local) -> str:
+    """The address of ``local`` on the sender's network (longest shared prefix,
+    at least MIN_SHARED_BITS), or '' to reply from the listening socket.
+
+    The reply must leave by the interface the probe came in on. With a VPN
+    route for the LAN itself (a Tailscale subnet router advertising
+    192.168.8.0/24 and --accept-routes on this PC), a reply from the 0.0.0.0
+    socket follows that route, the router NATs it, and the phone sees the
+    ROUTER's address and pairs with it (connection refused). A socket bound to
+    the LAN address sends on that interface (Windows strong host model)."""
+    try:
+        p = ipaddress.ip_address(str(peer))
+    except ValueError:
+        return ""
+    if p.version != 4 or p.is_loopback:
+        return ""
+    best, bits = "", MIN_SHARED_BITS - 1
+    for ip in local:
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if a.version != 4:
+            continue
+        n = 32 - (int(a) ^ int(p)).bit_length()
+        if n > bits:
+            best, bits = ip, n
+    return best
 
 
 def is_discover(data) -> bool:
@@ -67,6 +119,28 @@ class Beacon:
         self._stop = threading.Event()
         self.sock = None
         self.thread = None
+        self._local: list = []
+        self._local_at = float("-inf")
+
+    def _local_addrs(self) -> list:
+        now = time.monotonic()
+        if now - self._local_at > LOCAL_TTL:
+            self._local, self._local_at = local_ipv4s(), now
+        return self._local
+
+    def send(self, out: bytes, addr) -> None:
+        """Reply from this PC's address on the sender's subnet (see
+        reply_source); from the listening socket when there is none."""
+        src = reply_source(addr[0], self._local_addrs())
+        if src:
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.bind((src, 0))
+                    s.sendto(out, addr)
+                return
+            except OSError:
+                self._local_at = float("-inf")   # address gone: re-read next time
+        self.sock.sendto(out, addr)
 
     def answer(self, data, addr, now=None):
         """The reply bytes for one datagram, or None (malformed, short, foreign
@@ -130,7 +204,7 @@ class Beacon:
             try:
                 out = self.answer(data, addr)
                 if out:
-                    self.sock.sendto(out, addr)
+                    self.send(out, addr)
             except Exception:
                 pass
 

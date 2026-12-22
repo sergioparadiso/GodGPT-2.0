@@ -2,7 +2,7 @@
   "name": "godgpt2",
   "displayName": "GodGPT2",
   "description": "Chat with the GodGPT2 local coding agent (Ollama / vLLM / any OpenAI-compatible server) inside VS Code",
-  "version": "1.0.68",
+  "version": "1.0.69",
   "publisher": "godgpt2",
   "license": "MIT",
   "repository": {
