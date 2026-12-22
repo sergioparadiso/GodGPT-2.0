@@ -332,14 +332,18 @@ padding:4px 8px 8px;max-height:40vh;min-height:30px}
 padding:7px 14px;max-width:45vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #model.override::before{content:"";display:inline-block;width:7px;height:7px;margin-right:6px;border-radius:50%;
 vertical-align:middle;background:var(--warn)}
+/* per-chat thinking level: a native select in a pill (the phone's own picker) */
+#thinkw{display:flex;align-items:center;gap:2px;flex:none;background:var(--pill);border-radius:999px;
+border:1px solid transparent;padding:0 2px 0 10px;min-height:38px;color:var(--muted);cursor:pointer}
+#thinkw[hidden]{display:none}
+#thinkw.set{color:var(--fg);border-color:var(--line)}
+#thinkw svg{width:15px;height:15px;flex:none}
+#thinklvl{font:inherit;font-size:13px;font-weight:600;color:var(--fg);background:transparent;border:0;outline:0;
+padding:8px 8px 8px 4px;min-height:36px;cursor:pointer;-webkit-appearance:none;appearance:none}
+#thinklvl option{background:var(--card);color:var(--fg)}
 #crow #send{background:var(--fg);color:var(--bg)}
 #crow #send.empty{background:var(--muted);opacity:.45}
 #crow #send:disabled{opacity:.45}
-#crow #mic.rec{background:var(--bad);color:var(--bg);animation:micp 1.1s infinite alternate}
-@keyframes micp{from{box-shadow:0 0 0 0 rgba(220,38,38,.45)}to{box-shadow:0 0 0 6px rgba(220,38,38,0)}}
-#micwave{display:none;width:72px;height:26px;flex:0 0 auto}
-#crow #mic.wait{opacity:.55}
-#micwave.on{display:block}
 #chips{display:flex;gap:6px;flex-wrap:wrap;padding:0 6px 6px}
 #chips span{font-size:12px;background:var(--pill);border-radius:999px;padding:3px 10px}
 #drawer{position:fixed;inset:0;display:none;z-index:5}
@@ -438,11 +442,10 @@ width:38px;height:38px}
   <textarea id="in" rows="1" placeholder="Type a message…"></textarea>
   <div id="crow">
     <button class="round" id="att" aria-label="attach image"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></button>
-    <button class="round" id="mic" aria-label="dictate" title="dictate"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
     <input id="file" type="file" accept="image/*" multiple hidden>
-    <canvas id="micwave" width="72" height="26" aria-hidden="true"></canvas>
     <button id="swarm" type="button" title="swarm mode: this chat delegates to parallel workers by default">swarm</button>
     <span id="model">…</span>
+    <label id="thinkw" hidden title="thinking level"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10.5c.7.7 1 1.5 1 2.5h6c0-1 .3-1.8 1-2.5A6 6 0 0 0 12 3z"/></svg><select id="thinklvl" aria-label="thinking level for this chat"><option value="auto">auto</option><option value="off">off</option><option value="low">low</option><option value="medium">mid</option><option value="high">high</option><option value="max">max</option></select></label>
     <button class="round" id="send" aria-label="send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
   </div>
 </div></div>
@@ -1806,6 +1809,7 @@ function refreshState() {
     $('#model').textContent = model.split('/').pop();
     $('#model').title = model + (s.model_override === true ? ' · this chat' + (s.profile ? ' (' + s.profile + ')' : '') : '');
     $('#model').classList.toggle('override', s.model_override === true);
+    thinkSync(s);
     subBase = (s.plan_mode ? 'plan mode · ' : '') + 'safety ' + (s.safety || '?');
     var tot = s.stats && s.stats.total;
     if (tot) { showCtx(tot.ctx, tot.num_ctx); }
@@ -2281,247 +2285,6 @@ $('#file').onchange = function () {
   this.value = '';
 };
 
-// ---- dictate: mic button -> /api/transcribe, Web Speech API as fallback ----
-var ICON_MIC = $('#mic').innerHTML;
-var mrec = null, mstream = null, mblobs = [], mto = null, mbusy = false, mws = null, mpending = false;
-// live dictation: the take is cut into MSEG_MS slices on the same stream; each
-// finished slice is transcribed while you keep talking (in order, at the caret)
-var MSEG_MS = 4000, msegT = null, mfinishing = false, mchain = Promise.resolve(), mgot = false, mfail = false;
-// what this take has heard so far: sent back as context so the next slice
-// continues the sentence (no seam periods, no repeated words), and used to
-// clean those artifacts when the backend still produces them.
-var mtakeTxt = '';
-function mcleanSeg(txt) {
-  txt = String(txt || '').replace(/^\s+/, '');
-  if (!txt) { return ''; }
-  var prev = mtakeTxt;
-  // a slice may not start a sentence unless the take ended one
-  while (prev && !/[.!?]$/.test(prev) && /^[.,;:!?]+\s/.test(txt)) { txt = txt.replace(/^[.,;:!?]+\s*/, ''); }
-  // whisper often repeats the prompt's last word at the seam: drop it
-  var pm = prev.match(/([\w'-]+)[\s.,;:!?]*$/), tm = txt.match(/^([\w'-]+)\s/i);
-  if (pm && tm && pm[1].toLowerCase() === tm[1].toLowerCase() && txt.length > tm[1].length) { txt = txt.slice(tm[1].length).replace(/^\s+/, ''); }
-  return txt;
-}
-// dictation settings live in the settings sheet; the mic reads these two
-// detached values (kept in localStorage, same keys as the extension).
-var MLANG_KEY = 'godgpt.mic.lang', MENG_KEY = 'godgpt.mic.engine', mtakeLang = '';
-function mstore(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
-var mlangSel = { value: '' }, mengSel = { value: '' };
-try { mlangSel.value = localStorage.getItem(MLANG_KEY) || ''; } catch (e) {}
-try { mengSel.value = localStorage.getItem(MENG_KEY) || ''; } catch (e) {}
-function msegLang() { return mlangSel.value || mtakeLang; }
-function micErr(msg) { info(msg, 'err'); }
-// live waveform: AnalyserNode -> #micwave, running only while recording
-var mactx = null, manalyser = null, mraf = 0;
-function meterStart(st) {
-  meterStop();
-  try {
-    var AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) { return; }
-    mactx = new AC(); manalyser = mactx.createAnalyser(); manalyser.fftSize = 512;
-    mactx.createMediaStreamSource(st).connect(manalyser);
-    var buf = new Uint8Array(manalyser.fftSize), cv = $('#micwave'), g = cv.getContext('2d');
-    cv.classList.add('on');
-    var tick = function () {
-      if (!manalyser) { return; }
-      mraf = requestAnimationFrame(tick);
-      manalyser.getByteTimeDomainData(buf);
-      var w = cv.width, h = cv.height, step = Math.max(1, Math.floor(buf.length / w));
-      g.clearRect(0, 0, w, h); g.strokeStyle = '#dc2626'; g.lineWidth = 1.6; g.beginPath();
-      for (var x = 0; x < w; x++) {
-        var y = h / 2 + ((buf[x * step] - 128) / 128) * (h / 2 - 2);
-        if (x) { g.lineTo(x, y); } else { g.moveTo(x, y); }
-      }
-      g.stroke();
-    };
-    tick();
-  } catch (e) { /* meter optional: the pulsing button still says recording */ }
-}
-function meterStop() {
-  if (mraf) { cancelAnimationFrame(mraf); mraf = 0; }
-  if (mactx) { try { mactx.close(); } catch (e) {} mactx = null; }
-  manalyser = null;
-  $('#micwave').classList.remove('on');
-}
-// Chrome refuses the mic on any page that is not a secure context (plain
-// http://<lan-ip>) and reports that as a permission denial even when the site
-// setting says allowed — say so instead of blaming the user's permission.
-function micPermMsg() {
-  if (window.isSecureContext === false) {
-    return 'microphone blocked: this page is http://' + location.host + ', not https, '
-      + 'so Chrome refuses the mic even though the permission says allowed — open the '
-      + 'page over https: start the server with --phone-https (self-signed cert) '
-      + 'and open the https link it prints';
-  }
-  return 'microphone permission denied (tap the mic icon in Chrome\u2019s address bar '
-    + 'and set it to allow for this site)';
-}
-function micDone() {
-  if (mto) { clearTimeout(mto); mto = null; }
-  if (msegT) { clearTimeout(msegT); msegT = null; }
-  if (mstream) { mstream.getTracks().forEach(function (t) { t.stop(); }); mstream = null; }
-  meterStop();
-  mrec = null; mblobs = []; mbusy = false; mfinishing = false;
-  var b = $('#mic');
-  b.classList.remove('rec'); b.disabled = false; b.title = 'dictate'; b.innerHTML = ICON_MIC;
-}
-// drop the transcript at the caret without clobbering what is already typed.
-// Slices arrive one per segment: glue a space between them (never before
-// punctuation) so “…on” + “…the device” cannot fuse into “onthe device”.
-function micInsert(text) {
-  if (!text) { return; }
-  var a = inp.selectionStart, z = inp.selectionEnd;
-  if (a == null) { a = z = inp.value.length; }
-  var pre = inp.value.slice(0, a);
-  if (pre && !/[\s(\[]$/.test(pre) && !/^[,.;:!?)\]]/.test(text)) { text = ' ' + text; }
-  inp.setRangeText(String(text), a, z, 'end');
-  inp.focus();
-  inp.dispatchEvent(new Event('input', { bubbles: true }));
-}
-function micStop() {
-  mfinishing = true;
-  if (msegT) { clearTimeout(msegT); msegT = null; }
-  if (mrec && mrec.state !== 'inactive') { mrec.stop(); } else { micDone(); }
-}
-// one slice's audio -> base64 -> /api/transcribe; results are chained so the
-// transcript lands in the order it was spoken. Silence slices return nothing.
-function uploadSeg(blob) {
-  if (!blob || blob.size < 500) { return; }   // a click-blip: nothing to read
-  mchain = mchain.then(function () {
-    if (mfail) { return; }
-    return new Promise(function (done) {
-      var rd = new FileReader();
-      rd.onerror = function () { done(); };
-      rd.onload = function () {
-        var sd = String(rd.result || ''), k = sd.indexOf(',');
-        var req = { audio: sd.slice(k + 1), name: 'voice.webm', mime: 'audio/webm' };
-          if (msegLang()) { req.language = msegLang(); }
-          if (mengSel.value) { req.backend = mengSel.value; }
-          if (mtakeTxt) { req.context = mtakeTxt.slice(-200); }
-          api('POST', '/api/transcribe', req).then(function (j) {
-          if (j.ok && j.text) { mgot = true; if (!mlangSel.value && !mtakeLang && j.lang && j.lang_prob >= 0.6 && (j.lang === 'en' || j.lang === 'it')) { mtakeLang = j.lang; } var seg = mcleanSeg(j.text); if (seg) { mtakeTxt += (mtakeTxt && !/[\s(\[]$/.test(mtakeTxt) && !/^[,.;:!?)\]]/.test(seg) ? ' ' : '') + seg; micInsert(seg); } return; }
-          if (j.ok) { return; }   // a silent slice (a pause): keep listening
-          if (j.fallback === 'webspeech') { mfail = true; micStop(); wsStart('server dictation unavailable, trying the browser'); return; }
-          mfail = true; micErr(j.error || ('dictation failed (' + j._status + ')')); micStop();
-        }).catch(function (e) { mfail = true; micErr('dictation failed: ' + e.message); micStop(); }).then(done, done);
-      };
-      rd.readAsDataURL(blob);
-    });
-  });
-}
-// one MediaRecorder slice per MSEG_MS over the same stream: fresh recorder
-// per slice (per-recorder stop semantics differ across engines); the old
-// recorder's final blob uses its OWN array so it cannot leak into the next.
-function startSeg(mime) {
-  var mr = mime ? new MediaRecorder(mstream, { mimeType: mime }) : new MediaRecorder(mstream);
-  var my = [];
-  mrec = mr;
-  mr.ondataavailable = function (e) { if (e.data && e.data.size) { my.push(e.data); } };
-  mr.onstop = function () {
-    var blob = new Blob(my, { type: mime || 'audio/webm' });
-    if (mrec === mr) { mrec = null; }   // never clobber a newer slice
-    uploadSeg(blob);
-    if (mfinishing) {                   // user stopped: this was the last slice
-      mchain.then(function () {
-        if (!mgot && !mfail) { micErr('no speech heard'); }
-      });
-      micDone();
-    }
-  };
-  mr.start();
-  if (!mfinishing) {
-    msegT = setTimeout(function () {
-      if (mrec && !mfinishing) { try { mrec.stop(); } catch (e) {} }
-      if (mstream && !mfinishing) { startSeg(mime); }
-    }, MSEG_MS);
-  }
-}
-// browser speech recognition: interim text streams into the box, final lands on end
-function wsStart(note) {
-  if (note) { info(note); }
-  var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) { micErr('no dictation available in this browser'); return; }
-  try {
-    var r = new SR();
-    var lg = msegLang() || String(navigator.language || '');
-    r.lang = /^(it|en)-/i.test(lg) ? lg : (/^it/i.test(lg) ? 'it-IT' : 'en-US');
-    r.interimResults = true;
-    r.continuous = false;
-    var a = inp.selectionStart, z = inp.selectionEnd;
-    if (a == null) { a = z = inp.value.length; }
-    var head = inp.value.slice(0, a), tail = inp.value.slice(z), fin = '';
-    r.onresult = function (e) {
-      var itm = '';
-      for (var i = e.resultIndex; i < e.results.length; i++) {
-        var tr = e.results[i][0].transcript;
-        if (e.results[i].isFinal) { fin += tr; } else { itm += tr; }
-      }
-      inp.value = head + fin + itm + tail;
-      grow();
-    };
-    r.onend = function () {
-      mws = null;
-      if (fin) {
-        inp.value = head + fin + tail;
-        inp.focus();
-        inp.dispatchEvent(new Event('input', { bubbles: true }));
-      }
-    };
-    r.onerror = function (e) {
-      mws = null;
-      var m = e && e.error ? e.error : 'speech recognition failed';
-      if (m === 'aborted' || m === 'no-speech') { return; }
-      if (m === 'not-allowed' || m === 'service-not-allowed') { m = micPermMsg(); }
-      micErr('dictation: ' + m);
-    };
-    mws = r;
-    r.start();
-  } catch (e) { micErr('speech recognition failed: ' + ((e && e.message) || e)); }
-}
-function micStart() {
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === 'undefined') {
-    wsStart('no microphone capture here, trying the browser');
-    return;
-  }
-  mpending = true;
-  var b0 = $('#mic'); b0.classList.add('wait');   // dim = waiting for the prompt, still tappable to cancel
-  navigator.mediaDevices.getUserMedia({ audio: true }).then(function (st) {
-    b0.classList.remove('wait');
-    if (mpending === 'cancel') {   // user tapped again while the prompt was open
-      mpending = false;
-      st.getTracks().forEach(function (t) { t.stop(); });
-      return;
-    }
-    mpending = false;
-    mstream = st;
-    var mime = '';
-    var cand = ['audio/webm;codecs=opus', 'audio/webm', ''];
-    for (var i = 0; i < cand.length && !mime; i++) {
-      if (!cand[i] || (MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(cand[i]))) { mime = cand[i]; }
-    }
-    mgot = false; mfail = false; mfinishing = false; mtakeLang = ''; mtakeTxt = ''; mchain = Promise.resolve();
-    startSeg(mime);
-    meterStart(st);
-    var b = $('#mic');
-    b.classList.add('rec'); b.title = 'stop and transcribe';
-    mto = setTimeout(micStop, 5 * 60 * 1000);   // hard cap: stop after 5 minutes
-  }).catch(function (e) {
-    b0.classList.remove('wait');
-    mpending = false;
-    mstream = null;
-    var nm = (e && e.name) || '';
-    if (nm === 'NotAllowedError' || nm === 'SecurityError') { micErr(micPermMsg()); return; }
-    wsStart('microphone unavailable, trying the browser');
-  });
-}
-$('#mic').onclick = function () {
-  if (mbusy) { return; }
-  if (mpending) { mpending = 'cancel'; return; }   // tap again while starting = cancel
-  if (this.disabled) { return; }
-  if (mws) { try { mws.stop(); } catch (e) {} return; }
-  if (mrec) { micStop(); return; }
-  micStart();
-};
 // pasting a screenshot attaches it (text pastes stay the browser's own)
 inp.addEventListener('paste', function (e) {
   var it = (e.clipboardData && e.clipboardData.items) || [], got = false;
@@ -2864,13 +2627,6 @@ function fillSettings(f, c) {
   var get = {};   // key -> function returning the form value
   function track(key, v, read) { orig[key] = v; get[key] = read; }
 
-  f.appendChild(el('h3', '', 'Dictation'));
-  var dlang = fld(f, 'Language', sel([['', 'auto (detect, then stick)'], ['en', 'English'], ['it', 'Italian']], mlangSel.value),
-    'pin the spoken language for the mic: auto detects on the first words and keeps it for the take');
-  dlang.onchange = function () { mlangSel.value = dlang.value; mstore(MLANG_KEY, dlang.value); };
-  var deng = fld(f, 'Engine', sel([['', 'auto (server config)'], ['local', 'this device (private)'], ['groq', 'groq cloud (better)']], mengSel.value),
-    'this device: whisper runs on this PC, audio never leaves it. groq: free cloud whisper-large-v3-turbo, noticeably better \u2014 using it sends your voice to Groq');
-  deng.onchange = function () { mengSel.value = deng.value; mstore(MENG_KEY, deng.value); };
   f.appendChild(el('h3', '', 'Model'));
   var phold = el('div'); f.appendChild(phold);
   function drawProfiles(c) {   // c: {profiles, profile, profile_modified}; redrawn after creating profiles
@@ -3269,6 +3025,10 @@ function fillSettings(f, c) {
   track('num_ctx', c.num_ctx, function () { return Number(ctxn.value); });
   var vis = sw(f, 'Model can see images', c.vision);
   track('vision', !!c.vision, function () { return vis.checked; });
+  if ('think' in c) {   // an older server has no thinking levels: no field, nothing saved
+    var thk = fld(f, 'Thinking level', sel(THINK, thinkNorm(c.think)), 'project default; a chat can override it with the pill next to its model');
+    track('think', thinkNorm(c.think), function () { return thk.value; });
+  }
   var czone = el('div'); f.appendChild(czone);   // 'Create profiles from presets'
   function needsAcct(p) {
     var n = p.needs;
@@ -3556,6 +3316,41 @@ function openChatModel() {
 }
 $('#model').onclick = openChatModel;
 $('#model').style.cursor = 'pointer';
+
+// ---- this chat's thinking level: /api/chat/<id>/think {level}; /api/state carries
+// think + think_effective. A server without it (no 'think' in the state, or a 404
+// on POST) gets no control at all.
+var THINK = [['auto', 'auto'], ['off', 'off'], ['low', 'low'], ['medium', 'mid'], ['high', 'high'], ['max', 'max']];
+var thinkPost = null;   // the chat whose POST is in flight: refreshState must not undo that pick
+function thinkNorm(v) { v = String(v || 'auto'); return THINK.some(function (t) { return t[0] === v; }) ? v : 'auto'; }
+function thinkLabel(v) { var t = THINK.filter(function (x) { return x[0] === v; })[0]; return t ? t[1] : String(v || ''); }
+function thinkShow(on) { $('#thinkw').hidden = !on; }
+function thinkPaint(level, eff) {
+  var lv = thinkNorm(level), e = eff ? String(eff) : '', s = $('#thinklvl'), w = $('#thinkw');
+  s.value = lv; s.dataset.v = lv;
+  w.title = 'thinking level: ' + thinkLabel(lv) + (e && e !== lv ? ' \u2192 ' + thinkLabel(e) : '') + (lv === 'auto' ? ' (project default)' : ' \u00B7 this chat');
+  w.classList.toggle('set', lv !== 'auto');
+}
+function thinkSync(s) {
+  if (!s || !('think' in s)) { thinkShow(false); return; }
+  thinkShow(true);
+  if (thinkPost !== chat) { thinkPaint(s.think, s.think_effective); }
+}
+function thinkSet() {
+  var id = chat, s = $('#thinklvl'), was = s.dataset.v || 'auto';
+  function fail(t) { if (id === chat) { thinkPaint(was); info('thinking level not changed: ' + t, 'info err'); } }
+  thinkPost = id;
+  api('POST', '/api/chat/' + encodeURIComponent(id) + '/think', { level: s.value }).then(function (r) {
+    if (thinkPost === id) { thinkPost = null; }
+    if (r._status === 404) { thinkShow(false); return; }   // older server: no such endpoint
+    if (!r.ok) { fail(r.error || 'HTTP ' + r._status); return; }
+    if (id === chat) { thinkPaint(r.level, r.effective); }
+  }).catch(function (e) {
+    if (thinkPost === id) { thinkPost = null; }
+    fail(/fetch|network/i.test(String(e && e.message)) ? 'could not reach the PC' : String((e && e.message) || e));
+  });
+}
+$('#thinklvl').onchange = thinkSet;
 
 function boot() { if (es) { es.close(); es = null; } showPlan([]); batches = {}; return refreshState().then(loadHistory).then(function () { connect(histSeq); }); }
 // missed events are gone (ring overflow, restart, a slow tab lost some): rebuild

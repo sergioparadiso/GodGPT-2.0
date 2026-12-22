@@ -1,0 +1,49 @@
+name: godgpt_phone
+description: "GodGPT phone companion: serves an on-device LLM to the paired GodGPT PC over the LAN."
+publish_to: 'none'
+
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.12.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+
+  # On-device LLM (same constraints as LAIT, I:\rawCode\trader\mobile\pubspec.yaml:52-53).
+  flutter_gemma: 1.6.5
+  flutter_gemma_litertlm: 1.5.3
+
+  # UI shell.
+  webview_flutter: ^4.14.1
+  webview_flutter_android: ^4.14.1
+
+  # Storage.
+  flutter_secure_storage: ^11.0.0
+  shared_preferences: ^2.5.5
+  path_provider: ^2.1.5
+
+  # Picking a local .litertlm model (same package as LAIT).
+  file_picker: ^12.1.1
+
+  # Link taps in transcript rows (B3).
+  url_launcher: ^6.3.0
+
+  # Pairing, device identity, networking, background service.
+  crypto: ^3.0.7
+  device_info_plus: ^13.2.0
+  flutter_foreground_task: ^11.0.1
+  network_info_plus: ^8.2.1
+  connectivity_plus: ^7.3.1
+  flutter_markdown_plus: ^1.1.0
+  markdown: ^7.4.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

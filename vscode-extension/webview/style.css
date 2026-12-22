@@ -220,6 +220,13 @@ body {
   outline: none;
 }
 .modelmenu.sending { opacity: 0.7; }
+/* per-chat thinking level (core.js openThinkMenu): same menu, narrower */
+.thinkchip { cursor: pointer; }
+.thinkchip:focus-visible, .modelchip:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder, #007fd4);
+  outline-offset: 1px;
+}
+.thinkmenu { width: 220px; }
 .modelmenulist { display: flex; flex-direction: column; }
 .modelmenu .tabmenuit { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 0 auto; }
 .modelmenunote { padding: 4px 14px; font-size: 11px; opacity: 0.85; overflow-wrap: anywhere; }
@@ -1109,13 +1116,6 @@ details.apdiff > summary { cursor: pointer; color: var(--vscode-descriptionForeg
 /* mic sits beside the attach button: same footprint, and a pulsing red ring
    while it listens so "recording" is unmistakable */
 .row .micbtn { align-self: flex-end; margin-bottom: 4px; }
-.miclang {
-  align-self: flex-end; margin-bottom: 4px; font-size: 11px;
-  background: var(--vscode-input-background, #3c3c3c);
-  color: var(--vscode-input-foreground, #ccc);
-  border: 1px solid var(--vscode-input-border, #454545);
-  border-radius: 4px; padding: 2px 2px; height: 22px; cursor: pointer;
-}
 .micbtn.rec {
   color: var(--vscode-errorForeground, #e51400);
   border-color: var(--vscode-errorForeground, #e51400);
@@ -2205,6 +2205,7 @@ body.vscode-high-contrast .hdr-mid .tab.on {
 /* ---- pinned live worker strip (Chat tab) ---- */
 .workerstrip {
   flex: 0 0 auto;
+  order: -1;   /* stay above the log even if appended after it (e.g. a re-attach) */
   margin: 6px 12px 0;
   border: 1px solid var(--vscode-panel-border, #3c3c3c);
   border-left: 2px solid var(--vscode-charts-purple, #b180d7);

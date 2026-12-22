@@ -7,6 +7,7 @@ import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import { checkForUpdates, onUpdateStatus, lastUpdateStatus, UpdateStatus } from './updater';
+import { registerPairing } from './pairing';
 
 /** Last-resort interpreter: the Microsoft Store build, if installed.
  *  Override with the godgpt2.pythonPath setting. */
@@ -21,6 +22,7 @@ interface Settings {
   extraArgs: string;
   autoStart: boolean;
   liveWebview: boolean;
+  phonePairing: boolean;
 }
 
 /** Exit code the server uses to ask for a respawn (godgpt/restart.py). */
@@ -31,6 +33,7 @@ let panelPort = 0;
 let sidebarView: vscode.WebviewView | undefined;  // the activity-bar chat view, once resolved
 let serverProc: ChildProcess | undefined;
 let startedPort = 0;   // port our own serverProc was started on (0 = none)
+let startedPython: { exe: string; pre: string[] } | undefined; // interpreter our serverProc uses
 let chosenPort = 0;    // port this window's panels talk to (ours or a matching server's)
 let stderrTail = '';
 let extCtx: vscode.ExtensionContext | undefined;
@@ -45,7 +48,8 @@ function settings(): Settings {
     repoPath: (c.get<string>('repoPath', '') || '').trim(),
     extraArgs: (c.get<string>('extraArgs', '') || '').trim(),
     autoStart: c.get<boolean>('autoStart', true),
-    liveWebview: c.get<boolean>('liveWebview', true)
+    liveWebview: c.get<boolean>('liveWebview', true),
+    phonePairing: c.get<boolean>('phonePairing', false)
   };
 }
 
@@ -213,7 +217,11 @@ function startServer(s: Settings, repo: string, py: { exe: string; pre: string[]
     ...py.pre,
     '-m', 'godgpt',
     '--serve',
+    // The main listener is ALWAYS loopback-only. With phone pairing (opt-in,
+    // protocol v1.1) the server itself opens a separate TLS LAN listener
+    // (phone_pair_port, default 8723) - the main port is never LAN-reachable.
     '--host', '127.0.0.1',
+    ...(s.phonePairing ? ['--pairing'] : []),
     '--port', String(port),
     // Jail to THIS window's project explicitly: cwd alone used to decide the
     // root, which silently pointed the agent at the wrong folder.
@@ -230,6 +238,7 @@ function startServer(s: Settings, repo: string, py: { exe: string; pre: string[]
   });
   serverProc = proc;
   startedPort = port;
+  startedPython = py;
   proc.stderr?.setEncoding('utf8');
   proc.stderr?.on('data', d => {
     stderrTail = (stderrTail + d).slice(-4000);
@@ -953,6 +962,13 @@ export function activate(context: vscode.ExtensionContext): void {
       webviewOptions: { retainContextWhenHidden: true }
     })
   );
+  // Phone pairing: godgpt2.pairPhone / managePhones, pending-pair poller,
+  // status bar count, restart prompt when godgpt2.phonePairing changes.
+  registerPairing(context, {
+    port: () => chosenPort || panelPort || startedPort,
+    restart: () => restartServer(context),
+    python: () => startedPython || resolvePython(settings())
+  });
   // Background update check (throttled, silent unless a newer release exists).
   // Delayed so it never competes with the server start on activation.
   context.subscriptions.push(onUpdateStatus(postUpdateStatus));

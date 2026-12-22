@@ -15,6 +15,8 @@ Plain stdlib HTTP + Server-Sent Events (CORS open, for local dev):
   POST /api/chat/fork {from, upto? | turn?, key?} — copy a chat (up to a turn) into a new one
   POST /api/chat/cut {session?, turn, key?} — archive the chat, then drop what follows the turn
   POST /api/transcribe {audio, name?, mime?} — voice dictation -> text (stt.py chain)
+  POST /api/dictate {action: start|poll|stop, language?, id?} — live dictation from this
+       PC's microphone (winspeech.py); pages open on this PC only, never a phone
 Parallel chats: /api/state, /api/run, /api/steer, /api/stop, /api/events,
 /api/history, /api/agents[/id], /api/session/new|open all take an
 optional session (query or body, default "main"; unknown id -> 404; /api/agents
@@ -45,6 +47,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__, llm
+from . import media as _media
 from .media import MIME_BY_EXT
 
 _IMG_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
@@ -155,6 +158,7 @@ from .serve_cmds import (
     _state_payload,
     chat_model_id, chat_model_payload, chat_run_start, load_chat_override,
     load_chat_swarm, save_chat_swarm,
+    chat_think_id, chat_think_payload, set_chat_think,
     project_changed, set_chat_model,
     _roles_payload,
     _config_payload,
@@ -1184,7 +1188,8 @@ def rs_running() -> bool:
         return False
 
 def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str = "",
-               phone_hub: bool = False, use_tls: bool = False):
+               phone_hub: bool = False, use_tls: bool = False, pairing: bool = False,
+               pair_port=None):
     """Serve the agent on http://host:port until Ctrl+C. Returns None, or
     {"switch_root": dir} when the phone page switched folders: the caller
     (cli.py) then builds a Ctx for that folder and serves it on the same port.
@@ -1193,6 +1198,10 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
     when that port is free, retrying while it is taken (cli --serve, so every
     VS Code window can host it; the first one wins, the next takes over when
     it closes). Only the hub follows the phone's folder switches.
+    pairing: phone pairing (docs/PHONE_PAIRING.md, v1.1) - UDP discovery,
+    /api/pair/* and a second, always-TLS listener on 0.0.0.0:pair_port
+    (None = cfg.phone_pair_port, 8723) that phones talk to; the main bind
+    (e.g. the extension's plain-http loopback) is left as it is.
 
     Several chats live side by side: `chats` maps a chat id to its own Ctx,
     ServeUI, agent, run queue and worker thread, all on the ONE shared cfg (one
@@ -1201,6 +1210,7 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
     client that never sends ?session= keeps talking to it unchanged."""
     from .agent import Agent, Ctx, _title_of, session_path
     from . import restart as rs
+    from . import discovery as _discovery, pairing as _pairing
 
     MAX_CHATS = 8   # a chat costs a thread plus a full context window on one GPU
     # Remote access: bound to anything but loopback, every request from another
@@ -1222,9 +1232,16 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
     #  - on the phone hub (a VS Code window's server) the server must stay
     #    where it is, so it starts a GodGPT server in that folder and attaches.
     attach = {"port": 0, "root": "", "gen": 0}
+    # paired phones (LAN listener) switch on their own: the browser phone page
+    # and the VS Code webview stay where they are
+    lan_attach = {"port": 0, "root": "", "gen": 0}
     switch_state = {"root": ""}
     spawned: dict = {}   # root -> Popen the hub started (one per folder)
     login_limit = LoginLimiter()   # phone user+password: slows guessing down
+    # phone pairing (docs/PHONE_PAIRING.md v1.1): phones use the separate LAN
+    # listener started below, so any main bind works (loopback included)
+    pair_on = bool(pairing)
+    pair_store = _pairing.PairStore() if pair_on else None   # .fp set once the LAN listener runs
     closing = threading.Event()   # tells open SSE streams to end
     note_recent_folder(ctx.root)
     chats: dict = {}
@@ -2088,6 +2105,20 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
         def log_message(self, *a):  # keep the console clean
             pass
 
+        def setup(self):
+            # v1.1: the LAN pairing listener does its TLS handshake lazily, in
+            # this thread (do_handshake_on_connect=False), so a silent LAN
+            # client would pin the thread forever. A socket timeout set before
+            # the first byte covers the handshake and the request read. SSE is
+            # unaffected: it only blocks on writes and re-arms its own 120 s
+            # deadline in _sse once the request is parsed.
+            if getattr(self.server, "pair_lan", False):
+                try:
+                    self.request.settimeout(_pairing.LAN_IO_TIMEOUT)
+                except OSError:
+                    pass
+            super().setup()
+
         def _cors(self):
             # NOT a blanket "*": this server has no auth and holds an API key.
             # Only the extension webview and localhost pages may READ it —
@@ -2147,7 +2178,8 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
             Sent from loopback with no Origin, so that server's gates treat
             it as a local native client. Upstream gone: detach and say so."""
             import http.client
-            port_, gen = attach["port"], attach["gen"]
+            fwd = self._fwd()
+            port_, gen = fwd["port"], fwd["gen"]
             sse = urlsplit(self.path).path == "/api/events"
             try:
                 up = http.client.HTTPConnection("127.0.0.1", port_, timeout=130 if sse else 600)
@@ -2155,8 +2187,8 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                 up.request(method, self.path, body=body or None, headers=hdrs)
                 r = up.getresponse()
             except OSError:
-                gone = attach["root"]
-                attach.update(port=0, root="", gen=gen + 1)
+                gone = fwd["root"]
+                fwd.update(port=0, root="", gen=gen + 1)
                 self._send(502, {"ok": False, "error": f"the GodGPT server for {gone} is not "
                                  "running any more: back to this server's folder"})
                 return
@@ -2172,7 +2204,7 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                 if not sse:
                     self.wfile.write(r.read())
                     return
-                while not closing.is_set() and attach["gen"] == gen:
+                while not closing.is_set() and fwd["gen"] == gen:
                     chunk = r.read1(65536)
                     if not chunk:
                         break
@@ -2189,26 +2221,52 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
             attaching elsewhere never redirects the VS Code webview."""
             return getattr(self.server, "phone_facing", True)
 
+        def _fwd(self) -> dict:
+            """Where this listener's phone is attached (port 0 = this server)."""
+            return lan_attach if self._lan() else attach
+
         def _attached(self, path: str) -> bool:
             """This request goes to the attached server (not the folder list)."""
-            return bool(attach["port"]) and self._phone() and path.startswith("/api/") and \
+            return bool(self._fwd()["port"]) and self._phone() and path.startswith("/api/") and \
                 path not in ("/api/folders", "/api/folder")
 
         def _remote_authed(self) -> bool:
             """The request carries the valid remote token (cookie, Bearer or ?t=)."""
             q = parse_qs(urlsplit(self.path).query)
-            return token_ok(request_token(self.headers, q), remote_tok)
+            tok = request_token(self.headers, q)
+            # a paired phone's own device token opens the same doors (pairing.py)
+            return token_ok(tok, remote_tok) or bool(_pairing.device_for_token(tok))
 
         def _gate(self) -> bool:
             """Remote-access gate, run before ANY route: a client on this machine
             passes as before; anything else needs the remote token. Answers 401
             itself and returns False when the request must stop here."""
             last_hit["t"] = time.time()
-            if ((is_loopback(self.client_address[0]) and not proxied(self.headers))
-                    or self._remote_authed()):
+            if not self._lan() and urlsplit(self.path).path in _pairing.OPEN_PATHS:
+                self._not_found()   # v1.1: pairing start/claim live on the LAN listener only
+                return False
+            if (not self._lan() and is_loopback(self.client_address[0])
+                    and not proxied(self.headers)):
+                # this PC - unless the Host header says a web page reached us
+                # through DNS rebinding (evil.example -> 127.0.0.1)
+                if _pairing.loopback_host(self.headers.get("Host")) or self._remote_authed():
+                    return True
+                self._send(403, {"ok": False, "error": "a local request must address localhost, "
+                                 "127.0.0.1 or [::1] (Host header)"})
+                return False
+            if self._remote_authed():
                 return True
             path = urlsplit(self.path).path
-            if self.command == "POST" and path == "/api/login":
+            if self._lan():
+                # v1.1: anonymous, the LAN listener reaches pairing start/claim
+                # only (404 unless --pairing, rate-limited); no password login
+                # and no login/locked page there
+                if self.command == "POST" and path in _pairing.OPEN_PATHS:
+                    return True
+                if path in ("/api/login", "/m", "/m/"):
+                    self._not_found()
+                    return False
+            elif self.command == "POST" and path == "/api/login":
                 return True   # the login itself (rate-limited in _login)
             if path in ("/m", "/m/"):
                 from .mobile import LOCKED_PAGE, LOGIN_PAGE
@@ -2217,6 +2275,88 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                 self._send(401, {"ok": False, "error": "remote access needs the token "
                                  "(open the /m?t=… link the server printed)"})
             return False
+
+        def _not_found(self) -> None:
+            """404 for a route this listener does not serve (v1.1: start/claim
+            off the LAN listener, login pages on it). A small body is drained
+            so the reply is not lost to a reset on close."""
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                n = -1
+            if 0 < n <= 65536:
+                try:
+                    self.rfile.read(n)
+                except OSError:
+                    pass
+            elif n != 0:
+                self.close_connection = True
+            self._send(404, {"ok": False, "error": "not found"})
+
+        def _pair_route(self, method: str, path: str) -> bool:
+            """Phone pairing and paired devices (pairing.api, docs/PHONE_PAIRING.md).
+            True = answered. local = this PC itself: never on the LAN pairing
+            listener, loopback, not proxied, a localhost Host header."""
+            ip = self.client_address[0]
+            prox = bool(proxied(self.headers))
+            local = self._local_pc()
+            auth = str(self.headers.get("Authorization") or "")
+            bearer = (auth[7:].strip() if auth[:7].lower() == "bearer "
+                      else request_token(self.headers, parse_qs(urlsplit(self.path).query)))
+            try:
+                blen = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                blen = -1
+            res = _pairing.api(pair_store, method, path, self._body, ip, local, pair_on, bearer,
+                               proxied=prox, body_len=blen)
+            if res is None:
+                return False
+            code, obj, hdrs = res
+            if code == 413:
+                self.close_connection = True   # the body was never read
+            self._send(code, obj, headers=hdrs)
+            return True
+
+        def _lan(self) -> bool:
+            """This request came in on the LAN pairing listener (v1.1): never
+            trusted as this PC, whatever its source address says."""
+            return bool(getattr(self.server, "pair_lan", False))
+
+        def _local_pc(self) -> bool:
+            return (not self._lan() and is_loopback(self.client_address[0])
+                    and not proxied(self.headers)
+                    and _pairing.loopback_host(self.headers.get("Host")))
+
+        def _mic_ok(self) -> bool:
+            """May this request open this PC's microphone? Only a page open on
+            this PC: _local_pc, no trace of any proxy or tunnel (a wider net
+            than proxied(): cloudflared, ngrok, Via), and an allowlisted Origin.
+            The Origin is REQUIRED: another GodGPT server's _proxy relays a
+            phone from loopback with no forwarding header and no Origin."""
+            for h in self.headers.keys():
+                if h.lower().startswith(("x-forwarded", "forwarded", "x-real-", "x-original-",
+                                         "x-client-ip", "true-client-ip", "via", "cf-",
+                                         "cdn-loop", "tailscale-", "ngrok-")):
+                    return False
+            return self._local_pc() and _origin_allowed(self.headers.get("Origin"))
+
+        def _dictate(self, body: dict) -> None:
+            """POST /api/dictate: always HTTP 200, {ok: false, error} on refusal."""
+            from . import winspeech
+            if not self._mic_ok():
+                self._send(200, {"ok": False, "error": "dictation with the PC microphone only "
+                                 "works from a page open on this PC"})
+                return
+            action = body.get("action")
+            if action == "start":
+                res = winspeech.start(body.get("language"))
+            elif action == "poll":
+                res = winspeech.poll(body.get("id"))
+            elif action == "stop":
+                res = winspeech.stop(body.get("id"))
+            else:
+                res = {"ok": False, "error": "action must be start, poll or stop"}
+            self._send(200, res)
 
         def _login(self) -> None:
             """POST /api/login {user, password}: the phone's sign-in form. A
@@ -2302,9 +2442,14 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                 q = parse_qs(urlsplit(self.path).query)
                 if (q.get("t") or [""])[0]:
                     self.send_response(303)
-                    if token_ok(q["t"][0], remote_tok):
+                    given = q["t"][0]
+                    # the remote token, or a paired phone's device token: the
+                    # cookie then holds that same token
+                    keep = remote_tok if token_ok(given, remote_tok) else (
+                        given if _pairing.device_for_token(given) else "")
+                    if keep:
                         self.send_header("Set-Cookie",
-                                         f"{REMOTE_COOKIE}={remote_tok}; Path=/; HttpOnly; "
+                                         f"{REMOTE_COOKIE}={keep}; Path=/; HttpOnly; "
                                          "SameSite=Strict; Max-Age=31536000")
                     self.send_header("Location", "/m")
                     self.send_header("Cache-Control", "no-store")
@@ -2314,6 +2459,8 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                     return
                 from .mobile import PAGE
                 self._send_html(200, PAGE)
+                return
+            if path.startswith(("/api/pair/", "/api/devices")) and self._pair_route("GET", path):
                 return
             if self._attached(path):
                 self._proxy("GET")
@@ -2337,6 +2484,12 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                     self._send(404, {"ok": False, "error": "no such chat"})
                     return
                 self._send(200, chat_model_payload(c["ctx"], c["id"]))
+            elif chat_think_id(path):
+                c = self._chat(chat_think_id(path))
+                if c is None:
+                    self._send(404, {"ok": False, "error": "no such chat"})
+                    return
+                self._send(200, chat_think_payload(c["ctx"]))
             elif path == "/api/chats":
                 self._send(200, {"ok": True, "chats": chat_list()})
             elif path == "/api/config":
@@ -2580,7 +2733,7 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                 # the phone's folder switcher: folders GodGPT ran in (and runs
                 # in right now), plus the "folders" config list
                 running = local_servers(skip_port=self.server.server_address[1])
-                cur = attach["root"] or str(ctx.root)
+                cur = self._fwd()["root"] or str(ctx.root)
                 rows = folder_choices(ctx.cfg, cur, running=running, home=str(ctx.root))
                 self._send(200, {"ok": True, "current": cur, "folders": rows})
             elif path in ("/", ""):
@@ -2700,6 +2853,8 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                          or same_host_origin(origin, self.headers.get("X-Forwarded-Host")))):
                 self._send(403, {"ok": False, "error": "cross-origin request blocked"})
                 return
+            if path.startswith("/api/devices/") and self._pair_route("DELETE", path):
+                return
             if path == "/api/providers/custom":
                 from . import providers
                 pid = (parse_qs(urlsplit(self.path).query).get("id") or [""])[0]
@@ -2756,6 +2911,8 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                     pass
                 self._send(403, {"ok": False, "error": "cross-origin request blocked"})
                 return
+            if path.startswith(("/api/pair/", "/api/devices")) and self._pair_route("POST", path):
+                return
             try:
                 # 413 BEFORE buffering: a body over the cap must never be read
                 # into RAM (that is the whole point of _MAX_BODY). HTTP/1.0
@@ -2773,6 +2930,11 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                     raise ValueError("body must be a JSON object")
             except ValueError as e:  # includes json.JSONDecodeError
                 self._send(400, {"ok": False, "error": str(e)})
+                return
+            if path == "/api/dictate":
+                # BEFORE _attached: _proxy would relay a phone to the other
+                # server as a local client. This PC's mic is the same either way.
+                self._dictate(body)
                 return
             if self._attached(path):
                 self._proxy("POST", json.dumps(body).encode("utf-8"))
@@ -2814,8 +2976,11 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                                                     lang=lang or None, prefer=prefer,
                                                     context=carry or None)
                 if text is None:
+                    from . import winspeech
+                    # device: this client may use /api/dictate instead
                     self._send(200, {"ok": False, "error": err or "no speech backend",
-                                     "fallback": "webspeech"})
+                                     "fallback": "webspeech",
+                                     "device": self._mic_ok() and winspeech.available()})
                 else:
                     resp = {"ok": True, "text": text, "backend": backend}
                     if backend == "local" and not lang and stt.last_info.get("lang"):
@@ -2942,6 +3107,23 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                                               if txt else
                                               f"(attached audio file {name} — set audio_transcription "
                                               "in godgpt.json to transcribe it)"})
+                    elif (mime.startswith("video/") or
+                          ext in (".mp4", ".webm", ".mov", ".mkv")):
+                        import base64 as _b64
+                        try:
+                            raw = _b64.b64decode(str(m.get("data") or ""), validate=True)
+                        except Exception:
+                            raw = b""
+                        if not raw:
+                            parts.append({"type": "text",
+                                          "text": f"(attached video {name} — unreadable data)"})
+                        elif len(raw) > _media.MAX_VIDEO_BYTES:
+                            parts.append({"type": "text",
+                                          "text": f"(attached video {name} — "
+                                                  f"{len(raw) // 1_000_000} MB > "
+                                                  f"{_media.MAX_VIDEO_BYTES // 1_000_000} MB limit)"})
+                        else:
+                            parts.extend(_media.video_parts(raw, name, ctx.cfg))
                     else:
                         parts.append({"type": "text",
                                       "text": f"(attached {mime or 'unknown'} file {name} — not shown to the model)"})
@@ -3014,9 +3196,10 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
             elif path == "/api/folder" and self._phone():
                 # switch to another folder GodGPT knows (folder_choices): never
                 # an arbitrary path from the phone
+                fwd = self._fwd()
                 want = str(body.get("path") or "").strip()
                 running = local_servers(skip_port=self.server.server_address[1])
-                rows = folder_choices(ctx.cfg, attach["root"] or str(ctx.root),
+                rows = folder_choices(ctx.cfg, fwd["root"] or str(ctx.root),
                                       running=running, home=str(ctx.root))
                 row = next((r for r in rows if want and
                             os.path.normcase(r["path"]) == os.path.normcase(want)), None)
@@ -3026,17 +3209,17 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                                      "~/.godgpt/config.json"})
                     return
                 if os.path.normcase(row["path"]) == os.path.normcase(str(ctx.root)):
-                    attach.update(port=0, root="", gen=attach["gen"] + 1)   # back home
+                    fwd.update(port=0, root="", gen=fwd["gen"] + 1)   # back home
                     self._send(200, {"ok": True, "root": row["path"], "mode": "home"})
                     return
                 if row.get("port"):
-                    attach.update(port=int(row["port"]), root=row["path"], gen=attach["gen"] + 1)
+                    fwd.update(port=int(row["port"]), root=row["path"], gen=fwd["gen"] + 1)
                     self._send(200, {"ok": True, "root": row["path"], "mode": "attached",
-                                     "port": attach["port"]})
+                                     "port": fwd["port"]})
                     return
                 if getattr(self.server, "spawns", False):
                     # the hub: start a server in that folder, attach when it answers
-                    self._send(*_start_folder(row["path"]))
+                    self._send(*_start_folder(row["path"], fwd))
                     return
                 if restart_state["reason"] or switch_state["root"]:
                     self._send(409, {"ok": False, "error": "the server is already restarting"})
@@ -3056,7 +3239,7 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                         return
                     claimed.append(c)
                 switch_state["root"] = row["path"]
-                attach.update(port=0, root="", gen=attach["gen"] + 1)
+                fwd.update(port=0, root="", gen=fwd["gen"] + 1)
                 self._send(202, {"ok": True, "root": row["path"], "mode": "restart"})
 
                 def _switch():
@@ -3124,6 +3307,13 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                     self._send(404, {"ok": False, "error": "no such chat"})
                     return
                 self._send(*set_chat_model(c, body, restart_pending=bool(restart_state["reason"])))
+            elif chat_think_id(path):
+                # this chat only; no 409 when busy: the next model call uses it
+                c = self._chat(chat_think_id(path))
+                if c is None:
+                    self._send(404, {"ok": False, "error": "no such chat"})
+                    return
+                self._send(*set_chat_think(c["ctx"], body))
             elif path == "/api/chat/fork":
                 # "fork a chat from turn N" (roadmap #6): copy the source's
                 # persisted conversation (optionally only the first `upto`
@@ -3649,7 +3839,7 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
             else:
                 self._send(404, {"ok": False, "error": f"no such path: {path}"})
 
-    def _start_folder(root: str) -> tuple:
+    def _start_folder(root: str, fwd: dict) -> tuple:
         """Phone hub: start `godgpt --serve` in `root` on a free port of the
         extension's window (a VS Code window opening that folder later finds
         it), then attach once it answers for that root. -> (status, body)."""
@@ -3670,7 +3860,7 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
                     return   # it died: ~/.godgpt/phone-servers.log says why
                 for r in local_servers(ports=(free,)):
                     if os.path.normcase(r["root"]) == os.path.normcase(root):
-                        attach.update(port=free, root=r["root"], gen=attach["gen"] + 1)
+                        fwd.update(port=free, root=r["root"], gen=fwd["gen"] + 1)
                         return
                 time.sleep(0.5)
         threading.Thread(target=_wait, daemon=True, name="godgpt-folder-start").start()
@@ -3753,6 +3943,121 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
         else:
             print("remote access: no token could be saved under ~/.godgpt — every "
                   "request from another machine will be refused", flush=True)
+    pair_lan = {"srv": None, "beacon": None, "closed": False}
+    pair_lan_lock = threading.Lock()   # start (maybe on the install thread) vs shutdown
+
+    def _pair_off(why, installing=False):
+        # also in GET /api/pair/pending, so VS Code can say why no phone finds this PC
+        pair_store.off, pair_store.installing = why, installing
+        print(f"phone pairing: OFF - {why}", flush=True)
+
+    def _pair_host() -> str:
+        """Root of another GodGPT on this PC whose pairing is on, or ''."""
+        import urllib.request as _ur
+        for r in local_servers(skip_port=srv.server_address[1]):
+            try:
+                with _ur.urlopen(f"http://127.0.0.1:{r['port']}/api/pair/pending", timeout=2) as a:
+                    if not json.loads(a.read() or b"{}").get("off"):
+                        return r["root"]
+            except (OSError, ValueError):   # 404: pairing is off there
+                continue
+        return ""
+
+    def _pair_wait(why):
+        """The port is taken. By another GodGPT window: fine, it serves the
+        phones for all folders. Retry, because that window may close."""
+        last = None
+        while True:
+            holder = _pair_host()
+            if holder != last:
+                last = holder
+                if holder:
+                    pair_store.off, pair_store.installing = "", False
+                    print(f"phone pairing: served by the GodGPT for {holder}", flush=True)
+                else:
+                    _pair_off(why)
+            if hub_stop.wait(15):
+                return
+            why = _start_pair_lan()
+            if not why:
+                return
+
+    def _pair_up():
+        why = _start_pair_lan()
+        if why:
+            threading.Thread(target=_pair_wait, args=(why,), daemon=True,
+                             name="godgpt-pair-wait").start()
+
+    def _start_pair_lan() -> str:
+        """'' = done (up, stopped or reported), else why the port is not ours."""
+        # v1.1: phones talk to a SECOND listener on 0.0.0.0:<pair_port>, always
+        # TLS with the self-signed phone cert (made if missing). The main bind
+        # stays what it is, so the extension's plain-http loopback keeps working
+        # even with phone_https on. Its requests are never trusted as this PC.
+        if pair_port is None:
+            pport = int(getattr(ctx.cfg, "phone_pair_port", 8723) or 8723)
+        else:
+            pport = int(pair_port)
+        with pair_lan_lock:
+            if pair_lan["closed"]:
+                return ""   # the server stopped meanwhile
+            # no hosts: the phone pins the fingerprint, so the cert is not renewed
+            # just because this PC got another LAN address
+            lan_ctx = phone_ssl_context(())
+            lan_fp = _pairing.cert_fingerprint() if lan_ctx is not None else ""
+            if lan_ctx is None or not lan_fp:
+                _pair_off("TLS unavailable for the pairing listener (no certificate could be "
+                          "made under ~/.godgpt/phone_tls)")
+                return ""
+            try:
+                lan_srv = _HubServer(("0.0.0.0", pport), H)
+            except OSError as e:
+                return f"port TCP {pport} unavailable ({e}); set phone_pair_port or --pair-port"
+            lan_srv.daemon_threads = True
+            lan_srv.phone_facing = True    # follows its own folder (lan_attach)
+            lan_srv.spawns = True          # a folder not open: start a server, never restart this one
+            lan_srv.pair_lan = True
+            lan_srv.handle_error = lambda *_a: None   # TLS junk from LAN scanners: no tracebacks
+            # handshake in the request thread, so a silent client cannot stall accept()
+            lan_srv.socket = lan_ctx.wrap_socket(lan_srv.socket, server_side=True,
+                                                 do_handshake_on_connect=False)
+            pair_store.fp = lan_fp
+            pair_store.off, pair_store.installing = "", False
+            threading.Thread(target=lan_srv.serve_forever, daemon=True,
+                             name="godgpt-pair-lan").start()
+            beacon = _discovery.Beacon(_discovery.beacon_payload(
+                lan_srv.server_address[1], "https", lan_fp))
+            beacon.start()   # a taken UDP port is logged, never fatal
+            pair_lan["srv"], pair_lan["beacon"] = lan_srv, beacon
+            print(f"phone pairing: ON - phones on this network can find this PC (UDP {beacon.port}) "
+                  f"and pair over https on TCP {lan_srv.server_address[1]} (cert sha256 "
+                  f"{lan_fp[:16]}...); each request prints a 6-digit code here to compare",
+                  flush=True)
+            return ""
+
+    def _install_then_pair():
+        import sys
+        from . import optdeps
+        try:
+            err = optdeps.install("cryptography>=42", "cryptography.x509")
+            if err:
+                _pair_off(f"could not install the cryptography package ({err}). Install it for "
+                          f"{sys.executable} and restart the server")
+                return
+            _pair_up()
+        except Exception as e:   # a daemon thread: report it, or pairing dies silently
+            _pair_off(f"{type(e).__name__}: {e}")
+
+    if pair_on:
+        from . import optdeps as _optdeps
+        if _optdeps.importable("cryptography.x509"):
+            _pair_up()
+        else:
+            # turning pairing on is the opt-in; in the background, because
+            # /health must answer while pip downloads
+            _pair_off("installing the cryptography package (first time only)", installing=True)
+            threading.Thread(target=_install_then_pair, daemon=True,
+                             name="godgpt-pair-install").start()
     # dev mode: restart onto new code automatically when godgpt/*.py changes
     # (cfg auto_restart; the full preflight/idle/resume safety machinery applies)
     if getattr(ctx.cfg, "auto_restart", False):
@@ -3879,8 +4184,23 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            from . import winspeech
+            winspeech.shutdown()   # the mic never outlives the server
+        except Exception:
+            pass
         srv.server_close()
         hub_stop.set()
+        with pair_lan_lock:
+            pair_lan["closed"] = True
+        if pair_lan["beacon"] is not None:
+            pair_lan["beacon"].stop()
+        if pair_lan["srv"] is not None:
+            try:
+                pair_lan["srv"].shutdown()
+                pair_lan["srv"].server_close()
+            except Exception:
+                pass
         if hub["srv"] is not None:
             try:
                 hub["srv"].shutdown()

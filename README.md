@@ -1,7 +1,7 @@
 # GodGPT2
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Self-test](https://img.shields.io/badge/self--test-317%2F317-brightgreen)](docs/REFERENCE.md#self-test)
+[![Self-test](https://img.shields.io/badge/self--test-333%2F333-brightgreen)](docs/REFERENCE.md#self-test)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-blue)](#try-it)
 
 **An AI coding agent that turns any model into a team.**
@@ -48,6 +48,16 @@ questions, retries hiccups, and you wake up to finished work and a summary.
 ![Three phones: a live streamed run, the worker swarm with per-worker status, and the chats drawer](phone-mockup.png)
 
 `python -m godgpt --phone` prints a token link: open it on your phone and you get the same chat, the same approvals, and the live worker strip — streamed over SSE from your own PC. No app store, no cloud, nothing leaves your network.
+
+## Android app (APK)
+
+**[Download `godgpt-phone.apk`](https://github.com/sergioparadiso/GodGPT-2.0/releases/latest/download/godgpt-phone.apk)** (about 170 MB, from the [latest release](https://github.com/sergioparadiso/GodGPT-2.0/releases/latest)) — a native chat with your PC: steering, images, worker cards, plan, past conversations, a model and thinking level per chat.
+
+1. Open the APK on your phone and allow installing from this source when Android asks.
+2. In VS Code turn on the setting `godgpt2.phonePairing`.
+3. Open the app on the same Wi-Fi: it finds your PC by itself. Tap *Pair*, check that the 6-digit code matches the one VS Code shows, and click *Allow*. From then on it reconnects on its own.
+
+The app can also share an on-device Gemma model (LiteRT-LM) with your PC as the model profile `phone`. Pairing runs over pinned TLS on TCP 8723, with discovery on UDP 8721; see [docs/PHONE_PAIRING.md](docs/PHONE_PAIRING.md). Build it yourself with `cd phone-app; flutter build apk --release` (source in [`phone-app/`](phone-app/)).
 
 ## Proof
 

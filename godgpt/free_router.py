@@ -256,8 +256,11 @@ def is_free_model(model) -> bool:
 
 
 def _new_provider(ep, cfg):
-    """One preset's client (tests replace this with a fake)."""
-    return llm.OpenAIProvider(ep, cfg)
+    """One preset's client (tests replace this with a fake). The free pool
+    never gets a thinking level (reasoning_effort & co.): no_think."""
+    p = llm.OpenAIProvider(ep, cfg)
+    p.no_think = True
+    return p
 
 
 def _spent_429(err, msg) -> bool:

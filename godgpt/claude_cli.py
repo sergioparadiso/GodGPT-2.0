@@ -173,6 +173,7 @@ class ClaudeCliProvider:
 
     style = "claude"
     native = False
+    sees_images = True   # image parts ride as base64 blocks even in text mode (_IMG_MAX)
     auto = False
     downgraded = False
 
@@ -281,11 +282,21 @@ class ClaudeCliProvider:
             argv += ["--input-format", "stream-json"]
         return argv
 
+    def _env(self):
+        """The CLI's environment for this chat's thinking level: MAX_THINKING_TOKENS
+        (off=0 .. max=63999); 'auto' = None, the inherited environment as before."""
+        from .llm import CLAUDE_THINK_TOKENS, think_for
+        n = CLAUDE_THINK_TOKENS.get(think_for(self))
+        if n is None:
+            return None
+        return {**os.environ, "MAX_THINKING_TOKENS": str(n)}
+
+
     def _run_proc(self, prompt: str, on_delta, interrupt, on_reasoning=None) -> tuple[str, dict, int, int]:
         try:
             proc = subprocess.Popen(self._argv(resume=self._sent > 0), stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    cwd=None, env=None)
+                                    cwd=None, env=self._env())
         except OSError as e:
             raise ProviderError(
                 f"cannot start Claude CLI ({self.cfg.claude_command!r}): {e} — "

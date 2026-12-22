@@ -556,8 +556,12 @@
   // shared pipeline for the attach button AND clipboard pastes
   function addImageFiles(files) {
     Array.prototype.forEach.call(files, function (f) {
+      if (/^video\//.test(f.type || '') && f.size > 64 * 1024 * 1024) {
+        toast(f.name + ' is over the 64 MB video limit — trim it first', 'err');
+        return;
+      }
       var entry = {
-        name: f.name || 'pasted-image',
+        name: f.name || (/^video\//.test(f.type || '') ? 'pasted-video' : 'pasted-image'),
         mime: f.type || 'application/octet-stream',
         data: '', loading: true
       };
@@ -597,11 +601,11 @@
     // often shows up ONLY under items[] (kind 'file') — reading files alone
     // silently dropped pasted screenshots there.
     Array.prototype.forEach.call(cd.files || [], function (f) {
-      if (f && /^image\//.test(f.type || '')) { imgs.push(f); }
+      if (f && /^(image|video)\//.test(f.type || '')) { imgs.push(f); }
     });
     if (!imgs.length && cd.items) {
       Array.prototype.forEach.call(cd.items, function (it) {
-        if (it && it.kind === 'file' && /^image\//.test(it.type || '')) {
+        if (it && it.kind === 'file' && /^(image|video)\//.test(it.type || '')) {
           var f = it.getAsFile && it.getAsFile();
           if (f) { imgs.push(f); }
         }
@@ -613,7 +617,7 @@
       // clipboard images often have no name — give them a sane one
       if (f.name && f.name !== 'image.png') { return f; }
       try {
-        return new File([f], f.name || ('pasted-image-' + (state.pending.length + i + 1) +
+        return new File([f], f.name || ('pasted-' + String(f.type || 'image/png').split('/')[0] + '-' + (state.pending.length + i + 1) +
           '.' + String(f.type || 'image/png').split('/')[1]), { type: f.type });
       } catch (err) { return f; }
     }));

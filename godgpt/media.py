@@ -58,7 +58,8 @@ def transcribe_audio(data: bytes, name: str, cfg, lang: str | None = None,
                      prompt: str | None = None) -> str | None:
     """Transcribe audio bytes with an OpenAI-compatible speech endpoint
     (cfg.audio_transcription = {base_url, api_key, model}). Returns the text,
-    or None when unconfigured/failed — the caller keeps the stub note.
+    "" when the endpoint answered but heard no speech, or None when
+    unconfigured/failed — the caller keeps the stub note.
     lang (BCP-47 short code) pins the spoken language when the caller knows it."""
     at = getattr(cfg, "audio_transcription", None) or {}
     base = str(at.get("base_url") or "").rstrip("/")
@@ -91,13 +92,14 @@ def transcribe_audio(data: bytes, name: str, cfg, lang: str | None = None,
         if at.get("api_key"):
             req.add_header("Authorization", f"Bearer {at['api_key']}")
         with urllib.request.urlopen(req, timeout=120) as r:
-            txt = str(_json.loads(r.read().decode("utf-8", "replace")).get("text") or "").strip()
+            txt = _json.loads(r.read().decode("utf-8", "replace"))["text"]
+        if not isinstance(txt, str):
+            return None     # malformed answer: a failure, not silence
         # whisper answers silence with "Thank you." — the CLI /audio attach
         # path must not feed that to the model either (lazy import: stt
         # imports media lazily too, so no import cycle)
         from .stt import strip_hallucination
-        txt = strip_hallucination(txt)
-        return txt or None
+        return strip_hallucination(txt.strip())
     except Exception:
         return None
 
@@ -225,6 +227,102 @@ def image_part(path: Path | str, max_edge: int = MAX_IMAGE_EDGE) -> dict:
                          f"convert it to jpg/png or crop it first")
     b64 = base64.b64encode(data).decode("ascii")
     return {"type": "image", "data_url": f"data:{mime};base64,{b64}", "name": p.name, "bytes": len(data)}
+
+
+MAX_VIDEO_BYTES = 64_000_000
+VIDEO_FRAME_MAX = 4           # frames per attached video; more floods history
+VIDEO_BUDGET_S = 120          # wall-clock cap for one video_parts call: ffmpeg
+                              # extract + frames + stt must not blow worker timeouts
+
+
+def video_parts(raw: bytes, name: str, cfg=None) -> list:
+    """Video -> message parts: up to VIDEO_FRAME_MAX stills (ffmpeg, evenly
+    spaced) + a transcription of its audio track when one is present.
+    No ffmpeg (or a corrupt file) -> a single text note, never an exception."""
+    import shutil
+    import subprocess
+    import tempfile
+    import time
+
+    def note(msg):
+        return [{"type": "text", "text": f"[video {name} — {msg}]"}]
+
+    t0 = time.monotonic()
+
+    def over_budget():
+        # worst case is minutes of synchronous ffmpeg + stt; cap it so a
+        # worker/HTTP timeout cannot fire mid-call
+        return time.monotonic() - t0 >= VIDEO_BUDGET_S
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return note("ffmpeg not installed — frames could not be extracted")
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / ("src" + (Path(name).suffix or ".mp4"))
+            src.write_bytes(raw)
+            frames = []
+            # duration first: space frames evenly instead of grabbing the head
+            dur = 0.0
+            try:
+                out = subprocess.run(
+                    [ffmpeg, "-i", str(src), "-hide_banner"], capture_output=True,
+                    text=True, timeout=30).stderr
+                import re as _re
+                m = _re.search(r"Duration:\s*(\d+):(\d+):([\d.]+)", out)
+                if m:
+                    dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+            except Exception:
+                pass
+            truncated = False
+            for i in range(VIDEO_FRAME_MAX):
+                if over_budget():
+                    truncated = True
+                    break
+                ts = (dur * (i + 0.5) / VIDEO_FRAME_MAX) if dur > 0 else i * 2
+                dst = Path(td) / f"f{i}.jpg"
+                try:
+                    r = subprocess.run(
+                        [ffmpeg, "-y", "-ss", str(ts), "-i", str(src),
+                         "-frames:v", "1", "-vf", f"scale='min({MAX_IMAGE_EDGE},iw)':-2",
+                         "-q:v", "4", str(dst)],
+                        capture_output=True, timeout=60)
+                except Exception:
+                    continue
+                if r.returncode == 0 and dst.is_file() and dst.stat().st_size:
+                    frames.append(dst.read_bytes())
+            parts = [{"type": "text",
+                      "text": f"[video {name} — {len(frames)} frame(s) below, "
+                              f"evenly spaced over {dur:.0f}s]"}] if frames else []
+            for i, fb in enumerate(frames):
+                parts.append({"type": "image",
+                              "data_url": "data:image/jpeg;base64,"
+                                          + base64.b64encode(fb).decode("ascii"),
+                              "name": f"{name} frame {i + 1}"})
+            if cfg is not None and not truncated and not over_budget():
+                wav = Path(td) / "audio.wav"
+                try:
+                    r = subprocess.run(
+                        [ffmpeg, "-y", "-i", str(src), "-vn", "-ac", "1",
+                         "-ar", "16000", str(wav)], capture_output=True, timeout=120)
+                except Exception:
+                    r = None
+                if r is not None and r.returncode == 0 and wav.is_file() and wav.stat().st_size > 44:
+                    if over_budget():
+                        truncated = True
+                    else:
+                        from . import stt
+                        txt, _b, _e = stt.transcribe(wav.read_bytes(), "audio/wav", name, cfg)
+                        if txt:
+                            parts.append({"type": "text",
+                                          "text": f"[transcription of video {name} audio]\n{txt}"})
+            if truncated:
+                parts.append({"type": "text",
+                              "text": f"[video processing stopped: time budget exhausted "
+                                      f"after {int(time.monotonic() - t0)}s — try a shorter clip]"})
+            return parts or note("no frames extracted")
+    except Exception as e:
+        return note(f"frame extraction failed: {e}")
 
 
 def media_note(path: Path | str, shown: bool) -> str:

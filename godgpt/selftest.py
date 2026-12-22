@@ -232,6 +232,174 @@ def chat_endpoint_override_resolution():
 
 
 @check
+def think_level_parsing():
+    """Thinking levels: aliases, the legacy ollama bool, the project default."""
+    import types
+    from .config import parse_think, think_level, effective_think
+    assert parse_think(None) == parse_think("") == parse_think("auto") == parse_think(" AUTO ") == "auto"
+    assert parse_think("mid") == parse_think("MID") == parse_think("medium") == "medium"
+    assert parse_think(True) == "medium" and parse_think(False) == "off"
+    for lv in ("off", "low", "medium", "high", "max"):
+        assert parse_think(lv) == lv
+    for bad in ("ultra", 3, [], {}):
+        try:
+            parse_think(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"{bad!r} accepted")
+    assert think_level("ultra") == "auto"
+    proj = types.SimpleNamespace(think=True)
+    assert effective_think("auto", proj) == "medium" and effective_think("low", proj) == "low"
+    assert effective_think("auto", types.SimpleNamespace(think=None)) == "auto"
+    assert effective_think("mid", None) == "medium"
+
+
+@check
+def think_level_provider_mapping():
+    """Ollama/OpenAI payloads and claude-cli env per level; auto = unchanged."""
+    import threading as _th
+    from . import llm, free_router
+    from . import claude_cli as _cc
+    cfg = make_cfg()
+    cfg.think = None
+    msgs = [{"role": "user", "content": "hi"}]
+
+    def pay(prov, lv, model="m"):
+        if lv is None:
+            prov.__dict__.pop("think_level", None)
+        else:
+            prov.think_level = lv
+        return prov._payload(msgs, [], model, 0.2, False)
+    o = llm.OllamaProvider(Endpoint(provider="ollama", base_url="http://127.0.0.1:9", model="qwen3",
+                                    tool_mode="prompt"), cfg)
+    assert "think" not in pay(o, None, "qwen3") and "think" not in pay(o, "auto", "qwen3")
+    assert pay(o, "off", "qwen3")["think"] is False
+    assert all(pay(o, lv, "qwen3")["think"] is True for lv in ("low", "medium", "high", "max"))
+    oss = {lv: pay(o, lv, "gpt-oss:20b")["think"] for lv in ("off", "low", "medium", "high", "max")}
+    assert oss == {"off": "low", "low": "low", "medium": "medium", "high": "high", "max": "high"}, oss
+    cfg.think = True                      # legacy project bool, no chat level
+    assert pay(o, None, "qwen3")["think"] is True
+    cfg.think = False
+    assert pay(o, None, "qwen3")["think"] is False
+    cfg.think = None
+    url = "http://127.0.0.1:9/v1"
+    llm.NO_THINK_PARAMS.discard(url)
+    a = llm.OpenAIProvider(Endpoint(provider="openai", base_url=url, model="m", tool_mode="prompt"), cfg)
+    keys = ("reasoning_effort", "chat_template_kwargs")
+    assert not any(k in pay(a, None) or k in pay(a, "auto") for k in keys)
+    assert pay(a, "low")["reasoning_effort"] == "low" and pay(a, "medium")["reasoning_effort"] == "medium"
+    assert pay(a, "high")["reasoning_effort"] == "high" and pay(a, "max")["reasoning_effort"] == "high"
+    off = pay(a, "off")
+    assert off["chat_template_kwargs"] == {"enable_thinking": False} and "reasoning_effort" not in off, off
+    fr = free_router._new_provider(Endpoint(provider="openai", base_url=url, model="m", tool_mode="prompt"), cfg)
+    assert not any(k in pay(fr, "high") or k in pay(fr, "off") for k in keys), "free pool got a level"
+    # a server refusing the field: one retry without it, never sent again
+    calls = []
+
+    def once(payload, *a_, **k_):
+        calls.append(dict(payload))
+        if len(calls) == 1:
+            e = llm.ProviderError(f"HTTP 400 from {url}: Unrecognized request argument supplied: reasoning_effort")
+            e.status = 400
+            raise e
+        return llm.Reply(text="ok")
+    a._request_once = once
+    try:
+        r = a._request(pay(a, "high"), None, _th.Event(), False)
+        assert r.text == "ok" and "reasoning_effort" in calls[0] and "reasoning_effort" not in calls[1], calls
+        assert url in llm.NO_THINK_PARAMS and "reasoning_effort" not in pay(a, "high")
+
+        def other(payload, *a_, **k_):
+            e = llm.ProviderError("HTTP 400 from x: model not found")
+            e.status = 400
+            raise e
+        a._request_once = other
+        llm.NO_THINK_PARAMS.discard(url)
+        try:
+            a._request(pay(a, "high"), None, _th.Event(), False)
+            raise AssertionError("an unrelated 400 was retried away")
+        except llm.ProviderError as e:
+            assert "model not found" in str(e) and url not in llm.NO_THINK_PARAMS
+    finally:
+        llm.NO_THINK_PARAMS.discard(url)
+    # claude-cli: MAX_THINKING_TOKENS, auto = env None (inherited)
+    c = ClaudeCliProvider(Endpoint(provider="claude-cli", model="m"), cfg)
+    assert c._env() is None
+    for lv, n in (("off", 0), ("low", 4000), ("medium", 10000), ("high", 31999), ("max", 63999)):
+        c.think_level = lv
+        env = c._env()
+        assert env["MAX_THINKING_TOKENS"] == str(n) and len(env) > 1, (lv, env.get("MAX_THINKING_TOKENS"))
+    seen, real = [], _cc.subprocess.Popen
+
+    def fake(*a_, **k_):
+        seen.append(k_.get("env"))
+        raise OSError("no cli here")
+    _cc.subprocess.Popen = fake
+    try:
+        for lv in ("auto", "high"):
+            c.think_level = lv
+            try:
+                c._run_proc("hi", None, _th.Event())
+            except llm.ProviderError:
+                pass
+    finally:
+        _cc.subprocess.Popen = real
+    assert seen[0] is None and seen[1]["MAX_THINKING_TOKENS"] == "31999", seen[:1]
+
+
+@check
+def chat_think_endpoint_sidecar():
+    """GET/POST /api/chat/<id>/think: validated, persisted in the sidecar next to
+    swarm, restored on restart, inherited by workers, stamped on providers;
+    switch_chat_override no longer wipes the other sidecar keys."""
+    import json as _json
+    from . import serve_cmds as sc
+    assert sc.chat_think_id("/api/chat/p7/think") == "p7" and sc.chat_think_id("/api/chat/p7/model") == ""
+    with tempfile.TemporaryDirectory() as td:
+        cfg, gd = _keyed_cfg(), Path(td) / ".godgpt"
+        cfg.think = None
+        ctx = new_ctx(td, cfg=cfg)
+        side = gd / "session.chat.json"
+        assert sc.chat_think_payload(ctx) == {"ok": True, "level": "auto", "effective": "auto",
+                                              "default": "auto"}
+        st, pay = sc.set_chat_think(ctx, {"level": "mid"})
+        assert (st, pay) == (200, {"ok": True, "level": "medium", "effective": "medium",
+                                   "default": "auto"}), (st, pay)
+        st, pay = sc.set_chat_think(ctx, {"level": "ultra"})
+        assert st == 400 and pay["ok"] is False and pay["error"] and ctx.think == "medium", pay
+        assert sc.set_chat_think(ctx, {})[0] == 400
+        sc.save_chat_swarm(ctx, "", True)
+        assert _json.loads(side.read_text(encoding="utf-8")) == {"think": "medium", "swarm": True}
+        s = sc._think_state(ctx)
+        assert s == {"think": "medium", "think_effective": "medium"}, s
+        # restart: level back, no bogus 'model choice could not be read' note
+        again = new_ctx(td, cfg=cfg)
+        assert again.think == "auto"
+        assert sc.load_chat_override(again) == "" and again.think == "medium" and again.endpoint_override is None
+        assert again.fork_worker().think == "medium", "workers must inherit the chat's level"
+        assert again.provider_for("default").think_level == "medium"
+        # project default applies under auto
+        cfg.think = "high"
+        st, pay = sc.set_chat_think(again, {"level": "auto"})
+        assert pay == {"ok": True, "level": "auto", "effective": "high", "default": "high"}, pay
+        assert again.provider_for("default").think_level == "high"
+        assert _json.loads(side.read_text(encoding="utf-8")) == {"swarm": True}
+        cfg.think = None
+        # model switch merges: swarm (and think) survive, reset drops only the override
+        sc.set_chat_think(ctx, {"level": "low"})
+        state = {"agent": None}
+        ov = sc.parse_chat_override(cfg, {"provider": "openai", "model": "m2"})
+        sc.switch_chat_override(ctx, state, ov)
+        d = _json.loads(side.read_text(encoding="utf-8"))
+        assert d["swarm"] is True and d["think"] == "low" and d["endpoint_override"]["model"] == "m2", d
+        sc.switch_chat_override(ctx, state, None)
+        assert _json.loads(side.read_text(encoding="utf-8")) == {"swarm": True, "think": "low"}
+        sc.save_chat_swarm(ctx, "", False)
+        sc.set_chat_think(ctx, {"level": "auto"})
+        assert not side.exists(), "an empty sidecar must go"
+
+
+@check
 def chat_endpoint_override_sidecar():
     """The choice survives a restart and a fork in session[-<id>].chat.json,
     never with a key; a switch resets only that chat's cached state."""
@@ -4707,6 +4875,731 @@ def phone_login_live():
             pass
 
 
+@contextlib.contextmanager
+def _pairing_home():
+    """Pairing checks run against a temp home: Path.home (so config.user_file,
+    paired_devices.json, server_id, remote_token and phone_tls/) points into a
+    temp dir, restored in finally. The user's real ~/.godgpt files must be
+    byte-identical afterwards."""
+    from . import pairing
+    real_home = Path.home
+    real = Path(real_home()) / ".godgpt"
+    watch = [real / "paired_devices.json", real / "server_id", real / "remote_token",
+             real / "phone_tls" / "cert.pem", real / "phone_tls" / "key.pem"]
+
+    def snap():
+        out = {}
+        for f in watch:
+            try:
+                out[str(f)] = f.read_bytes()
+            except OSError:
+                out[str(f)] = None
+        return out
+
+    before = snap()
+    with tempfile.TemporaryDirectory() as home:
+        Path.home = classmethod(lambda cls: Path(home))
+        pairing._CACHE["key"] = None
+        try:
+            yield Path(home)
+        finally:
+            Path.home = real_home
+            pairing._CACHE["key"] = None
+    assert snap() == before, "a pairing check touched the user's real ~/.godgpt files"
+
+
+@check
+def optional_package_install():
+    """optdeps.install (cryptography for phone pairing): pip gets --target
+    under ~/.godgpt/pydeps and no PYTHONPATH, the package is importable
+    afterwards and not installed twice, a pip failure returns its error and
+    leaves nothing behind, and /api/pair/pending says why pairing is off."""
+    import subprocess
+    from . import optdeps, pairing
+    mod, calls, old_path = "godgpt_selftest_fakedep", [], list(sys.path)
+
+    def fake(rc, err=""):
+        def run(cmd, **kw):
+            calls.append((cmd, kw))
+            if rc == 0:
+                pk = Path(cmd[cmd.index("--target") + 1]) / mod
+                pk.mkdir()
+                (pk / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, rc, "", err)
+        return run
+
+    with _pairing_home() as home:
+        try:
+            why = optdeps.install(mod + ">=1", mod, run=fake(1, "note: x\nERROR: no matching wheel\n"))
+            assert why == "ERROR: no matching wheel", why
+            d = optdeps.deps_dir()
+            assert str(d).startswith(str(home)) and not list(d.iterdir()), "a failed install left files"
+            assert optdeps.install(mod + ">=1", mod, run=fake(0)) == ""
+            assert [p.name for p in d.iterdir()] == [mod], list(d.iterdir())
+            cmd, kw = calls[-1]
+            assert "--target" in cmd and "--break-system-packages" not in cmd, cmd
+            assert not any(k.upper() == "PYTHONPATH" for k in kw["env"])
+            n = len(calls)
+            assert optdeps.install(mod + ">=1", mod, run=fake(1)) == "" and len(calls) == n, \
+                "pip ran although the package is importable"
+        finally:
+            sys.path[:] = old_path
+            sys.modules.pop(mod, None)
+        st = pairing.PairStore()
+        ask = lambda: pairing.api(st, "GET", "/api/pair/pending", None, "127.0.0.1", True, True)[1]
+        assert ask() == {"pending": []}, ask()
+        st.off, st.installing = "because", True
+        assert ask() == {"pending": [], "off": "because", "installing": True}, ask()
+
+
+@check
+def phone_pairing_beacon():
+    """Discovery beacon (docs/PHONE_PAIRING.md D, v1.1): the reply carries id,
+    name, port, scheme and fp, never a token, and stays under 256 bytes; only
+    padded (>= 256 bytes) well-formed requests from private / link-local /
+    loopback sources are answered; per-IP and global (20/s) rate limits, a
+    hard-capped per-IP map; the listener answers over UDP, stops on request
+    (a daemon thread), and a taken port is reported instead of raising."""
+    import socket as _so
+    import uuid as _uuid
+    from . import discovery, pairing
+    from . import serve_cmds as _sc
+    with _pairing_home():
+        rtok = _sc.remote_token()
+        dtok = pairing.add_device("dev-beacon", "Beacon phone", "android", "10.0.0.9")
+        p = discovery.beacon_payload(8723, "https", "AB" * 32)
+        assert set(p) == {"t", "v", "id", "name", "port", "scheme", "fp"}, p
+        assert (p["t"], p["v"], p["port"], p["scheme"], p["fp"]) == ("godgpt", 1, 8723, "https", "ab" * 32), p
+        _uuid.UUID(p["id"])
+        assert p["id"] == pairing.server_id() == pairing.server_id(), "the server id must be stable"
+        assert discovery.beacon_payload(8723, "http", "ab" * 32)["fp"] == "", "plain http has no fingerprint"
+        big = discovery.beacon_payload(8723, "https", "ab" * 32, name="\u00e9" * 64)
+        assert len(discovery._encode(big)) < discovery.MIN_DATAGRAM and big["name"], big
+
+        def pad(d, n=300):
+            return json.dumps(dict(d, pad="x" * n)).encode()
+
+        b = discovery.Beacon(p, port=0)
+        disc = pad({"t": "discover", "v": 1})
+        raw = b.answer(disc, ("10.0.0.9", 5000), now=100.0)
+        assert raw and json.loads(raw) == p, raw
+        assert len(raw) < discovery.MIN_DATAGRAM <= len(disc), "the reply must be smaller than the request"
+        assert rtok.encode() not in raw and dtok.encode() not in raw, "the beacon leaked a token"
+        assert b.answer(disc, ("10.0.0.9", 5001), now=100.3) is None, "replies must be rate-limited per IP"
+        assert b.answer(disc, ("10.0.0.10", 5000), now=100.3) is not None, "another IP is not limited"
+        assert b.answer(disc, ("10.0.0.9", 5000), now=101.5) is not None
+        short = json.dumps({"t": "discover", "v": 1}).encode()
+        assert b.answer(short, ("10.0.0.12", 1), now=150.0) is None, "a short datagram must be ignored"
+        for junk in (b"", b"x" * 300, b"\xff\xfe" * 150, pad({"t": "discover", "v": 2}),
+                     pad({"t": "discover", "v": True}), pad({"t": "hello", "v": 1}),
+                     json.dumps({"t": "discover", "v": 1, "pad": 5, "q": "x" * 300}).encode(),
+                     pad({"t": "discover", "v": 1}, 2000)):
+            assert b.answer(junk, ("10.0.0.11", 1), now=200.0 + len(junk)) is None, junk[:40]
+        # only private / link-local / loopback sources (no reflection off the internet)
+        for src in ("8.8.8.8", "1.1.1.1", "2001:4860:4860::8888", "0.0.0.0", "224.0.0.1", "not-an-ip"):
+            assert b.answer(disc, (src, 1), now=300.0) is None, src
+        for src in ("192.168.1.5", "172.16.0.2", "169.254.3.4", "127.0.0.1", "fe80::1", "::ffff:10.1.2.3"):
+            assert b.answer(disc, (src, 1), now=300.0) is not None, src
+        # global cap: 20 replies per second, all sources together
+        g = discovery.Beacon(p, port=0)
+        got = [g.answer(disc, (f"10.1.{i // 200}.{i % 200 + 1}", 1), now=500.0) for i in range(25)]
+        assert sum(x is not None for x in got) == 20, got
+        assert g.answer(disc, ("10.9.9.9", 1), now=501.1) is not None, "the global cap is per second"
+        # the per-IP map is hard-capped (cleared when full)
+        g._last = {f"10.8.{i // 250}.{i % 250}": 0.0 for i in range(discovery.MAX_TRACKED)}
+        assert g.answer(disc, ("10.9.9.10", 1), now=600.0) is not None and len(g._last) == 1, len(g._last)
+        assert b.start(), "the beacon did not bind an ephemeral port"
+        try:
+            c = _so.socket(_so.AF_INET, _so.SOCK_DGRAM)
+            c.settimeout(5)
+            try:
+                c.sendto(b"not json", ("127.0.0.1", b.port))
+                c.sendto(short, ("127.0.0.1", b.port))
+                c.sendto(disc, ("127.0.0.1", b.port))
+                data, _ = c.recvfrom(2048)
+            finally:
+                c.close()
+            assert json.loads(data) == p, data
+        finally:
+            b.stop()
+        assert b.thread.daemon and not b.thread.is_alive(), "the discovery thread must stop"
+        busy = _so.socket(_so.AF_INET, _so.SOCK_DGRAM)
+        try:
+            busy.bind(("", 0))
+            logs = []
+            b2 = discovery.Beacon(p, port=busy.getsockname()[1], log=logs.append)
+            assert b2.start() is False and logs and "unavailable" in logs[0], logs
+            b2.stop()
+        finally:
+            busy.close()
+
+
+@check
+def phone_pairing_code_vector():
+    """v1.1 H2: the 6-digit code is HMAC-SHA256(key=nonce bytes, msg=cert
+    fingerprint hex) -> first 4 bytes big-endian mod 10^6, zero-padded. Fixed
+    vectors, also in docs/PHONE_PAIRING.md so the Dart side can match. Plus
+    the DNS-rebinding Host check (pairing.loopback_host)."""
+    import hashlib as _hl
+    from . import pairing
+    fp = _hl.sha256(b"GodGPT pairing test vector").hexdigest()
+    assert fp == "dbf840c8e7a37c3ccff13bc01f18e9687ee23280d8954cec34695efa5d260cef", fp
+    assert pairing.pair_code("00112233445566778899aabbccddeeff", fp) == "389771"
+    assert pairing.pair_code("00112233445566778899aabbccddeeff", "0" * 64) == "366338"
+    for h in ("localhost", "localhost:8712", "127.0.0.1", "127.0.0.1:1", "[::1]", "[::1]:8712",
+              "LOCALHOST:80"):
+        assert pairing.loopback_host(h), h
+    for h in ("", "evil.example", "evil.example:8712", "127.0.0.1.evil.example", "localhost.evil",
+              "[::1]x", "[::1", "127.0.0.1:abc", "127.0.0.1:", "10.0.0.5:8712", "[::2]:1", "0.0.0.0"):
+        assert not pairing.loopback_host(h), h
+
+
+@check
+def phone_pairing_store():
+    """Pairing requests (P1-P4, v1.1) without a socket: the code comes from
+    nonce + cert fingerprint; start returns a claim_secret kept only as a hash
+    and never listed; claim needs that secret AND the start IP (a miss answers
+    'expired' and burns nothing); a device's open request cannot be replaced
+    from another IP (v1.1: that opens a separate entry, no 409); a full store
+    answers 429 instead of evicting; the
+    global start cap; the 4 KB body cap before reading; approval delivered
+    exactly once, a denial sticks, an unanswered request expires; device
+    tokens are stored only as hashes and re-pairing replaces the token."""
+    import io
+    from . import pairing
+    FP = "ab" * 32
+    N = "00112233445566778899aabbccddeeff"
+    with _pairing_home():
+        clock = [1000.0]
+        st = pairing.PairStore(ttl=120, clock=lambda: clock[0], fp=FP)
+        a = st.start("dev-a", "Pixel 8", "android", "10.0.0.7", N)
+        assert set(a) == {"pair_id", "claim_secret", "code", "expires_in"}, a
+        assert a["code"] == pairing.pair_code(N, FP) and len(a["code"]) == 6 and a["code"].isdigit(), a
+        assert a["expires_in"] == 120 and len(a["pair_id"]) >= 16 and len(a["claim_secret"]) >= 32, a
+        pend = st.pending()
+        assert len(pend) == 1 and set(pend[0]) == {"pair_id", "device_id", "name", "ip", "code", "age"}, pend
+        assert (pend[0]["pair_id"], pend[0]["code"], pend[0]["ip"]) == (a["pair_id"], a["code"], "10.0.0.7")
+        assert a["claim_secret"] not in json.dumps(pend) and a["claim_secret"] not in json.dumps(st.items), \
+            "the claim secret must only be kept as a hash"
+        assert st.claim(a["pair_id"], a["claim_secret"], "10.0.0.7") == {"status": "pending"}
+        assert st.claim(a["pair_id"], "wrong-secret", "10.0.0.7") == {"status": "expired"}
+        assert st.claim(a["pair_id"], a["claim_secret"], "10.0.0.66") == {"status": "expired"}, \
+            "a claim from another IP must fail"
+        assert st.claim(a["pair_id"], a["claim_secret"], "10.0.0.7") == {"status": "pending"}, \
+            "a failed claim burned the entry"
+        # v1.1: another IP opens its own entry (no 409 a stranger could use to block it)
+        ev = st.start("dev-a", "Evil", "android", "10.0.0.66", N)
+        assert ev["pair_id"] != a["pair_id"] and \
+            sorted(q["pair_id"] for q in st.pending()) == sorted([a["pair_id"], ev["pair_id"]]), \
+            "another IP replaced (or was refused) the device's open request"
+        assert st.claim(a["pair_id"], a["claim_secret"], "10.0.0.7") == {"status": "pending"}
+        a2 = st.start("dev-a", "Pixel 8", "android", "10.0.0.7", N)   # same IP: replaces its own only
+        assert sorted(q["pair_id"] for q in st.pending()) == sorted([a2["pair_id"], ev["pair_id"]])
+        assert st.confirm(ev["pair_id"], False) is not None   # deny the stranger's entry
+        assert [q["pair_id"] for q in st.pending()] == [a2["pair_id"]]
+        a = a2
+        clock[0] += 121
+        assert st.pending() == [] and st.claim(a["pair_id"], a["claim_secret"], "10.0.0.7") == {"status": "expired"}
+        assert st.confirm(a["pair_id"], True) is None, "an expired request must not be approvable"
+        assert st.claim("no-such-id", "x", "10.0.0.7") == {"status": "expired"}
+        b = st.start("dev-b", "Tab", "android", "10.0.0.8", N)
+        assert st.confirm(b["pair_id"], False)
+        assert st.claim(b["pair_id"], b["claim_secret"], "10.0.0.8") == {"status": "denied"}
+        assert st.confirm(b["pair_id"], True) is None, "a denial cannot become an approval"
+        assert st.claim(b["pair_id"], b["claim_secret"], "10.0.0.8") == {"status": "denied"}
+        c = st.start("dev-c", "Phone C", "ios", "10.0.0.9", N)
+        assert st.confirm(c["pair_id"], True)
+        assert st.claim(c["pair_id"], b["claim_secret"], "10.0.0.9") == {"status": "expired"}, \
+            "another request's secret claimed this one"
+        got = st.claim(c["pair_id"], c["claim_secret"], "10.0.0.9")
+        assert got["status"] == "approved" and len(got["token"]) >= 40 and set(got["server"]) == {"id", "name"}, got
+        assert st.claim(c["pair_id"], c["claim_secret"], "10.0.0.9") == {"status": "expired"}, \
+            "approval must be delivered once"
+        assert pairing.device_for_token(got["token"]) == "dev-c"
+        raw = pairing.devices_file().read_text(encoding="utf-8")
+        assert got["token"] not in raw and pairing._hash(got["token"]) in raw
+        for k in ("device_id", "name", "paired_at", "last_seen", "last_ip", "llm"):
+            assert f'"{k}"' in raw, k
+        t2 = pairing.add_device("dev-c", "Phone C", "ios", "10.0.0.9")
+        assert pairing.device_for_token(t2) == "dev-c" and pairing.device_for_token(got["token"]) == ""
+        pairing.revoke("dev-c")
+        assert pairing.device_for_token(t2) == "" and pairing.device_for_token("") == ""
+        # full: 429, nothing evicted
+        full = pairing.PairStore(ttl=120, clock=lambda: clock[0], fp=FP)
+        ids = [full.start(f"dev-f{i}", "f", "", f"10.0.1.{i}", N)["pair_id"] for i in range(pairing.MAX_PENDING)]
+        try:
+            full.start("dev-late", "late", "", "10.0.1.200", N)
+            raise AssertionError("a full store accepted (or evicted for) another request")
+        except pairing.PairRefused as e:
+            assert e.status == 429, e.status
+        assert sorted(q["pair_id"] for q in full.pending()) == sorted(ids)
+        # no LAN listener (no fingerprint): 503
+        try:
+            pairing.PairStore(fp="").start("dev-z", "z", "", "10.0.0.1", N)
+            raise AssertionError("a store without a certificate fingerprint started a request")
+        except pairing.PairRefused as e:
+            assert e.status == 503, e.status
+        # through api(): global start cap 10/min on top of the per-IP cap, a foreign-IP
+        # device_id collision, nonce, 4 KB cap
+        g = pairing.PairStore(fp=FP)
+
+        def start_from(ip, did, store=g, nonce=N):
+            with contextlib.redirect_stdout(io.StringIO()):
+                return pairing.api(store, "POST", "/api/pair/start",
+                                   lambda: {"device_id": did, "name": "g", "nonce": nonce}, ip, False, True)
+
+        codes = [start_from(f"10.0.2.{i}", f"dev-g{i}")[0] for i in range(11)]
+        assert codes == [200] * 10 + [429], codes
+        h = pairing.PairStore(fp=FP)
+        assert start_from("10.0.4.1", "dev-x", h)[0] == 200
+        # v1.1: the same device_id from another IP opens a second entry (no 409 a
+        # stranger could use to block it); the same IP again replaces its own
+        assert start_from("10.0.4.2", "dev-x", h)[0] == 200, "a foreign-IP device_id collision was refused"
+        assert sorted(q["ip"] for q in h.pending() if q["device_id"] == "dev-x") == ["10.0.4.1", "10.0.4.2"], \
+            "the foreign-IP request did not get its own entry"
+        assert start_from("10.0.4.2", "dev-x", h)[0] == 200
+        assert len([q for q in h.pending() if q["device_id"] == "dev-x"]) == 2, "a same-IP retry added an entry"
+        same = pairing.PairStore(ttl=120, clock=lambda: clock[0], fp=FP)
+        for i in range(pairing.MAX_PENDING):
+            same.start("dev-same", "s", "", f"10.0.6.{i}", N)
+        try:
+            same.start("dev-same", "s", "", "10.0.6.250", N)
+            raise AssertionError("foreign-IP entries for one device_id escaped MAX_PENDING")
+        except pairing.PairRefused as e:
+            assert e.status == 429, e.status
+        assert start_from("10.0.4.3", "dev-y", h, nonce="abc")[0] == 400, "a bad nonce was accepted"
+        assert start_from("10.0.4.3", "dev-y", h, nonce=N.upper())[1]["code"] == pairing.pair_code(N, FP)
+
+        def never():
+            raise AssertionError("the oversized body was read")
+
+        for path in pairing.OPEN_PATHS:
+            for n in (4097, -1, 10 ** 9):
+                assert pairing.api(h, "POST", path, never, "10.0.5.1", False, True, body_len=n)[0] == 413, (path, n)
+
+
+@check
+def phone_pairing_live():
+    """Pairing over HTTP (v1.1): --pairing on a LOOPBACK main bind starts a
+    second, always-TLS listener; the served cert's sha256 is the beacon's fp
+    and the code's key; anonymous start/claim there only (404 on the main
+    listener; claim_secret required); anonymously nothing else there
+    (/api/login and /m answer 404); a silent LAN connection is cut, a paired
+    phone's SSE stream is not;
+    pending/confirm/DELETE only on the main listener from this PC (not remote,
+    not proxied, not with a foreign Host header, never on the LAN listener even
+    from 127.0.0.1); the Host guard on the loopback shortcut; one-time token
+    delivery with the cookie; a denial honoured; the device token through
+    Bearer and /m?t= -> 303 cookie; devices/self refuses an llm from a
+    loopback or proxied source; a list without secrets; revoke kills the
+    token; the start rate limit; 404 without --pairing; a busy pair port is
+    logged and the server keeps running. All files in a temp home."""
+    import hashlib as _hl
+    import http.client as _hc
+    import socket as _so
+    import ssl as _ssl
+    from . import discovery, pairing, serve
+    from . import serve_cmds as _sc
+    from http.server import ThreadingHTTPServer as _T
+    caps, beacons = [], []
+
+    class Cap(_T):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            caps.append(self)
+
+    real_beacon = discovery.Beacon
+
+    class BCap(real_beacon):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            beacons.append(self)
+
+    real_lb, real_port = serve.is_loopback, discovery.PORT
+    lb = {"on": False}
+    J = {"Content-Type": "application/json"}
+    N = "00112233445566778899aabbccddeeff"
+    KEY = "phone-llm-key-0123456789"
+
+    def req(port, method, path, headers=None, body=None, tls=False):
+        for _ in range(50):
+            try:
+                if tls:
+                    sc = _ssl.create_default_context()
+                    sc.check_hostname = False
+                    sc.verify_mode = _ssl.CERT_NONE
+                    c = _hc.HTTPSConnection("127.0.0.1", port, timeout=10, context=sc)
+                else:
+                    c = _hc.HTTPConnection("127.0.0.1", port, timeout=10)
+                c.request(method, path, body=body, headers=headers or {})
+                r = c.getresponse()
+                out = r.status, dict(r.getheaders()), r.read()
+                c.close()
+                return out
+            except ConnectionRefusedError:
+                time.sleep(0.1)
+        raise AssertionError("server never answered")
+
+    def post(port, path, obj, headers=None, tls=False):
+        return req(port, "POST", path, dict(J, **(headers or {})), json.dumps(obj), tls=tls)
+
+    def js(r):
+        return json.loads(r[2] or b"{}")
+
+    def lans():
+        return [s for s in caps if getattr(s, "pair_lan", False)]
+
+    def boot(root, on, pair_port=0, want_lan=False):
+        n, nl = len(caps), len(lans())
+        threading.Thread(target=serve.run_server, args=(new_ctx(root), "127.0.0.1", 0),
+                         kwargs={"pairing": on, "pair_port": pair_port}, daemon=True).start()
+        t0 = time.time()
+        while (len(caps) <= n or (want_lan and len(lans()) <= nl)) and time.time() - t0 < 20:
+            time.sleep(0.05)
+        return caps[n].server_port
+
+    with _pairing_home() as home, tempfile.TemporaryDirectory() as td, \
+            tempfile.TemporaryDirectory() as td2, tempfile.TemporaryDirectory() as td3:
+        serve.ThreadingHTTPServer = Cap
+        serve.is_loopback = lambda addr: lb["on"]
+        discovery.PORT = 0
+        discovery.Beacon = BCap
+        busy = None
+        try:
+            P = boot(td, True, want_lan=True)
+            assert len(lans()) == 1, "--pairing on a loopback main bind did not start the LAN listener"
+            lan = lans()[0]
+            L = lan.server_port
+            assert lan.server_address[0] == "0.0.0.0", lan.server_address
+            # the LAN listener speaks TLS with the phone cert; the beacon says so
+            pem = _ssl.get_server_certificate(("127.0.0.1", L))
+            fp = _hl.sha256(_ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+            assert fp == pairing.cert_fingerprint() and len(fp) == 64, fp
+            assert (home / ".godgpt" / "phone_tls" / "cert.pem").exists()
+            t0 = time.time()
+            while (not beacons or beacons[0].sock is None) and time.time() - t0 < 10:
+                time.sleep(0.05)
+            bc = beacons[0]
+            u = _so.socket(_so.AF_INET, _so.SOCK_DGRAM)
+            u.settimeout(5)
+            try:
+                u.sendto(json.dumps({"t": "discover", "v": 1, "pad": "x" * 300}).encode(),
+                         ("127.0.0.1", bc.port))
+                beacon = json.loads(u.recvfrom(2048)[0])
+            finally:
+                u.close()
+            assert (beacon["port"], beacon["scheme"], beacon["fp"]) == (L, "https", fp), beacon
+            assert req(P, "GET", "/health")[0] in (200, 401), "the main listener must stay plain http"
+            tok = _sc.remote_token(create=False)
+            rt = {"Authorization": f"Bearer {tok}"}
+            r = post(L, "/api/pair/start", {"device_id": "dev-1", "name": "Pixel 8", "platform": "android",
+                                            "nonce": N}, tls=True)
+            assert r[0] == 200, r
+            s1 = js(r)
+            assert set(s1) == {"pair_id", "claim_secret", "code", "expires_in"} and s1["expires_in"] == 120, s1
+            assert s1["code"] == pairing.pair_code(N, fp), "the code is not bound to the served cert"
+            assert post(L, "/api/pair/start", {"name": "no id", "nonce": N}, tls=True)[0] == 400
+            assert post(L, "/api/pair/start", {"device_id": "dev-n", "name": "no nonce"}, tls=True)[0] == 400
+            # v1.1: start/claim only on the LAN listener - 404 on the main one, even from this PC
+            sc0 = {"pair_id": s1["pair_id"], "claim_secret": "x"}
+            assert post(P, "/api/pair/start", {"device_id": "dev-m", "name": "m", "nonce": N})[0] == 404
+            assert post(P, "/api/pair/claim", sc0, rt)[0] == 404
+            lb["on"] = True
+            assert post(P, "/api/pair/start", {"device_id": "dev-m", "name": "m", "nonce": N})[0] == 404, \
+                "pair start answered on the main listener"
+            assert post(P, "/api/pair/claim", sc0)[0] == 404, "pair claim answered on the main listener"
+            lb["on"] = False
+            # v1.1: anonymous on the LAN listener: start/claim only, no login, no login page
+            assert post(L, "/api/login", {"user": "u", "password": "p"}, tls=True)[0] == 404, \
+                "/api/login answered on the LAN listener"
+            assert req(L, "GET", "/m", tls=True)[0] == 404
+            assert req(L, "GET", "/m?t=not-a-valid-token-123", tls=True)[0] == 404
+            # pending/confirm: this PC only, on the main listener
+            assert req(P, "GET", "/api/pair/pending")[0] == 401
+            assert req(P, "GET", "/api/pair/pending", rt)[0] == 403, "remote (even with the token) saw the codes"
+            assert post(P, "/api/pair/confirm", {"pair_id": s1["pair_id"], "allow": True}, rt)[0] == 403
+            lb["on"] = True
+            prox = dict(rt, **{"X-Forwarded-For": "203.0.113.5"})
+            assert req(P, "GET", "/api/pair/pending", prox)[0] == 403, "a proxied request is not this PC"
+            assert post(P, "/api/pair/confirm", {"pair_id": s1["pair_id"], "allow": True}, prox)[0] == 403
+            # DNS rebinding: a loopback connection naming a foreign host is refused
+            assert req(P, "GET", "/api/pair/pending", {"Host": f"evil.example:{P}"})[0] == 403
+            assert req(P, "GET", "/api/pair/pending", dict(rt, Host="evil.example"))[0] == 403, \
+                "a foreign Host reached a loopback-only route"
+            assert req(P, "GET", "/api/state", {"Host": "evil.example"})[0] == 403, \
+                "the loopback trust ignored the Host header"
+            assert req(P, "GET", "/api/state", {"Host": f"localhost:{P}"})[0] == 200
+            assert req(P, "GET", "/api/state", {"Host": "[::1]"})[0] == 200
+            # the LAN listener is never this PC, even from 127.0.0.1
+            assert req(L, "GET", "/api/state", tls=True)[0] == 401, "the LAN listener trusted a loopback source"
+            assert req(L, "GET", "/api/pair/pending", tls=True)[0] == 401
+            assert req(L, "GET", "/api/pair/pending", rt, tls=True)[0] == 403, "pending answered on the LAN listener"
+            assert post(L, "/api/pair/confirm", {"pair_id": s1["pair_id"], "allow": True}, rt, tls=True)[0] == 403
+            assert req(L, "DELETE", "/api/devices/dev-1", rt, tls=True)[0] == 403
+            r = req(P, "GET", "/api/pair/pending")
+            pend = js(r)["pending"]
+            assert r[0] == 200 and [(q["pair_id"], q["code"], q["name"], q["device_id"]) for q in pend] == \
+                [(s1["pair_id"], s1["code"], "Pixel 8", "dev-1")], pend
+            assert s1["claim_secret"].encode() not in r[2], "pending leaked the claim secret"
+            lb["on"] = False
+            claim = {"pair_id": s1["pair_id"], "claim_secret": s1["claim_secret"]}
+            assert js(post(L, "/api/pair/claim", claim, tls=True)) == {"status": "pending"}
+            assert post(L, "/api/pair/claim", {"pair_id": s1["pair_id"]}, tls=True)[0] == 400, \
+                "pair_id alone must not be a claim"
+            assert js(post(L, "/api/pair/claim", dict(claim, claim_secret="nope"), tls=True)) == \
+                {"status": "expired"}
+            lb["on"] = True
+            r = post(P, "/api/pair/confirm", {"pair_id": s1["pair_id"], "allow": True})
+            assert r[0] == 200 and js(r) == {"ok": True}, r
+            lb["on"] = False
+            r = post(L, "/api/pair/claim", claim, tls=True)
+            c1 = js(r)
+            assert r[0] == 200 and c1["status"] == "approved", r
+            assert c1["server"] == {"id": pairing.server_id(), "name": pairing.server_name()}, c1
+            dtok = c1["token"]
+            ck = r[1].get("Set-Cookie", "")
+            assert f"godgpt_t={dtok}" in ck and "HttpOnly" in ck and "SameSite=Strict" in ck, ck
+            assert js(post(L, "/api/pair/claim", claim, tls=True)) == {"status": "expired"}, \
+                "the approval must be delivered once, then burned"
+            assert dtok not in pairing.devices_file().read_text(encoding="utf-8")
+            # the device token: Bearer (both listeners), then /m?t= -> 303 + cookie
+            dt = {"Authorization": f"Bearer {dtok}"}
+            assert req(P, "GET", "/api/state", dt)[0] == 200
+            assert req(L, "GET", "/api/state", dt, tls=True)[0] == 200
+            assert req(L, "GET", "/api/state", {"Authorization": "Bearer not-a-device-token-123"}, tls=True)[0] == 401
+            st_, hd, _ = req(L, "GET", f"/m?t={dtok}", tls=True)
+            assert st_ == 303 and f"godgpt_t={dtok}" in hd.get("Set-Cookie", "") \
+                and hd.get("Location") == "/m", (st_, hd)
+            assert req(L, "GET", "/api/state", {"Cookie": f"godgpt_t={dtok}"}, tls=True)[0] == 200
+            # folders: a paired phone switches to another running GodGPT; the main
+            # listener stays home and pairing stays closed to it while attached
+            from http.server import BaseHTTPRequestHandler as _BH, ThreadingHTTPServer as _TS
+
+            class Other(_BH):
+                def do_GET(self):
+                    b = json.dumps({"ok": True, "root": td3}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(b)))
+                    self.end_headers()
+                    self.wfile.write(b)
+
+                def log_message(self, *a):
+                    pass
+
+            same = lambda a, b: os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
+            root_of = lambda port, tls=False: js(req(port, "GET", "/api/state", dt, tls=tls))["root"]
+            other, real_ls = _TS(("127.0.0.1", 0), Other), serve.local_servers
+            threading.Thread(target=other.serve_forever, daemon=True).start()
+            serve.local_servers = lambda skip_port=0, **k: [{"port": other.server_port, "root": td3}]
+            try:
+                assert req(L, "GET", "/api/folders", tls=True)[0] == 401, "folders listed without a token"
+                j = js(req(L, "GET", "/api/folders", dt, tls=True))
+                assert same(j["current"], td) and any(
+                    r["source"] == "running" and same(r["path"], td3) for r in j["folders"]), j
+                assert post(L, "/api/folder", {"path": "C:/Windows"}, dt, tls=True)[0] == 400
+                r = post(L, "/api/folder", {"path": td3}, dt, tls=True)
+                assert r[0] == 200 and js(r)["mode"] == "attached", r
+                assert same(root_of(L, True), td3), "the phone was not forwarded"
+                assert same(root_of(P), td), "the phone's switch moved the main listener"
+                assert req(L, "GET", "/api/pair/pending", dt, tls=True)[0] == 403
+                assert post(L, "/api/pair/confirm", {"pair_id": "x", "allow": True}, dt, tls=True)[0] == 403
+                r = post(L, "/api/folder", {"path": td}, dt, tls=True)
+                assert r[0] == 200 and js(r)["mode"] == "home" and same(root_of(L, True), td), r
+            finally:
+                serve.local_servers = real_ls
+                other.shutdown()
+                other.server_close()
+            # v1.1: the LAN socket timeout (patched to 1 s) cuts a silent connection
+            # within ~20 s, but a paired phone's SSE stream outlives it
+            real_to = pairing.LAN_IO_TIMEOUT
+            pairing.LAN_IO_TIMEOUT = 1.0
+            idle = ev = None
+            try:
+                idle = _so.create_connection(("127.0.0.1", L), timeout=25)
+                t0 = time.time()
+                try:
+                    got = idle.recv(1)   # send nothing: no TLS handshake, no request
+                except (ConnectionResetError, ConnectionAbortedError):
+                    got = b""
+                except _so.timeout:
+                    got = None
+                took = time.time() - t0
+                assert got == b"" and took < 20, (got, took, "the LAN listener kept a silent connection open")
+                xc = _ssl.create_default_context()
+                xc.check_hostname = False
+                xc.verify_mode = _ssl.CERT_NONE
+                ev = xc.wrap_socket(_so.create_connection(("127.0.0.1", L), timeout=10))
+                ev.sendall(f"GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                           f"Authorization: Bearer {dtok}\r\n\r\n".encode())
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    chunk = ev.recv(4096)
+                    assert chunk, ("the SSE stream closed before its headers", head)
+                    head += chunk
+                assert head.split(b"\r\n", 1)[0].split()[1] == b"200" and b"text/event-stream" in head, head
+                ev.settimeout(0.5)
+                t1, alive = time.time(), True
+                while alive and time.time() - t1 < 3:   # three times the patched timeout
+                    try:
+                        alive = bool(ev.recv(4096))
+                    except _so.timeout:
+                        pass
+                    except OSError:
+                        alive = False
+                assert alive, "the LAN socket timeout cut a live SSE stream"
+            finally:
+                pairing.LAN_IO_TIMEOUT = real_to
+                for sk in (idle, ev):
+                    if sk is not None:
+                        sk.close()
+            # devices/self: device Bearer only; no llm from loopback or through a proxy
+            llm = {"port": 8722, "key": KEY, "model": "gemma-3n", "ready": True}
+            r = post(L, "/api/devices/self", {"name": "Pixel 8 Pro", "llm": llm}, dt, tls=True)
+            assert r[0] == 400, (r, "an llm from 127.0.0.1 would make the PC call itself")
+            r = post(P, "/api/devices/self", {"llm": llm}, dict(dt, **{"X-Forwarded-For": "10.0.0.5"}))
+            assert r[0] == 400, (r, "a proxied llm update was accepted")
+            r = post(L, "/api/devices/self", {"name": "Pixel 8 Pro"}, dt, tls=True)
+            assert r[0] == 200 and js(r) == {"ok": True}, r
+            assert post(L, "/api/devices/self", {"llm": None}, rt, tls=True)[0] == 401, "the remote token is not a device"
+            assert pairing.update_self("dev-1", {"llm": llm}, "10.0.0.5") == ""   # as from the LAN
+            r = req(L, "GET", "/api/devices", dt, tls=True)
+            devs = js(r)["devices"]
+            assert r[0] == 200 and [d["device_id"] for d in devs] == ["dev-1"], devs
+            d0 = devs[0]
+            assert d0["name"] == "Pixel 8 Pro" and d0["online"] and d0["last_ip"] == "10.0.0.5", d0
+            assert d0["llm"] == {"model": "gemma-3n", "ready": True, "port": 8722}, d0
+            assert KEY.encode() not in r[2] and dtok.encode() not in r[2] and b"sha256" not in r[2]
+            # a denial is honoured
+            s2 = js(post(L, "/api/pair/start", {"device_id": "dev-2", "name": "Tablet", "nonce": N}, tls=True))
+            lb["on"] = True
+            assert post(P, "/api/pair/confirm", {"pair_id": s2["pair_id"], "allow": False})[0] == 200
+            lb["on"] = False
+            for _ in range(2):
+                assert js(post(L, "/api/pair/claim", {"pair_id": s2["pair_id"], "claim_secret": s2["claim_secret"]},
+                               tls=True)) == {"status": "denied"}
+            assert [d["device_id"] for d in js(req(P, "GET", "/api/devices", dt))["devices"]] == ["dev-1"]
+            # revoke: this PC only, then the token is dead everywhere
+            assert req(P, "DELETE", "/api/devices/dev-1", rt)[0] == 403
+            lb["on"] = True
+            assert req(P, "DELETE", "/api/devices/dev-1", {"Host": "evil.example"})[0] == 403
+            assert req(P, "DELETE", "/api/devices/dev-1")[0] == 200
+            assert req(P, "DELETE", "/api/devices/dev-1")[0] == 404
+            lb["on"] = False
+            assert req(L, "GET", "/api/state", dt, tls=True)[0] == 401
+            assert req(P, "GET", "/api/state", {"Cookie": f"godgpt_t={dtok}"})[0] == 401
+            assert "Set-Cookie" not in req(L, "GET", f"/m?t={dtok}", tls=True)[1], "a revoked token got the cookie"
+            # rate limit: 5 starts per minute per IP (4 used above, the two 400s included)
+            codes = [post(L, "/api/pair/start", {"device_id": f"dev-r{i}", "name": "x", "nonce": N},
+                          tls=True)[0] for i in range(3)]
+            assert codes == [200, 429, 429], codes
+            r = post(L, "/api/pair/start", {"device_id": "dev-r9", "name": "x", "nonce": N}, tls=True)
+            assert r[0] == 429 and js(r).get("wait", 0) >= 1, r
+            # without --pairing: 404, even from this PC, and no LAN listener
+            P2 = boot(td2, False)
+            assert len(lans()) == 1, "a LAN listener without --pairing"
+            assert post(P2, "/api/pair/start", {"device_id": "dev-x", "name": "x", "nonce": N})[0] == 404
+            assert post(P2, "/api/pair/claim", {"pair_id": "x", "claim_secret": "y"})[0] == 404
+            lb["on"] = True
+            assert req(P2, "GET", "/api/pair/pending")[0] == 404
+            assert post(P2, "/api/pair/confirm", {"pair_id": "x", "allow": True})[0] == 404
+            lb["on"] = False
+            # the pair port is taken: logged, the server runs on, start stays off the main listener
+            busy = _so.socket(_so.AF_INET, _so.SOCK_STREAM)
+            busy.bind(("0.0.0.0", 0))
+            busy.listen(1)
+            P3 = boot(td3, True, pair_port=busy.getsockname()[1])
+            lb["on"] = True
+            assert req(P3, "GET", "/api/state")[0] == 200, "a busy pair port broke the server"
+            assert post(P3, "/api/pair/start", {"device_id": "dev-b", "name": "b", "nonce": N})[0] == 404, \
+                "pair start answered on the main listener"
+            lb["on"] = False
+            assert len(lans()) == 1, "a second LAN listener on a busy port"
+        finally:
+            serve.ThreadingHTTPServer = _T
+            serve.is_loopback = real_lb
+            discovery.PORT = real_port
+            discovery.Beacon = real_beacon
+            _sc.set_serve_port(0)
+            if busy is not None:
+                busy.close()
+            for s in caps:
+                try:
+                    s.shutdown()
+                    s.server_close()
+                except Exception:
+                    pass
+            for bc in beacons:
+                bc.stop()
+
+
+@check
+def phone_model_profile():
+    """Protocol M: a paired phone serving a model is profile 'phone:<id>', the
+    most recently seen ready one also 'phone'; both on the OpenAI-compatible
+    provider at http://<last_ip>:<port>/v1 with the phone's key. Lookups only:
+    never part of the stored roles, never serialized. v1.1: a device whose
+    last_ip is loopback/unspecified is never a profile; llm.key and llm.port
+    are validated; an llm from loopback or a proxy is refused. Temp home."""
+    from . import pairing
+    K_OLD, K_NEW = "k-old-0123456789abcdef", "k-new-0123456789abcdef"
+
+    def llm(port, key, model, ready=True):
+        return {"llm": {"port": port, "key": key, "model": model, "ready": ready}}
+
+    with _pairing_home(), tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td, cfg=_keyed_cfg())
+        roles = ctx.cfg.roles
+        assert "phone" not in roles and roles.get("phone") is None
+        pairing.add_device("dev-old", "Old", "android", "10.0.0.20")
+        pairing.add_device("dev-new", "New", "android", "10.0.0.21")
+        try:
+            assert "phone" not in roles, "a phone without a model is no profile"
+            t = time.time()
+            assert pairing.update_self("dev-old", llm(8722, K_OLD, "m-old"), "10.0.0.20", now=t) == ""
+            assert pairing.update_self("dev-new", llm(9000, K_NEW, "m-new"), "10.0.0.21", now=t + 10) == ""
+            ep = ctx.endpoint_of("default", "phone")
+            assert (ep.provider, ep.base_url, ep.api_key, ep.model) == \
+                ("openai", "http://10.0.0.21:9000/v1", K_NEW, "m-new"), ep
+            ep = ctx.endpoint_of("worker", "phone:dev-old")
+            assert (ep.provider, ep.base_url, ep.api_key, ep.model) == \
+                ("openai", "http://10.0.0.20:8722/v1", K_OLD, "m-old"), ep
+            assert ctx.provider_for("default", model="phone").ep.base_url == "http://10.0.0.21:9000/v1"
+            # no longer ready: 'phone' moves to the other ready phone
+            assert pairing.update_self("dev-new", llm(9000, K_NEW, "m-new", ready=False),
+                                       "10.0.0.21", now=t + 20) == ""
+            assert "phone:dev-new" not in roles
+            assert ctx.endpoint_of("default", "phone").base_url == "http://10.0.0.20:8722/v1"
+            # lookups only: never iterated, copied or serialized
+            assert "phone" in roles and "phone" not in list(roles) and "phone" not in dict(roles)
+            assert "phone" not in json.dumps(roles)
+            cfg2 = make_cfg()
+            cfg2.roles = {}
+            assert len(cfg2.roles) == 0 and "phone" in (cfg2.roles or {}), "`roles or {}` lost the phone"
+            # a loopback/unspecified last_ip is never a profile (the PC would call itself)
+            devs = pairing.load_devices()
+            for did, ip in (("dev-lb", "127.0.0.1"), ("dev-any", "0.0.0.0"), ("dev-lb6", "::1")):
+                devs[did] = dict(devs["dev-old"], device_id=did, last_ip=ip, last_seen=t + 100)
+            pairing._save(devs)
+            pr = pairing.phone_roles()
+            assert not {"phone:dev-lb", "phone:dev-any", "phone:dev-lb6"} & set(pr), sorted(pr)
+            assert pr["phone"]["base_url"] == "http://10.0.0.20:8722/v1", pr["phone"]
+            # L3 validation, and no llm from loopback / unspecified / a proxy
+            for bad in ({"port": 8722, "key": "short"}, {"port": 8722, "key": "bad key with spaces 1234"},
+                        {"port": 8722, "key": "x" * 257}, {"port": 8722}, {"port": 8722, "key": 12345678901234567},
+                        {"port": 0, "key": K_OLD}, {"port": 65536, "key": K_OLD}, {"port": "8722", "key": K_OLD},
+                        {"port": True, "key": K_OLD}, {"port": 8722.5, "key": K_OLD}):
+                assert pairing.update_self("dev-old", {"llm": dict(bad, model="m", ready=True)}, "10.0.0.20") != "", bad
+            assert pairing.update_self("dev-old", llm(65535, "A" * 256, "m"), "10.0.0.20") == ""
+            for ip in ("127.0.0.1", "::1", "0.0.0.0", "::ffff:127.0.0.1"):
+                assert pairing.update_self("dev-old", llm(8722, K_OLD, "m"), ip) != "", ip
+            assert pairing.update_self("dev-old", llm(8722, K_OLD, "m"), "10.0.0.20", proxied=True) != ""
+            assert pairing.update_self("dev-old", {"llm": None}, "127.0.0.1") == "", "clearing the model failed"
+        finally:
+            for d in ("dev-old", "dev-new", "dev-lb", "dev-any", "dev-lb6"):
+                pairing.revoke(d)
+        assert "phone" not in roles and roles.get("phone:dev-old") is None
+
+
 @check
 def remote_gate_live():
     """A server bound beyond loopback: every request from another machine
@@ -5728,6 +6621,219 @@ def audio_transcription_hook():
         assert b"RIFFfake" in seen["body"] and b"whisper-1" in seen["body"]
     finally:
         srv.shutdown()
+
+
+# Stands in for the PowerShell recognizer: one sentence at once, one more on
+# "stop", and it quits when its stdin closes. No microphone anywhere.
+_FAKE_DICTATION = r'''
+import json, sys
+def emit(**ev):
+    sys.stdout.buffer.write(json.dumps(ev, ensure_ascii=False).encode("utf-8") + b"\n")
+    sys.stdout.buffer.flush()
+emit(event="listening")
+emit(event="final", text="perch\u00e9 \u00e8 gi\u00e0 l\u00ec")
+for line in sys.stdin.buffer:
+    if line.strip() == b"stop":
+        emit(event="final", text="cos\u00ec \u00e8 pi\u00f9 bello")
+        break
+emit(event="done")
+'''
+_HEARD, _LAST_WORDS = "perch\u00e9 \u00e8 gi\u00e0 l\u00ec", "cos\u00ec \u00e8 pi\u00f9 bello"
+
+
+@contextlib.contextmanager
+def _fake_dictation():
+    """winspeech on the fake child. Yields (winspeech, spawned): spawned gets
+    one (language tag, process) per child started."""
+    from . import winspeech as ws
+    keep = ws.CHILD_COMMAND, ws.POLL_TIMEOUT, ws._spawn
+    spawned = []
+
+    def spy(lang, *a, **k):
+        p = keep[2](lang, *a, **k)
+        spawned.append((lang, p))
+        return p
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        child = Path(td) / "child.py"
+        child.write_text(_FAKE_DICTATION, encoding="utf-8")
+        ws.shutdown()
+        ws.CHILD_COMMAND = [sys.executable, "-I", str(child)]
+        ws.POLL_TIMEOUT, ws._spawn = 60.0, spy
+        try:
+            yield ws, spawned
+        finally:
+            ws.shutdown()
+            ws.CHILD_COMMAND, ws.POLL_TIMEOUT, ws._spawn = keep
+
+
+def _first_words(poll):
+    """Poll until some text arrives; returns that whole response."""
+    t0 = time.time()
+    while time.time() - t0 < 15:
+        r = poll()
+        assert r["ok"] and r["state"] in ("starting", "listening"), r
+        if r["text"]:
+            return r
+        time.sleep(0.05)
+    raise AssertionError("the fake child was never heard")
+
+
+@check
+def dictation_session_lifecycle():
+    """winspeech start/poll/stop: every text is handed over once with its
+    accents, an unknown id is refused, a new start replaces the old session,
+    and a session nobody polls ends its child (the mic must not stay hot)."""
+    import subprocess
+    with _fake_dictation() as (ws, spawned):
+        r = ws.start("it")
+        assert r["ok"] and r["lang"] == "it-IT" and r["id"], r
+        sid, child = r["id"], spawned[0][1]
+        got = _first_words(lambda: ws.poll(sid))
+        assert got == {"ok": True, "state": "listening", "text": _HEARD}, got
+        again = ws.poll(sid)
+        assert again == {"ok": True, "state": "listening", "text": ""}, again
+        for bad in ("nope", "", None):
+            assert ws.poll(bad)["ok"] is False and ws.stop(bad)["ok"] is False, bad
+        assert child.poll() is None, "an unknown id ended the running session"
+        got = ws.stop(sid)
+        assert got == {"ok": True, "state": "done", "text": _LAST_WORDS}, got
+        assert child.poll() is not None, "stop returned with the child still running"
+        assert ws.stop(sid)["text"] == "", "the last words came twice"
+        # a second start replaces the first: one child at a time
+        a, b = ws.start("it"), ws.start("en")
+        assert a["ok"] and b["ok"] and a["id"] != b["id"], (a, b)
+        assert [lang for lang, _ in spawned] == ["it-IT", "it-IT", "en-US"], spawned
+        assert spawned[1][1].poll() is not None, "the replaced child is still running"
+        assert spawned[2][1].poll() is None, "the new child is gone"
+        assert ws.poll(a["id"])["ok"] is False and ws.poll(b["id"])["ok"] is True
+        # the page went away: no polls, no child
+        ws.POLL_TIMEOUT = 0.5
+        assert ws.start("")["ok"]
+        try:
+            spawned[3][1].wait(15)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("an abandoned session kept its child") from None
+
+
+@check
+def dictation_language_whitelist():
+    """Only it, en or the system language reach the child, always as a fixed
+    tag; anything else is refused before a process starts."""
+    with _fake_dictation() as (ws, spawned):
+        for lang, tag in (("", ""), (None, ""), ("it", "it-IT"), ("IT_it", "it-IT"),
+                          ("en", "en-US"), ("en-GB", "en-US")):
+            assert ws._map_lang(lang) == tag, (lang, ws._map_lang(lang))
+        for bad in ("fr", "italian", "it;calc", "it-IT'; Start-Process calc; '", "$(calc)",
+                    'en-US" -Command calc', "it-IT\ncalc", "en`calc", ["it"], {"it": 1}):
+            r = ws.start(bad)
+            assert r["ok"] is False and "language" in r["error"], (bad, r)
+        assert not spawned, spawned
+
+
+@check
+def dictation_only_from_this_pc():
+    """/api/dictate opens this PC's microphone, so only a page open on this PC
+    may use it: other addresses, proxied requests, foreign hosts or origins and
+    requests with no Origin are refused, token or not. A failed /api/transcribe
+    offers both ways out: fallback (Web Speech) and device (this route)."""
+    import http.client as _hc
+    from http.server import ThreadingHTTPServer as _T
+    from . import serve_cmds as _sc, stt
+    captured = {}
+
+    class Cap(_T):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            captured["srv"] = self
+
+    real_lb, real_stt = serve.is_loopback, stt.transcribe
+    serving, th = False, None
+    with _fake_dictation() as (ws, spawned), tempfile.TemporaryDirectory() as td:
+        serve.ThreadingHTTPServer = Cap
+        try:
+            token = {"Authorization": f"Bearer {_sc.remote_token(create=True)}"}
+            th = threading.Thread(target=serve.run_server,
+                                  args=(new_ctx(td), "127.0.0.1", 0), daemon=True)
+            th.start()
+            t0 = time.time()
+            while "srv" not in captured and time.time() - t0 < 10:
+                time.sleep(0.05)
+            assert "srv" in captured, "run_server never bound a socket"
+            port = captured["srv"].server_port
+
+            def ask(method, path, obj=None, headers=None):
+                c = _hc.HTTPConnection("127.0.0.1", port, timeout=15)
+                try:
+                    c.request(method, path, body=json.dumps(obj or {}),
+                              headers=dict({"Content-Type": "application/json"}, **(headers or {})))
+                    r = c.getresponse()
+                    return r.status, json.loads(r.read() or b"{}")
+                finally:
+                    c.close()
+
+            t0 = time.time()
+            while not serving and time.time() - t0 < 10:
+                try:
+                    serving = ask("GET", "/health")[0] == 200
+                except (OSError, ValueError):
+                    time.sleep(0.1)
+            assert serving, "server did not come up"
+
+            def dictate(headers, **body):
+                return ask("POST", "/api/dictate", body, headers)
+
+            page = {"Origin": f"http://127.0.0.1:{port}"}
+            st, r = dictate(page, action="start", language="it")
+            assert st == 200 and r["ok"] and r["lang"] == "it-IT", (st, r)
+            sid, child = r["id"], spawned[0][1]
+            got = _first_words(lambda: dictate(page, action="poll", id=sid)[1])
+            assert got["text"] == _HEARD, got
+            assert dictate(page, action="poll", id="nope")[1]["ok"] is False
+            assert dictate(page, action="listen")[1]["ok"] is False
+
+            def refused(why, headers):
+                for h in (headers, dict(headers, **token)):
+                    for body in ({"action": "start", "language": "it"},
+                                 {"action": "poll", "id": sid}, {"action": "stop", "id": sid}):
+                        st, r = dictate(h, **body)
+                        assert st in (200, 401, 403) and r["ok"] is False, (why, body, st, r)
+                assert len(spawned) == 1 and child.poll() is None, f"{why}: reached the session"
+                return st, r
+
+            st, r = refused("no Origin", {})
+            assert st == 200 and "open on this PC" in r["error"], (st, r)
+            refused("foreign Origin", {"Origin": "https://evil.example"})
+            refused("foreign Host", dict(page, Host=f"evil.example:{port}"))
+            for name, value in (("X-Forwarded-For", "203.0.113.5"), ("X-Forwarded-Host", "pc.example"),
+                                ("Forwarded", "for=203.0.113.5"), ("X-Real-IP", "203.0.113.5"),
+                                ("Via", "1.1 proxy"), ("Cf-Ray", "1"),
+                                ("Tailscale-User-Login", "a@b.example")):
+                refused(name, dict(page, **{name: value}))
+            serve.is_loopback = lambda addr: False
+            try:
+                st, r = refused("not loopback", page)     # the last answer had the token
+                assert st == 200 and "open on this PC" in r["error"], (st, r)
+            finally:
+                serve.is_loopback = real_lb
+            st, r = dictate({"Origin": "vscode-webview://ext"}, action="stop", id=sid)
+            assert (st, r["ok"], r["text"]) == (200, True, _LAST_WORDS), (st, r)
+
+            stt.transcribe = lambda *a, **k: (None, None, "no speech backend")
+            audio = {"audio": "UklGRg=="}
+            for headers, device in ((page, True), ({}, False), (dict(page, Via="1.1 proxy"), False)):
+                st, r = ask("POST", "/api/transcribe", audio, headers)
+                assert st == 200 and r == {"ok": False, "error": "no speech backend",
+                                           "fallback": "webspeech", "device": device}, (headers, st, r)
+        finally:
+            serve.ThreadingHTTPServer, serve.is_loopback, stt.transcribe = _T, real_lb, real_stt
+            _sc.set_serve_port(0)
+            srv = captured.get("srv")
+            if srv is not None:
+                if serving:
+                    srv.shutdown()
+                srv.server_close()
+                th.join(10)
 
 
 @check
@@ -7273,6 +8379,34 @@ def client_media_validated():
         assert "too large" in str(e), e
     # non-image entry -> None (caller falls through to audio/other branches)
     assert serve._image_part_from_client({"name": "a.mp3", "mime": "audio/mpeg", "data": ""}) is None
+
+
+@check
+def video_attachment_frames():
+    """Attached video -> stills + audio transcript parts (ffmpeg); no ffmpeg
+    or corrupt bytes -> one text note, never an exception."""
+    import shutil
+    import subprocess
+    from . import media
+    if not shutil.which("ffmpeg"):
+        parts = media.video_parts(b"junk", "v.mp4")
+        assert len(parts) == 1 and parts[0]["type"] == "text", parts
+        return
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "v.mp4"
+        subprocess.run(["ffmpeg", "-y", "-f", "lavfi", "-i",
+                        "testsrc=duration=4:size=160x120:rate=5",
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+                        "-shortest", str(src)], capture_output=True, timeout=60)
+        assert src.stat().st_size > 0
+        parts = media.video_parts(src.read_bytes(), "v.mp4", cfg=make_cfg())
+        imgs = [p for p in parts if p["type"] == "image"]
+        assert 1 <= len(imgs) <= media.VIDEO_FRAME_MAX, len(imgs)
+        assert all(p["data_url"].startswith("data:image/jpeg;base64,") for p in imgs)
+        assert parts[0]["type"] == "text" and "video v.mp4" in parts[0]["text"], parts[0]
+    # corrupt bytes: note only, no raise
+    parts = media.video_parts(b"not a video", "v.mp4")
+    assert len(parts) == 1 and parts[0]["type"] == "text", parts
 
 
 @check
@@ -10874,6 +12008,39 @@ def tool_end_carries_the_call_id():
         n, p = q.get_nowait()
         got[n] = p
     assert got["tool_start"]["id"] == got["tool_end"]["id"] == "call_7", got
+
+
+@check
+def configured_keys_never_reach_the_history():
+    """A tool that prints a config file must not put its API keys in the model's
+    context; a session saved before the masking is cleaned as it loads."""
+    import json
+    import tempfile
+    from pathlib import Path
+    from types import SimpleNamespace
+    from godgpt import redact
+    from godgpt.agent import Agent, _load_file
+    key, role_key = "zz-test-" + "a1" * 12, "rk-test-" + "b2" * 12
+    data = {"free_keys": {"groq": key}, "model": "some/long-model-name",
+            "roles": {"worker": {"api_key": role_key, "base_url": "http://127.0.0.1:8080"}},
+            "api_key": "ollama"}
+    assert redact.secret_values(data) == {key, role_key}, redact.secret_values(data)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "godgpt.json").write_text(json.dumps(data), encoding="utf-8")
+        tool = SimpleNamespace(level="read", fn=lambda a, ctx: json.dumps(data))
+        ctx = SimpleNamespace(root=str(root), cfg=SimpleNamespace(), interrupt=None,
+                              registry=SimpleNamespace(get=lambda n: tool))
+        me = SimpleNamespace(tools=[], worker=False, ctx=ctx, _gate=lambda t, a: True)
+        res, ok = Agent._run_one(me, {"id": "c1", "name": "cat", "args": {}})
+        assert ok and key not in res and role_key not in res, res
+        assert res.count(redact.MASK) == 2 and "some/long-model-name" in res, res
+        d = root / ".godgpt"
+        d.mkdir()
+        f = d / "session.jsonl"
+        f.write_text(json.dumps({"role": "tool", "content": "k=" + key}) + "\n", encoding="utf-8")
+        assert _load_file(f)[0]["content"] == "k=" + redact.MASK
+        assert redact.mask("nothing to hide here", root) == "nothing to hide here"
 
 
 # A real server whose model is a stub: "sleep N" obeys Stop/steer, "stubborn N"

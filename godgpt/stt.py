@@ -256,9 +256,8 @@ def transcribe(data: bytes, mime: str, name: str, cfg,
         except Exception as e:
             txt, err = None, f"endpoint: {e}"
             errs.append(err)
-        txt = strip_hallucination(txt or "")
-        if txt:
-            return txt, "endpoint", None
+        if txt is not None:      # "" = it answered and heard no speech
+            return strip_hallucination(txt), "endpoint", None
         if not errs:
             errs.append("audio_transcription endpoint failed")
     txt, backend, done = try_local()

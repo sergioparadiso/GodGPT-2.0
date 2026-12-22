@@ -820,7 +820,8 @@ class Provider:
 
     def _payload(self, msgs, tools, model, temp, native):
         wired = wire_native(msgs, self.style) if native else wire_prompt(msgs)
-        if getattr(getattr(self, "ep", None), "base_url", None) in NO_VISION:
+        ep = getattr(self, "ep", None)
+        if getattr(ep, "base_url", None) in NO_VISION or not getattr(ep, "vision", True):
             wired = _strip_images(wired)
         return {"model": model, "messages": wired}
 
@@ -1058,8 +1059,9 @@ class OllamaProvider(Provider):
                   "options": {"temperature": temp,
                               # the endpoint's own window (role, profile, chat override) first
                               "num_ctx": int(getattr(self.ep, "context", 0) or 0) or self.cfg.num_ctx}})
-        if self.cfg.think is not None:
-            p["think"] = bool(self.cfg.think)
+        think = ollama_think(think_for(self), model)   # None = auto: not sent
+        if think is not None:
+            p["think"] = think
         if tools:
             p["tools"] = tools
         return p
@@ -1141,6 +1143,10 @@ class OpenAIProvider(Provider):
             p["return_progress"] = True   # llama-server: prompt_progress chunks
         if self.cfg.max_tokens:
             p["max_tokens"] = self.cfg.max_tokens
+        ep = getattr(self, "ep", None)
+        if (not getattr(self, "no_think", False) and getattr(ep, "provider", "") != "free"
+                and getattr(ep, "base_url", None) not in NO_THINK_PARAMS):
+            p.update(openai_think(think_for(self)))
         if tools:
             p["tools"] = tools
             p["tool_choice"] = "auto"
@@ -1148,6 +1154,21 @@ class OpenAIProvider(Provider):
 
     def _request(self, payload, on_delta, interrupt, used_tools, on_reasoning=None,
                  on_progress=None, on_chunk=None, on_tool_draft=None) -> Reply:
+        """A server that refuses reasoning_effort / chat_template_kwargs (400/422
+        naming them) is asked once more without them, and never sent them again."""
+        kw = {"on_reasoning": on_reasoning, "on_progress": on_progress, "on_chunk": on_chunk,
+              "on_tool_draft": on_tool_draft}
+        try:
+            return self._request_once(payload, on_delta, interrupt, used_tools, **kw)
+        except ProviderError as e:
+            if not _think_refused(e, payload):
+                raise
+            NO_THINK_PARAMS.add(self.ep.base_url)
+            payload = {k: v for k, v in payload.items() if k not in _THINK_KEYS}
+            return self._request_once(payload, on_delta, interrupt, used_tools, **kw)
+
+    def _request_once(self, payload, on_delta, interrupt, used_tools, on_reasoning=None,
+                      on_progress=None, on_chunk=None, on_tool_draft=None) -> Reply:
         """Servers without llama-server's prompt_progress (vLLM, ...): while
         the prompt is processed, report ESTIMATED progress from this
         endpoint's prefill speed measured on earlier calls; every call
@@ -1258,9 +1279,60 @@ def _tool_draft(st, idx, slot) -> None:
 # base_urls whose server refused image input (no mmproj / text-only model):
 # images go out as a text note from then on, and read_image says so
 NO_VISION: set = set()
+
+# base_urls whose server refused reasoning_effort / chat_template_kwargs (400/422):
+# the thinking level is not sent there again (same pattern as NO_VISION)
+NO_THINK_PARAMS: set = set()
+_THINK_KEYS = ("reasoning_effort", "chat_template_kwargs")
+_THINK_PARAM_MARKERS = ("reasoning_effort", "chat_template_kwargs", "enable_thinking")
+_GPT_OSS_THINK = {"off": "low", "low": "low", "medium": "medium", "high": "high", "max": "high"}
+# claude-cli: MAX_THINKING_TOKENS per level ('auto' = env untouched)
+CLAUDE_THINK_TOKENS = {"off": 0, "low": 4000, "medium": 10000, "high": 31999, "max": 63999}
+
+
+def think_for(prov) -> str:
+    """The effective thinking level of a call: what Ctx.provider_for stamped on
+    the provider (chat level, else project default), else cfg.think."""
+    lv = getattr(prov, "think_level", None)
+    if lv is None:
+        from .config import think_level
+        lv = think_level(getattr(getattr(prov, "cfg", None), "think", None))
+    return str(lv or "auto")
+
+
+def ollama_think(level, model):
+    """Ollama's 'think' value (None = do not send). gpt-oss takes a level and
+    cannot switch thinking off (off -> 'low'); other models take a bool."""
+    if level not in _GPT_OSS_THINK:
+        return None
+    if "gpt-oss" in str(model or "").lower():
+        return _GPT_OSS_THINK[level]
+    return level != "off"
+
+
+def openai_think(level) -> dict:
+    """OpenAI-compatible fields for a level ({} = auto: send nothing)."""
+    if level == "off":
+        return {"chat_template_kwargs": {"enable_thinking": False}}   # Qwen-style servers
+    if level in ("low", "medium", "high"):
+        return {"reasoning_effort": level}
+    if level == "max":
+        return {"reasoning_effort": "high"}
+    return {}
+
+
+def _think_refused(err, payload) -> bool:
+    """A 400/422 that names the thinking fields this payload carried."""
+    if not any(k in payload for k in _THINK_KEYS):
+        return False
+    if getattr(err, "status", None) not in (400, 422, None):
+        return False
+    text = str(err).lower()
+    return any(m in text for m in _THINK_PARAM_MARKERS)
 _NO_VISION_MARKERS = ("image input is not supported", "mmproj", "not a multimodal model",
                       "does not support image", "image_url is not supported",
-                      "multimodal is not supported", "does not support vision")
+                      "multimodal is not supported", "does not support vision",
+                      "image is not supported", "no image")
 _IMAGE_NOTE = "[image left out: this model server cannot read images]"
 
 

@@ -2,7 +2,7 @@
   "name": "godgpt2",
   "displayName": "GodGPT2",
   "description": "Chat with the GodGPT2 local coding agent (Ollama / vLLM / any OpenAI-compatible server) inside VS Code",
-  "version": "1.0.65",
+  "version": "1.0.68",
   "publisher": "godgpt2",
   "license": "MIT",
   "repository": {
@@ -23,6 +23,8 @@
     "onCommand:godgpt2.checkForUpdates",
     "onCommand:godgpt2.installUpdate",
     "onCommand:godgpt2.openBrowser",
+    "onCommand:godgpt2.pairPhone",
+    "onCommand:godgpt2.managePhones",
     "onView:godgpt2.chatView"
   ],
   "contributes": {
@@ -55,6 +57,15 @@
       {
         "command": "godgpt2.openBrowser",
         "title": "GodGPT2: Open Browser for Sign-in"
+      },
+      {
+        "command": "godgpt2.pairPhone",
+        "title": "GodGPT: Pair phone",
+        "icon": "$(device-mobile)"
+      },
+      {
+        "command": "godgpt2.managePhones",
+        "title": "GodGPT: Manage paired phones"
       }
     ],
     "viewsContainers": {
@@ -98,6 +109,11 @@
           "type": "number",
           "default": 8712,
           "description": "Port of the local GodGPT2 HTTP server (python -m godgpt --serve --port)."
+        },
+        "godgpt2.phonePairing": {
+          "type": "boolean",
+          "default": false,
+          "description": "Opt-in: start the server with '--pairing'. Its main port stays on 127.0.0.1; the server opens a separate TLS pairing listener on your LAN (TCP 8723, server config phone_pair_port) so paired phones (GodGPT app, same Wi-Fi) can connect. Every new phone must be approved in VS Code with the code it shows. Needs a server restart; the Windows firewall must allow python inbound on TCP 8723 and UDP 8721 ('GodGPT: Pair phone' can copy the rules)."
         },
         "godgpt2.pythonPath": {
           "type": "string",

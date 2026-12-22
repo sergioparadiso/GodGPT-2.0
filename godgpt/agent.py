@@ -23,7 +23,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import hooks, llm, prompt
+from . import hooks, llm, prompt, redact
 from .tools import CALL_ID, CORE_TOOLS as _CORE_TOOLS, Tool, default_registry
 
 # Text-mode tool-call ids must be unique across turns, agents and restarts
@@ -312,9 +312,16 @@ def _load_file(path: Path, restore: bool = True) -> list:
         # errors='replace': a crash can cut a line mid-multibyte-UTF8 and a
         # strict decode would raise UnicodeDecodeError (not OSError), bricking
         # every load — the torn line fails json.loads and is skipped anyway.
-        raw = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        raw = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return out
+    # sessions saved before redact.py may hold keys: <root>/.godgpt/<file>
+    root = path.parent.parent
+    for anc in path.parents:          # nearest .godgpt ancestor wins, so a
+        if anc.name == ".godgpt":     # deeper layout still finds the real root
+            root = anc.parent
+            break
+    raw = redact.mask(raw, root).splitlines()
     for ln in raw:
         ln = ln.strip()
         if not ln:
@@ -894,6 +901,9 @@ class Ctx:
         # {profile, model, context?, vision?} (that profile's server and key) or
         # {provider, base_url, model, context?, vision?}. Never holds a key.
         self.endpoint_override = None
+        # this chat's thinking level ('auto' = the project's cfg.think); stamped
+        # onto the provider by provider_for, so a change applies to the next call
+        self.think = "auto"
         self._provs = {}
         # guards _provs insert/clear: parallel worker threads share this cache
         # (fork_worker copies the reference) and a check-then-set race could
@@ -904,6 +914,10 @@ class Ctx:
     def vision(self) -> bool:
         ep = self.base_endpoint("default")
         # the server already refused an image: read_image must say so
+        # claude-cli always sends images as real base64 blocks (claude_cli.py
+        # _IMG_MAX), whatever the endpoint's vision flag says
+        if ep.provider in llm.CLAUDE_CLI_PROVIDERS:
+            return True
         return bool(ep.vision) and ep.base_url not in llm.NO_VISION
 
     def active_override(self, role: str = "default"):
@@ -938,6 +952,25 @@ class Ctx:
             return True
         return _server_of(self.base_endpoint(role)) == _server_of(self.cfg.endpoint_for(role))
 
+    def think_effective(self) -> str:
+        """The thinking level calls of this chat use (chat's own, else project)."""
+        from .config import effective_think
+        return effective_think(getattr(self, "think", "auto"), self.cfg)
+
+    def _stamp(self, prov):
+        """Give a provider this chat's level before a call (llm.think_for reads it).
+        Assign under _provs_lock so concurrent stampers (fork_worker shares this
+        Ctx's provider cache by reference) cannot interleave. Residual race: the
+        same-Ctx share means another chat can restamp this provider between the
+        stamp and the actual call — last-writer-wins."""
+        try:
+            level = self.think_effective()
+            with getattr(self, "_provs_lock", threading.Lock()):
+                prov.think_level = level
+        except Exception:
+            pass
+        return prov
+
     def provider_for(self, role: str, owner=None, model=None):
         """Override wins (tests inject fakes); else build per endpoint and cache.
 
@@ -960,8 +993,8 @@ class Ctx:
                 key = (ep.model, ep.provider)
                 if key not in cache:
                     cache[key] = llm.build_provider(ep, self.cfg)
-                return cache[key]
-            return llm.build_provider(ep, self.cfg)
+                return self._stamp(cache[key])
+            return self._stamp(llm.build_provider(ep, self.cfg))
         # api_key: a profile's key is resolved at use time, so a changed one
         # must not keep answering from a provider built with the old key
         # (the free pool's window moves with its presets: not a new provider)
@@ -974,7 +1007,7 @@ class Ctx:
                 if prov is None:
                     prov = llm.build_provider(ep, self.cfg)
                     self._provs[key] = prov
-        return prov
+        return self._stamp(prov)
 
     def endpoint_of(self, role: str, model=None):
         """The Endpoint a role + per-job model pick resolves to (provider_for
@@ -1085,6 +1118,7 @@ class Ctx:
         w.provider_override = self.provider_override   # per-role fakes apply tree-wide
         ov = getattr(self, "endpoint_override", None)
         w.endpoint_override = dict(ov) if ov else None   # workers follow their chat
+        w.think = getattr(self, "think", "auto")        # ... and its thinking level
         w.hub = self.hub                  # one graph for the whole tree
         w.agent_index = self.agent_index
         w.current_agent_id = self.current_agent_id   # run_task reads this as parent
@@ -1721,6 +1755,7 @@ class Agent:
             # (downgrade) — re-reading it below would mix tool modes
             live_stream = bool(provider.native)
             if (not live_stream and media and not self.worker
+                    and not getattr(provider, "sees_images", False)
                     and not getattr(self, "_img_note", False)):
                 # prompt/text mode flattens content to text (wire_prompt ->
                 # _text_of): an attached image becomes the placeholder string
@@ -2216,13 +2251,15 @@ class Agent:
         finally:
             CALL_ID.reset(tok)
         result = str(raw.get("text", "")) if isinstance(raw, dict) else str(raw)
+        # before hooks, UI, history and truncation (which could cut a key in two)
+        result = redact.mask(result, self.ctx)
         ok = not result.startswith("ERROR")
         try:
             _, note = hooks.fire(self.ctx.root, "PostToolUse", c["name"],
                                  c["args"], result=result, ok=ok,
                                  stop=getattr(self.ctx, "interrupt", None))
             if note:
-                result += "\n" + note
+                result += "\n" + redact.mask(note, self.ctx)
         except Exception:
             pass
         if c["name"] == "todo" and ok:

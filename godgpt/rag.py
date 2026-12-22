@@ -887,7 +887,8 @@ def archive_transcript(ctx_or_root, session_name: str, msgs):
         name = re.sub(r"[^a-z0-9\-]+", "-", str(session_name or "session").lower())
         name = name.strip("-") or "session"
         ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-        md = render_transcript_md(msgs)
+        from .redact import mask
+        md = mask(render_transcript_md(msgs), ctx_or_root)
         if len(md) > _ARCHIVE_CAP:          # cap the file: keep the newest part
             md = "[earlier part truncated]\n" + md[-_ARCHIVE_CAP:]
         d = root / ".godgpt" / "chat-archive"

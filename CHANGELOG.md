@@ -3,6 +3,67 @@
 Notable changes per release. Earlier releases are described in the GitHub
 release notes and the git history.
 
+## 1.0.68 (2026-12-22)
+
+### Added
+
+- **Android app download.** The release now ships the Android app as
+  `godgpt-phone.apk`; the README has an *Android app* section with the link and
+  the install steps.
+- **Windows dictation in VS Code.** The mic button can use Windows' own speech
+  recognition, which stays on this PC. If the server's transcription backend
+  drops out mid-take, dictation hands over and keeps going.
+- **Secrets are masked.** API keys from your GodGPT config are hidden before
+  tool output, reloaded sessions and chat archives reach the model or the disk.
+- **Thinking level per chat.** Pick auto, off, low, medium, high or max from the
+  chat (VS Code, the phone web page and the Android app). The project default
+  is in Settings.
+
+### Changed
+
+- **Android app: the plan strip sits above the worker strip.**
+- **No microphone permission on Android.** Dictate with the keyboard's own mic;
+  the phone web page drops its mic button for the same reason.
+- **Video attachments stop after 120 seconds of processing** and keep the frames
+  and transcript they already have.
+- **Windows dictation survives a background tab.** The server now waits 30
+  seconds (was 10) for the next poll, so throttled tabs no longer end the take.
+
+### Fixed
+
+- The last words of a stopped dictation take no longer land in the next take.
+- A dictation reply that arrived after its poll timed out is no longer lost.
+- Windows dictation follows the language detected earlier in the take.
+- Stopping Windows dictation stops the mic right away on a second click.
+- A Windows dictation process that would not close is retried instead of
+  left holding the mic.
+- Interim speech text no longer overwrites what you type meanwhile.
+- Closing the panel releases the mic; a mic prompt that never answers frees the
+  button after 15 seconds.
+- A broken config file no longer lets secrets through unmasked.
+- One network blip no longer hides the thinking-level picker on Android.
+
+## 1.0.67 (2026-12-21)
+
+### Added
+
+- **Android app: native chat.** The app no longer shows the web page. It has its
+  own chat with steering, images, dictation, jobs, worker cards, settings, a
+  model picker per chat and past conversations.
+- **Android app: switch folders.** The drawer lists the folders open on the PC
+  and recent ones. A folder that is not open gets its own GodGPT server; the
+  VS Code chat stays where it is.
+- **Phone pairing installs what it needs.** When pairing is on and the
+  `cryptography` package is missing, the server installs it in the background
+  under `~/.godgpt/pydeps`, without touching the system Python.
+
+### Fixed
+
+- **VS Code says why phone pairing is off** instead of showing nothing.
+- **Pairing survives closing a window.** One window serves the phones for all
+  folders; when it closes, another one with pairing on takes over within about
+  15 seconds.
+
 ## 1.0.65 (2026-12-20)
 
 ### Fixed

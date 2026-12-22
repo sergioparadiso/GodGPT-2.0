@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  PROTOCOL v1.1: cleartext is OFF app-wide.
+  - Phone -> PC (API client, WebView) is HTTPS only, pinned to the PC cert
+    fingerprint in code (the PC cert is self-signed, so no trust anchor here).
+  - The phone LLM server (port 8722) still speaks plain HTTP to LAN clients,
+    but that is INBOUND traffic: cleartextTrafficPermitted only governs
+    connections the app opens, so it is unaffected. Its requests are
+    authenticated with the per-device API key.
+  - Model downloads must be https:// (enforced in llm_gemma.dart too).
+  Loopback stays allowed for local tooling/tests against the phone's own
+  LLM server; it never leaves the device.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
+</network-security-config>

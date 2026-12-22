@@ -889,6 +889,10 @@ def _stage(ui, ctx, tokens):
                 out.append({"type": "text",
                             "text": f"[transcription of attached audio {p.name}]\n{txt}"})
                 ui.note(f"audio {p.name} transcribed ({len(txt)} chars)")
+            elif txt is not None:     # "" = transcribed, but nobody speaks in it
+                out.append({"type": "text",
+                            "text": f"(attached audio {p.name}: no speech detected)"})
+                ui.note(f"audio {p.name}: no speech detected")
             else:
                 out.append({"type": "text", "text": media.media_note(p, shown=ctx.vision)})
                 ui.note(f"audio {p.name} staged as note — set audio_transcription in "
@@ -1279,6 +1283,13 @@ def main(argv=None) -> int:
                     help="serve the phone page over HTTPS with a self-signed certificate: "
                          "browsers only give a page the microphone over https (or localhost), "
                          "so dictation on the phone needs this (or --phone via Tailscale)")
+    ap.add_argument("--pairing", action="store_true",
+                    help="let phones on this network find this PC (UDP 8721) and pair with a "
+                         "6-digit code (docs/PHONE_PAIRING.md) over a separate https listener "
+                         "on 0.0.0.0:--pair-port; works with any --host")
+    ap.add_argument("--pair-port", type=int, default=None,
+                    help="TCP port of the phone pairing https listener (default: config "
+                         "phone_pair_port, 8723)")
     ap.add_argument("--self-test", action="store_true", help="run the offline self-test and exit")
     ap.add_argument("--bench", action="store_true",
                     help="run the benchmark suite against the configured model and exit "
@@ -1603,11 +1614,13 @@ def main(argv=None) -> int:
             # every VS Code window's server may host the phone page (8720)
             phone_hub = host in ("127.0.0.1", "localhost", "::1")
         use_tls = bool(args.phone_https) or bool(getattr(cfg, "phone_https", False))
+        pair_on = bool(getattr(args, "pairing", False)) or bool(getattr(cfg, "phone_pairing", False))
         ui.info(f"serving on {host}:{port} (Ctrl+C to stop)")
         while True:
             try:
                 res = run_server(ctx, host, port, public_url=public_url, phone_hub=phone_hub,
-                                 use_tls=use_tls)
+                                 use_tls=use_tls, pairing=pair_on,
+                                 pair_port=getattr(args, "pair_port", None))
             except KeyboardInterrupt:
                 print()
                 return 0

@@ -130,7 +130,7 @@ def _state_payload(ctx, ui) -> dict:
             actual_ctx = pool_window(ctx.cfg)
     except Exception:
         pass
-    return {"root": str(ctx.root), "safety": ctx.safety,
+    return {"root": str(ctx.root), "safety": ctx.safety, **_think_state(ctx),
             "plan_mode": bool(getattr(ctx, "plan_mode", False)),
             "provider": ep.provider, "base_url": ep.base_url,
             "model": ep.model, "served_by": served, "tool_mode": ep.tool_mode,
@@ -200,6 +200,7 @@ def _config_payload(ctx, ui) -> dict:
            "resume_session": bool(getattr(cfg, "resume_session", True)),
            "temperature": cfg.temperature, "request_timeout": cfg.request_timeout,
            "keep_alive": cfg.keep_alive, "claude_command": cfg.claude_command,
+           "think": _think_level(getattr(cfg, "think", None)),
            "claude_enabled": bool(getattr(cfg, "claude_enabled", False)),
            "self_improve": bool(getattr(cfg, "self_improve", True)),
            "parallel_reads": bool(getattr(cfg, "parallel_reads", True)),
@@ -216,6 +217,11 @@ def _config_payload(ctx, ui) -> dict:
            "warnings": all_warnings(cfg, ctx.root),
            "config_sources": _config_sources(cfg)}
     out.update(_free_payload(cfg))
+    try:   # paired phones serving a model: picker names only (pairing.phone_roles)
+        from .pairing import phone_roles
+        out["phone_models"] = sorted(phone_roles())
+    except Exception:
+        out["phone_models"] = []
     try:
         from . import profiles
         out.update(profiles.payload(ctx))
@@ -361,6 +367,11 @@ def _apply_config(ctx, body) -> list:
         need(bool(v), "keep_alive cannot be empty (try 5m, or 0 to free the model at once)")
         cfg.keep_alive = v
         touched.append("keep_alive")
+    if "think" in body:
+        from .config import parse_think
+        lv = parse_think(body["think"])      # ValueError = a 400, like need()
+        cfg.think = None if lv == "auto" else lv
+        touched.append("think")
     if "self_improve" in body:
         cfg.self_improve = bool(body["self_improve"])
         touched.append("self_improve")
@@ -870,6 +881,7 @@ def _managed_values(cfg, safety) -> dict:
             "mcp_servers": getattr(cfg, "mcp_servers", {}) or {},
             "resume_session": bool(getattr(cfg, "resume_session", True)),
             "keep_alive": cfg.keep_alive, "claude_command": cfg.claude_command,
+            "think": _think_saved(cfg),
             "claude_enabled": bool(getattr(cfg, "claude_enabled", False)),
             "self_improve": bool(getattr(cfg, "self_improve", True)),
             "parallel_reads": bool(getattr(cfg, "parallel_reads", True)),
@@ -3310,6 +3322,98 @@ def save_chat_swarm(ctx, cid="", on=False) -> None:
     _write_json(str(side), d)
 
 
+def _read_sidecar(side) -> dict:
+    """A chat's sidecar as a dict ({} = missing or damaged)."""
+    try:
+        d = json.loads(Path(side).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _merge_sidecar(side, **keys) -> None:
+    """Read-merge-write ONE chat's sidecar (model choice, swarm and think share
+    it): a None value drops that key; the file goes only when nothing is left.
+    OSError = nothing changed."""
+    d = _read_sidecar(side)
+    for k, v in keys.items():
+        if v is None:
+            d.pop(k, None)
+        else:
+            d[k] = v
+    if d:
+        _write_json(str(side), d)
+    else:
+        try:
+            Path(side).unlink()
+        except FileNotFoundError:
+            pass
+
+
+# -- per-chat thinking level (GET/POST /api/chat/<id>/think) -------------------
+# ctx.think holds it ('auto' = the project's cfg.think); provider_for stamps the
+# effective level onto the provider before every model call, so a POST while
+# the chat is busy applies to its next call. Persisted under 'think'.
+_CHAT_THINK_RE = re.compile(r"^/api/chat/([^/]+)/think$")
+
+
+def chat_think_id(path) -> str:
+    """The chat id in /api/chat/<id>/think ('' = another path)."""
+    m = _CHAT_THINK_RE.match(str(path or ""))
+    return m.group(1) if m else ""
+
+
+def _think_level(value) -> str:
+    from .config import think_level
+    return think_level(value)
+
+
+def _think_saved(cfg):
+    """cfg.think as a save writes it: None (null) = auto, else the level."""
+    lv = _think_level(getattr(cfg, "think", None))
+    return None if lv == "auto" else lv
+
+
+def _think_state(ctx) -> dict:
+    """/api/state's fields: the chat's level and the one calls really use."""
+    from .config import effective_think
+    lv = _think_level(getattr(ctx, "think", "auto"))
+    return {"think": lv, "think_effective": effective_think(lv, getattr(ctx, "cfg", None))}
+
+
+def load_chat_think(ctx) -> str:
+    """Give a chat the thinking level its sidecar saved (restart, fork)."""
+    from .agent import session_path
+    ctx.think = _think_level(_read_sidecar(chat_sidecar(session_path(ctx))).get("think"))
+    return ctx.think
+
+
+def chat_think_payload(ctx) -> dict:
+    """GET/POST /api/chat/<id>/think: {ok, level, effective, default}."""
+    st = _think_state(ctx)
+    return {"ok": True, "level": st["think"], "effective": st["think_effective"],
+            "default": _think_level(getattr(ctx.cfg, "think", None))}
+
+
+def set_chat_think(ctx, body) -> tuple:
+    """POST /api/chat/<id>/think {level}: (status, payload). No 409 for a busy
+    chat: the level applies to its next model call."""
+    from .agent import session_path
+    from .config import parse_think
+    if not isinstance(body, dict) or "level" not in body:
+        return 400, {"ok": False, "error": "level is required (auto/off/low/medium/high/max)"}
+    try:
+        lv = parse_think(body["level"])
+    except ValueError as e:
+        return 400, {"ok": False, "error": str(e)}
+    try:
+        _merge_sidecar(chat_sidecar(session_path(ctx)), think=None if lv == "auto" else lv)
+    except OSError as e:
+        return 500, {"ok": False, "error": f"could not save the thinking level: {e}"}
+    ctx.think = lv
+    return 200, chat_think_payload(ctx)
+
+
 def _active_override(ctx):
     fn = getattr(ctx, "active_override", None)
     return fn() if callable(fn) else None
@@ -3438,7 +3542,14 @@ def load_chat_override(ctx) -> str:
     without a word."""
     from .agent import session_path
     try:
+        load_chat_think(ctx)        # the thinking level rides the same sidecar
+    except Exception:
+        ctx.think = "auto"
+    try:
         d = json.loads(chat_sidecar(session_path(ctx)).read_text(encoding="utf-8"))
+        if isinstance(d, dict) and "endpoint_override" not in d:
+            ctx.endpoint_override = None    # swarm / think only: no model choice
+            return ""
         ov = d.get("endpoint_override") if isinstance(d, dict) else None
         if not isinstance(ov, dict) or not ov:
             raise ValueError("it holds no model choice")
@@ -3529,13 +3640,9 @@ def switch_chat_override(ctx, state, ov) -> str:
     trouble after the save is the returned note ('' = none)."""
     from .agent import session_path
     side = chat_sidecar(session_path(ctx))
-    if ov:
-        _write_json(str(side), {"endpoint_override": ov})
-    else:
-        try:
-            side.unlink()
-        except FileNotFoundError:
-            pass
+    # merge: the sidecar also holds 'swarm' and 'think' (it used to be
+    # overwritten, or deleted on a reset, wiping them)
+    _merge_sidecar(side, endpoint_override=ov or None)
     ctx.endpoint_override = dict(ov) if ov else None
     ctx.override_lost = ""
     ctx.clear_provider_cache(learned=False)

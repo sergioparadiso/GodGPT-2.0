@@ -35,7 +35,7 @@ _SECRET_RE = re.compile(r"(api_?key|token|password|secret)", re.I)
 MANAGED_KEYS = ("provider", "base_url", "model", "tool_mode", "vision", "num_ctx", "context",
                 "safety", "temperature", "max_tokens", "request_timeout", "max_steps",
                 "worker_max_steps", "max_workers", "max_delegate_depth", "max_total_workers",
-                "worker_roles", "mcp_servers", "resume_session", "keep_alive", "claude_command",
+                "worker_roles", "mcp_servers", "resume_session", "keep_alive", "think", "claude_command",
                 "claude_enabled", "self_improve", "parallel_reads", "orchestrator_model",
                 "auto_rag", "roles", "fallback_models", "allowed_tools", "api_key",
                 "tool_search", "core_tools",
@@ -61,6 +61,48 @@ def _coerce_ep(d: dict) -> dict:
     return out
 
 
+
+
+class _Roles(dict):
+    """cfg.roles plus the runtime 'phone' / 'phone:<device_id>' profiles of
+    paired phones serving a model (pairing.phone_roles, docs/PHONE_PAIRING.md M).
+    Lookups only (in, [], get, truth): iteration, len, copies, json and every
+    save see the stored roles alone, so a phone profile never reaches a file."""
+    __slots__ = ()
+
+    @staticmethod
+    def _phone(key):
+        if not (isinstance(key, str) and (key == "phone" or key.startswith("phone:"))):
+            return None
+        try:
+            from .pairing import phone_roles
+            return phone_roles().get(key)
+        except Exception:
+            return None
+
+    def __contains__(self, key):
+        return dict.__contains__(self, key) or self._phone(key) is not None
+
+    def __missing__(self, key):
+        p = self._phone(key)
+        if p is None:
+            raise KeyError(key)
+        return p
+
+    def get(self, key, default=None):
+        if dict.__contains__(self, key):
+            return dict.__getitem__(self, key)
+        p = self._phone(key)
+        return default if p is None else p
+
+    def __bool__(self):   # `cfg.roles or {}` must keep the phone profiles
+        if dict.__len__(self):
+            return True
+        try:
+            from .pairing import phone_roles
+            return bool(phone_roles())
+        except Exception:
+            return False
 
 
 @dataclass
@@ -112,7 +154,10 @@ class Config:
         "jobs": 16000})
     compact_ratio: float = 0.72    # compact history above ratio * context tokens
     keep_alive: str = "5m"         # ollama keep_alive
-    think: object = None           # ollama "think" option (True/False/None = don't send)
+    # project thinking level: None/'auto' (send nothing new) | off | low | medium |
+    # high | max ('mid' = medium; legacy True = medium, False = off). Per chat:
+    # Ctx.think overrides it; providers map it (llm.py think_for / claude_cli).
+    think: object = None
     request_timeout: float = 300.0
 
     safety: str = "ask"            # ask | auto | yolo  (user approval policy, content is never filtered)
@@ -142,6 +187,11 @@ class Config:
     # serve the phone page over https with a self-signed cert (~/.godgpt/
     # phone_tls): phones need a secure context before Chrome grants the mic
     phone_https: bool = False
+    # phone pairing (docs/PHONE_PAIRING.md): UDP discovery + /api/pair/*, same as
+    # --serve --pairing; phones use a separate always-TLS listener on
+    # 0.0.0.0:<phone_pair_port> (--pair-port), any main host works
+    phone_pairing: bool = False
+    phone_pair_port: int = 8723
     image_gen: dict = field(default_factory=dict)  # {base_url, api_key, model} for generate_image
     # browser tool (tools/browser.py): {mode: profile|attach|fresh, prefer: chrome|edge,
     # cdp_url}. profile (default) = a visible Chrome/Edge window on its own GodGPT
@@ -179,6 +229,50 @@ class Config:
                                              and str(v or "").strip() in ("", "0"))}))
         return Endpoint(**base)
 
+    def __setattr__(self, name, value):
+        # roles always answers the runtime phone profiles too (_Roles)
+        if name == "roles" and isinstance(value, dict) and not isinstance(value, _Roles):
+            value = _Roles(value)
+        object.__setattr__(self, name, value)
+
+
+THINK_LEVELS = ("auto", "off", "low", "medium", "high", "max")
+_THINK_ALIASES = {"mid": "medium", "none": "auto", "default": "auto",
+                  "true": "medium", "on": "medium", "false": "off"}
+
+
+def parse_think(value) -> str:
+    """A thinking level from a request, a sidecar or a config file.
+    None/'' = 'auto'; True = 'medium', False = 'off' (the old ollama bool);
+    'mid' = 'medium'. ValueError on anything else."""
+    if value is None:
+        return "auto"
+    if isinstance(value, bool):
+        return "medium" if value else "off"
+    if not isinstance(value, str):
+        raise ValueError(f"think must be one of {'/'.join(THINK_LEVELS)}")
+    s = value.strip().lower() or "auto"
+    s = _THINK_ALIASES.get(s, s)
+    if s not in THINK_LEVELS:
+        raise ValueError(f"unknown thinking level {value!r}: use one of {'/'.join(THINK_LEVELS)} (or mid)")
+    return s
+
+
+def think_level(value) -> str:
+    """parse_think that never raises: a damaged value means 'auto'."""
+    try:
+        return parse_think(value)
+    except ValueError:
+        return "auto"
+
+
+def effective_think(chat_level, cfg=None) -> str:
+    """The level a call really uses: the chat's own, else the project default."""
+    lv = think_level(chat_level)
+    if lv == "auto":
+        lv = think_level(getattr(cfg, "think", None))
+    return lv
+
 
 def _from_dict(cfg: Config, d: dict) -> Config:
     ep = asdict(cfg.endpoint)
@@ -194,7 +288,8 @@ def _from_dict(cfg: Config, d: dict) -> Config:
               "resume_session", "orchestrator_model", "auto_rag", "max_workers",
               "max_delegate_depth", "max_total_workers", "worker_roles", "mcp_servers",
               "tool_result_chars", "audio_transcription", "stt", "fallback_models",
-              "port", "host", "auto_restart", "folders", "phone_port", "phone_https",
+              "port", "host", "auto_restart", "folders", "phone_port", "phone_https", "phone_pairing",
+              "phone_pair_port",
               "tool_search", "core_tools",
               "swarm", "worker_timeout", "swarm_max_total_workers", "mcp_timeout",
               "free_keys", "free_accounts", "free_order", "free_exclude", "free_models"):

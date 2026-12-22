@@ -133,6 +133,47 @@
     if (modelMenu) { closeModelMenu(); } else { openModelMenu(); }
   });
   makeClickable(modelChip);
+  // thinking level of THIS chat (GET/POST /api/chat/<id>/think; openThinkMenu).
+  // Hidden until /api/state carries `think`: an older server has no endpoint.
+  // style.display, not [hidden]: the .chip display rule would beat it.
+  var THINK_LEVELS = [['auto', 'auto'], ['off', 'off'], ['low', 'low'],
+                      ['medium', 'mid'], ['high', 'high'], ['max', 'max']];
+  function thinkLabel(v) {
+    for (var i = 0; i < THINK_LEVELS.length; i++) {
+      if (THINK_LEVELS[i][0] === v) { return THINK_LEVELS[i][1]; }
+    }
+    return v || '?';
+  }
+  var thinkChip = el('span', 'chip thinkchip', '\uD83D\uDCAD \u2026');
+  thinkChip.style.display = 'none';
+  thinkChip.setAttribute('aria-haspopup', 'menu');
+  thinkChip.setAttribute('aria-expanded', 'false');
+  thinkChip.setAttribute('aria-label', 'Thinking level');
+  thinkChip.addEventListener('click', function () {
+    if (thinkMenu) { closeThinkMenu(); } else { openThinkMenu(); }
+  });
+  makeClickable(thinkChip);
+  var thinkDefault = null;   // project default, from the last GET/POST reply
+  // level undefined = this server knows no thinking levels: hide the chip
+  function paintThink(level, eff, def) {
+    if (def !== undefined) { thinkDefault = def || 'auto'; }
+    if (level === undefined) {
+      thinkChip.style.display = 'none';
+      closeThinkMenu();
+      return;
+    }
+    level = level || 'auto';
+    var lab = thinkLabel(level);
+    thinkChip.style.display = '';
+    thinkChip.textContent = '\uD83D\uDCAD ' + lab;
+    var t = 'thinking level of this chat: ' + lab;
+    if (level === 'auto') { t += eff ? ' (effective now: ' + thinkLabel(eff) + ')' : ' (the model decides)'; }
+    else if (eff && eff !== level) { t += ' (effective: ' + thinkLabel(eff) + ')'; }
+    if (thinkDefault) { t += '\nproject default: ' + thinkLabel(thinkDefault); }
+    thinkChip.title = t + '\nclick to change \u2014 applies from the next model call';
+    thinkChip.setAttribute('aria-label', 'Thinking level: ' + lab +
+      (level === 'auto' && eff ? ', effective ' + thinkLabel(eff) : ''));
+  }
   // root/safety chips carry an icon + a text span: narrow widths hide the
   // text (CSS) and the title tooltip keeps the full value reachable.
   var rootChip = el('span', 'chip dim iconchip', '');
@@ -177,7 +218,7 @@
   thinkBtn.title = 'Thinking: show the model\u2019s thinking stream (reasoning models) in a collapsible block above each answer';
   thinkBtn.addEventListener('click', function () { setThinking(!state.showThinking); });
   var attachBtn = el('button', 'hbtn icon attachbtn', '📎');
-  attachBtn.title = 'Attach image(s) to your next message — or just paste one anywhere in the panel';
+  attachBtn.title = 'Attach image(s)/video to your next message — or just paste one anywhere in the panel';
   var compactBtn = el('button', 'hbtn icon', '✂');
   compactBtn.textContent = '✂';
   compactBtn.title = 'Compact: summarize the conversation now — frees context without losing the thread; works during a run too (folds at the next step) (same as /compact)';
@@ -199,7 +240,7 @@
   // the status chips read left-to-right right after the tabs (user: this bar
   // belongs on the left); only the action buttons stay right-aligned
   var chipBar = el('span', 'chipbar');
-  [modelChip, rootChip, safetyChip, planChip, tokChip].forEach(function (x) { chipBar.appendChild(x); });
+  [modelChip, thinkChip, rootChip, safetyChip, planChip, tokChip].forEach(function (x) { chipBar.appendChild(x); });
   hdrMid.appendChild(chipBar);
   [gearsBtn, thinkBtn, compactBtn, clearBtn, histBtn, newSessBtn].forEach(function (x) { hdrRight.appendChild(x); });
   hdr.appendChild(hdrLeft);
@@ -577,6 +618,138 @@
   }, true);
   window.addEventListener('resize', placeModelMenu);
 
+  // ---------- per-chat thinking level (header 💭 chip) ----------
+  // /api/chat/<id>/think: never 409 (applies to the next model call, even
+  // mid-run); 404 = an older server, so the chip hides instead of erroring.
+  var thinkMenu = null;
+  function closeThinkMenu(refocus) {
+    if (thinkMenu && thinkMenu.parentNode) { thinkMenu.parentNode.removeChild(thinkMenu); }
+    thinkMenu = null;
+    thinkChip.setAttribute('aria-expanded', 'false');
+    if (refocus) { thinkChip.focus(); }
+  }
+  function placeThinkMenu() {
+    if (!thinkMenu) { return; }
+    var rc = thinkChip.getBoundingClientRect();
+    thinkMenu.style.top = Math.round(rc.bottom + 2) + 'px';
+    thinkMenu.style.left = Math.max(4, Math.min(Math.round(rc.left),
+      window.innerWidth - thinkMenu.offsetWidth - 4)) + 'px';
+  }
+  function thinkReply(r) {
+    return r.json().catch(function () { return {}; }).then(function (d) {
+      if (r.ok && d && d.ok !== false) { return d; }
+      var e = new Error((d && d.error) || ('HTTP ' + r.status));
+      e.status = r.status;
+      throw e;
+    });
+  }
+  function openThinkMenu() {
+    closeThinkMenu();
+    var id = state.chat;   // replies about another chat must not paint this one
+    var url = '/api/chat/' + encodeURIComponent(id) + '/think';
+    var sending = false;
+    var m = el('div', 'tabmenu modelmenu thinkmenu');
+    thinkMenu = m;
+    m.setAttribute('role', 'menu');
+    m.setAttribute('aria-label', 'Thinking level for this chat');
+    m.tabIndex = -1;
+    var list = el('div', 'modelmenulist');
+    list.appendChild(el('div', 'modelmenunote', 'loading\u2026'));
+    var note = el('div', 'modelmenunote modelmenumsg');
+    note.setAttribute('role', 'alert');
+    note.hidden = true;
+    var foot = el('div', 'modelmenunote modelmenufoot',
+                  'This chat only \u2014 applies from the next model call, also mid-run');
+    m.appendChild(list);
+    m.appendChild(note);
+    m.appendChild(foot);
+    function alive() { return thinkMenu === m; }
+    function say(t, bad) {
+      note.textContent = t || '';
+      note.hidden = !t;
+      note.classList.toggle('bad', !!bad);
+      if (bad && !m.contains(document.activeElement)) { m.focus(); }
+    }
+    // 404: the server has no thinking levels (older build) or the chat is gone
+    function gone() {
+      if (alive()) { closeThinkMenu(); }
+      if (state.chat === id) { paintThink(undefined); }
+      toast('thinking level: this server does not support it (update/restart it)', 'info');
+    }
+    function apply(level) {
+      if (sending) { return; }
+      sending = true;
+      m.classList.add('sending');
+      say('applying\u2026');
+      post(url, { level: level }).then(thinkReply).then(function (d) {
+        sending = false;
+        m.classList.remove('sending');
+        if (state.chat === id) { paintThink(d.level, d.effective, d['default']); }
+        if (alive()) { closeThinkMenu(true); }
+        if (state.chat === id) { refreshState(); }
+      }).catch(function (e) {
+        sending = false;
+        m.classList.remove('sending');
+        if (e && e.status === 404) { gone(); return; }
+        if (alive()) { say(modelErrText(e), true); }
+        else { toast('thinking level of chat ' + id + ' not changed: ' + modelErrText(e)); }
+      });
+    }
+    function paint(d) {
+      clear(list);
+      THINK_LEVELS.forEach(function (lv) {
+        var on = (d.level || 'auto') === lv[0];
+        var txt = lv[1];
+        if (lv[0] === 'auto' && on && d.effective) { txt += ' \u00B7 now ' + thinkLabel(d.effective); }
+        var it = el('button', 'tabmenuit' + (on ? ' on' : ''), (on ? '\u2713 ' : '') + txt);
+        it.setAttribute('role', 'menuitemradio');
+        it.setAttribute('aria-checked', on ? 'true' : 'false');
+        it.title = lv[0] === 'auto' ? 'let the model/server pick' : lv[0] === 'off' ? 'no thinking'
+          : 'thinking effort: ' + lv[0];
+        it.addEventListener('click', function () { apply(lv[0]); });
+        list.appendChild(it);
+      });
+      if (d['default'] !== undefined) {
+        foot.textContent = 'This chat only \u2014 applies from the next model call, also mid-run. Project default: ' +
+          thinkLabel(d['default'] || 'auto') + ' (Settings)';
+      }
+      placeThinkMenu();
+      var first = list.querySelector('.tabmenuit.on') || list.querySelector('.tabmenuit');
+      if (first) { first.focus(); }
+    }
+    m.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' || e.key === 'Tab') {
+        if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); }
+        closeThinkMenu(e.key === 'Escape');
+        return;
+      }
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') { return; }
+      var its = Array.prototype.slice.call(list.querySelectorAll('.tabmenuit:not(:disabled)'));
+      var at = its.indexOf(document.activeElement), n = its.length;
+      if (!n) { return; }
+      e.preventDefault();
+      its[at < 0 ? 0 : (at + (e.key === 'ArrowDown' ? 1 : n - 1)) % n].focus();
+    });
+    document.body.appendChild(m);   // not in the chip bar: it clips overflow
+    thinkChip.setAttribute('aria-expanded', 'true');
+    placeThinkMenu();
+    m.focus();
+    fetch(API + url).then(thinkReply).then(function (d) {
+      if (!alive()) { return; }
+      if (state.chat === id) { paintThink(d.level, d.effective, d['default']); }
+      paint(d);
+    }).catch(function (e) {
+      if (e && e.status === 404) { gone(); return; }
+      if (!alive()) { return; }
+      clear(list);
+      say('cannot read the thinking level: ' + modelErrText(e), true);
+    });
+  }
+  document.addEventListener('click', function (ev) {
+    if (thinkMenu && !thinkMenu.contains(ev.target) && !thinkChip.contains(ev.target)) { closeThinkMenu(); }
+  }, true);
+  window.addEventListener('resize', placeThinkMenu);
+
   var chatPage = el('div', 'page chat');
   var boardPage = el('div', 'page board');
   var agentsPage = el('div', 'page agents');
@@ -775,8 +948,8 @@
   composer.appendChild(swarmLbl);
 
   chatPage.appendChild(planPanel);
-  chatPage.appendChild(workerPanel);
   chatPage.appendChild(jobPanel);
+  chatPage.appendChild(workerPanel);
   // ---- multi-chat tab bar: one chip per server chat + [+] new chat ----
   var chatBar = el('div', 'chatbar');
   chatPage.appendChild(chatBar);
@@ -929,6 +1102,10 @@
   var visionIn = el('input', 'setcheck');
   visionIn.type = 'checkbox';
   setRow('vision', visionIn, 'off: images arrive as stubs instead of being sent to the model');
+  var fThink = setRow('thinking level', mkSel([['auto', 'auto (the model decides)'], ['off', 'off'],
+    ['low', 'low'], ['medium', 'mid'], ['high', 'high'], ['max', 'max']]),
+    'project default for reasoning models; each chat can override it from the \uD83D\uDCAD chip in the header');
+  fThink.setAttribute('aria-label', 'Thinking level, project default');
   var keyIn = el('input', 'setin');
   keyIn.type = 'password';
   keyIn.placeholder = 'not set';
@@ -1077,7 +1254,7 @@
   app.appendChild(fileInputEl());
   function fileInputEl() {
     var f = el('input', 'hiddenfile');
-    f.type = 'file'; f.accept = 'image/*'; f.multiple = true; f.style.display = 'none';
+    f.type = 'file'; f.accept = 'image/*,video/*'; f.multiple = true; f.style.display = 'none';
     fileInput = f; return f;
   }
   var fileInput;
@@ -1558,6 +1735,8 @@
       modelChip.title = (own ? 'this chat: ' + (s.model || '?') +
           (s.profile ? ' (profile ' + s.profile + ')' : '') + '\n' : '') +
         modelChip.title + '\nclick to choose the model of this chat';
+      // thinking level: only a server that knows it sends `think` (null = auto)
+      paintThink('think' in s ? (s.think || 'auto') : undefined, s.think_effective);
       rootTxt.textContent = s.root || '';
       rootChip.title = 'project root (everything is jailed to this): ' + (s.root || '?');
       safetyTxt.textContent = s.safety || '?';
@@ -1756,6 +1935,9 @@
     modelChip.textContent = '…';   // until this chat's own state lands
     modelChip.classList.remove('override');
     modelChip.title = '';
+    closeThinkMenu();        // same for the thinking level
+    thinkChip.textContent = '\uD83D\uDCAD \u2026';
+    thinkChip.title = '';
     stashDraft();
     // Drop this view's queue and clear ITS persisted copy while state.chat is
     // still the old id. Doing this after the reassign would wipe the target

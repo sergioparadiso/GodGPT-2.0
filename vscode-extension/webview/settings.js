@@ -9,11 +9,12 @@
   // behave exactly as before (no scope sent).
   var cfgSources = null;
   var cfgScope = '';
+  var thinkCfgKnown = false;   // /api/config carries `think` (thinking level default)
   // field -> managed key(s) for the provenance tag; a field whose save body
   // key differs from the JSON key is mapped here
   var CFG_FIELDS = [
     ['provider', fProvider], ['base_url', fBaseIn], ['model', modelIn],
-    ['tool_mode', fTool], ['vision', visionIn], ['safety', fSafety],
+    ['tool_mode', fTool], ['vision', visionIn], ['think', fThink], ['safety', fSafety],
     ['temperature', tempIn], ['num_ctx', ctxIn], ['max_tokens', maxTokIn],
     ['max_steps', stepsIn], ['worker_max_steps', wstepsIn],
     ['max_workers', mwIn], ['max_delegate_depth', mddIn],
@@ -369,6 +370,17 @@
       modelIn.value = c.model || '';
       fTool.value = c.tool_mode || 'auto';
       visionIn.checked = !!c.vision;
+      // thinking level: an older server has no `think` key — hide the row and
+      // leave it out of the save body (settingsForm checks thinkCfgKnown)
+      // (a partial POST reply without `provider` keeps what we knew)
+      if ('think' in c) { thinkCfgKnown = true; } else if ('provider' in c) { thinkCfgKnown = false; }
+      var thRow = fThink.closest ? fThink.closest('.setrow') : null;
+      if (thRow) { thRow.style.display = thinkCfgKnown ? '' : 'none'; }
+      if ('think' in c) {
+        var thv = String(c.think || 'auto');
+        fThink.value = Array.prototype.some.call(fThink.options, function (o) { return o.value === thv; })
+          ? thv : 'auto';
+      }
       fSafety.value = c.safety || 'ask';
       tempIn.value = c.temperature;
       ctxIn.value = c.num_ctx;
@@ -662,6 +674,7 @@
       parallel_reads: prIn.checked,
       auto_rag: arIn.checked
     };
+    if (thinkCfgKnown) { body.think = fThink.value; }   // 'auto' = no project default
     if (body.provider === 'free') {
       body.base_url = '';                 // unused by the router (contract: send '')
     } else if (keyIn.value) {
