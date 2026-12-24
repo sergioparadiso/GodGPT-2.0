@@ -73,6 +73,18 @@ List<Object> transcriptRows(ChatController ctl) {
         break;
       }
     }
+    if (!found && w.spawnKey != 0) {
+      // Nothing spawned this worker on screen (the self-review reflector, a
+      // delegation that scrolled out of the shown history): it belongs where
+      // the transcript ended when it appeared. Falling back to the last row
+      // instead dragged the card to the bottom while a new message streamed.
+      for (var i = items.length - 1; i >= 0; i--) {
+        if (items[i].key == w.spawnKey) {
+          at = i;
+          break;
+        }
+      }
+    }
     (under[at] ??= []).add(w);
   }
   return [

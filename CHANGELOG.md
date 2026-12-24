@@ -3,6 +3,29 @@
 Notable changes per release. Earlier releases are described in the GitHub
 release notes and the git history.
 
+## 1.0.70 (2026-12-24)
+
+### Fixed
+
+- **Android app: sending several screenshots no longer fails with "Connection
+  reset by peer".** On a slow or routed link (mobile data, Tailscale) a
+  multi-picture message could stall for 15 seconds mid-upload, and the PC then
+  dropped the connection. The PC now keeps an upload alive as long as data keeps
+  arriving, and the app no longer reuses a connection the PC already closed.
+  Update both the VS Code extension and the app.
+- **Android app: a worker's card stays where the worker started.** A
+  self-review card no longer sticks to the bottom while a new message streams.
+- **Phone web page: tapping outside the message box closes the keyboard**, and
+  copying text no longer pops the keyboard up.
+- **Models that refuse a reasoning setting are retried without thinking**, also
+  when their error message is worded slightly differently.
+
+### Changed
+
+- **Android app: readable send errors.** A dropped connection or a slow PC now
+  says what happened instead of showing a raw socket error, and attachments too
+  big for the PC (64 MB per message) are refused before the upload starts.
+
 ## 1.0.69 (2026-12-22)
 
 ### Fixed

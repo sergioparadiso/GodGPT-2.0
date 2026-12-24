@@ -714,11 +714,24 @@ function showImg(src, name) {
 }
 function copyText(t) {
   function legacy() {
-    var a = el('textarea'); a.value = t; a.setAttribute('readonly', '');
-    a.style.position = 'fixed'; a.style.top = '0'; a.style.opacity = '0';
-    document.body.appendChild(a); a.select(); a.setSelectionRange(0, t.length);
-    var ok = false; try { ok = document.execCommand('copy'); } catch (x) { }
-    a.remove(); return ok;
+    // a contenteditable DIV, not a textarea: focusing+selecting a textarea on
+    // a phone summons the soft keyboard just from tapping Copy. A div keeps
+    // execCommand('copy') working without ever raising the keyboard, and the
+    // focus the tap was on (the composer) is restored afterwards.
+    var was = document.activeElement;
+    var a = el('div'); a.contentEditable = 'true'; a.textContent = t;
+    a.style.position = 'fixed'; a.style.top = '0'; a.style.left = '0'; a.style.opacity = '0';
+    document.body.appendChild(a);
+    var ok = false;
+    try {
+      var r = document.createRange(); r.selectNodeContents(a);
+      var s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+      ok = document.execCommand('copy');
+    } catch (x) { }
+    var s2 = window.getSelection(); if (s2) { s2.removeAllRanges(); }
+    a.remove();
+    try { if (was && was.focus && document.activeElement !== was) { was.focus({ preventScroll: true }); } } catch (x) { }
+    return ok;
   }
   // the tailnet URL is plain http: navigator.clipboard only exists on https
   if (navigator.clipboard && window.isSecureContext) {
@@ -2252,6 +2265,16 @@ function grow() {
   emptyState();
 }
 inp.addEventListener('input', grow);
+// A tap outside the composer must put the soft keyboard away. On touch
+// browsers a tap on plain content (the chat log, a button) does NOT blur a
+// focused input by itself, so the keyboard could sit over the chat with no
+// way to dismiss it. Taps inside the composer (textarea, send, attach)
+// keep the keyboard up for the next message.
+document.addEventListener('pointerdown', function (e) {
+  if (document.activeElement !== inp) { return; }
+  var c = document.getElementById('composer');
+  if (c && !c.contains(e.target)) { inp.blur(); }
+});
 
 $('#att').onclick = function () { $('#file').click(); };
 function renderSwarm() { $('#swarm').classList.toggle('on', !!swarmOn); }

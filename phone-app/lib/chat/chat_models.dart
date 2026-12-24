@@ -247,6 +247,7 @@ class WorkerState {
     this.report = '',
     this.t0 = 0,
     this.batchTag = '',
+    this.spawnKey = 0,
   }) : tools = tools ?? [];
 
   final int id;
@@ -266,6 +267,11 @@ class WorkerState {
   /// Start time in epoch milliseconds (0 when unknown).
   int t0;
   String batchTag;
+
+  /// [ChatItem.key] of the transcript's last row when this worker first
+  /// appeared (0 = none). A worker with no `task` row to sit under (e.g. the
+  /// post-run self-review) stays there instead of chasing the bottom.
+  final int spawnKey;
 }
 
 /// One swarm batch. Mutable: `batch` events patch it in place.

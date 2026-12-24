@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
@@ -1744,6 +1745,11 @@ class ChatController extends ChangeNotifier {
           doing: 'starting…',
           status: 'starting',
           t0: _nowMs(),
+          // Remember where the transcript ended: a worker nobody delegated via
+          // a visible `task` row (the self-review reflector) stays here while
+          // new main-agent rows stream in below it, instead of being dragged
+          // to the bottom of the list on every rebuild.
+          spawnKey: items.isEmpty ? 0 : items.last.key,
         ))
       ..parent = _parentOf(ag['parent']);
     _workers[key] = w;
@@ -2158,8 +2164,19 @@ class ChatController extends ChangeNotifier {
         : s;
   }
 
-  static String _errText(Object e) =>
-      e is ApiException && e.message.isNotEmpty ? e.message : '$e';
+  static String _errText(Object e) {
+    if (e is ApiException && e.message.isNotEmpty) return e.message;
+    if (e is SocketException) {
+      return 'Cannot reach the PC: the connection was cut (weak network, or '
+          'the PC dropped the upload). Try again, or send fewer/smaller '
+          'pictures.';
+    }
+    if (e is TimeoutException) {
+      return 'The PC took too long to answer. Check its connection and try '
+          'again.';
+    }
+    return '$e';
+  }
 
   /// The server cuts an echoed message at 20000 characters.
   static String _echoKey(String text) {

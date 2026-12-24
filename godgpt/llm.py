@@ -1284,7 +1284,9 @@ NO_VISION: set = set()
 # the thinking level is not sent there again (same pattern as NO_VISION)
 NO_THINK_PARAMS: set = set()
 _THINK_KEYS = ("reasoning_effort", "chat_template_kwargs")
-_THINK_PARAM_MARKERS = ("reasoning_effort", "chat_template_kwargs", "enable_thinking")
+# some servers name the field with a space ("Unexpected reasoning effort high.")
+_THINK_PARAM_MARKERS = ("reasoning_effort", "chat_template_kwargs", "enable_thinking",
+                        "reasoning effort")
 _GPT_OSS_THINK = {"off": "low", "low": "low", "medium": "medium", "high": "high", "max": "high"}
 # claude-cli: MAX_THINKING_TOKENS per level ('auto' = env untouched)
 CLAUDE_THINK_TOKENS = {"off": 0, "low": 4000, "medium": 10000, "high": 31999, "max": 63999}

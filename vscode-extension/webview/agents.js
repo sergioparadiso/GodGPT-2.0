@@ -316,15 +316,26 @@
   // Clipboard write that also works where the async API is missing or refused.
   function agCopy(text) {
     function old() {
-      var t = el('textarea');
-      t.value = text;
+      // a contenteditable DIV, not a textarea: focusing + selecting a textarea
+      // steals focus from whatever had it (the composer) and on a touch device
+      // can raise the soft keyboard just from tapping Copy. The div keeps
+      // execCommand('copy') alive; the previous focus is restored after.
+      var was = document.activeElement;
+      var t = el('div');
+      t.contentEditable = 'true';
+      t.textContent = text;
       t.style.position = 'fixed';
       t.style.opacity = '0';
       document.body.appendChild(t);
-      t.select();
       var ok = false;
-      try { ok = document.execCommand('copy'); } catch (e) { /* refused */ }
+      try {
+        var r = document.createRange(); r.selectNodeContents(t);
+        var s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+        ok = document.execCommand('copy');
+      } catch (e) { /* refused */ }
+      var s2 = window.getSelection(); if (s2) { s2.removeAllRanges(); }
       t.remove();
+      try { if (was && was.focus && document.activeElement !== was) { was.focus({ preventScroll: true }); } } catch (e) { /* gone */ }
       return ok ? Promise.resolve() : Promise.reject(new Error('the clipboard is not available'));
     }
     return navigator.clipboard && navigator.clipboard.writeText

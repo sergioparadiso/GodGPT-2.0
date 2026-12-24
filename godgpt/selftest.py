@@ -294,12 +294,22 @@ def think_level_provider_mapping():
     fr = free_router._new_provider(Endpoint(provider="openai", base_url=url, model="m", tool_mode="prompt"), cfg)
     assert not any(k in pay(fr, "high") or k in pay(fr, "off") for k in keys), "free pool got a level"
     # a server refusing the field: one retry without it, never sent again
+    hi = pay(a, "high")
+    for msg in ("HTTP 400: Unrecognized request argument supplied: reasoning_effort",
+                "HTTP 400: Unexpected reasoning effort high. Supported types are xhigh"):
+        e = llm.ProviderError(msg)
+        e.status = 400
+        assert llm._think_refused(e, hi), msg
+    # both spellings end the retry loop the same way
     calls = []
 
     def once(payload, *a_, **k_):
         calls.append(dict(payload))
         if len(calls) == 1:
-            e = llm.ProviderError(f"HTTP 400 from {url}: Unrecognized request argument supplied: reasoning_effort")
+            # some servers spell the field with spaces: "Unexpected reasoning
+            # effort high." — that must trigger the no-think retry too
+            e = llm.ProviderError(f"HTTP 400 from {url}: Unexpected reasoning effort high. "
+                                  "Supported types are xhigh (default), medium, and low.")
             e.status = 400
             raise e
         return llm.Reply(text="ok")
@@ -3827,6 +3837,14 @@ def history_rows_carry_the_serving_model():
     assert "s.served_by || s.model" in mobile.PAGE
     assert "attachSpeed(addMsg('assistant', r.text || ''), null, r.model)" in mobile.PAGE
     assert "attachSpeed(target, pendingSpeed, d.model)" in mobile.PAGE
+    # soft keyboard: a tap outside the composer must blur it (touch browsers
+    # never blur on an outside tap, so the keyboard sat over the chat), and
+    # the legacy copy path must never focus a textarea (that raises the
+    # keyboard just from tapping Copy)
+    assert "document.activeElement !== inp" in mobile.PAGE
+    assert "inp.blur()" in mobile.PAGE
+    assert "a.select()" not in mobile.PAGE
+    assert "contentEditable" in mobile.PAGE
 
 
 @check
@@ -5425,7 +5443,7 @@ def phone_pairing_live():
             # within ~20 s, but a paired phone's SSE stream outlives it
             real_to = pairing.LAN_IO_TIMEOUT
             pairing.LAN_IO_TIMEOUT = 1.0
-            idle = ev = None
+            idle = ev = up = None
             try:
                 idle = _so.create_connection(("127.0.0.1", L), timeout=25)
                 t0 = time.time()
@@ -5459,9 +5477,28 @@ def phone_pairing_live():
                     except OSError:
                         alive = False
                 assert alive, "the LAN socket timeout cut a live SSE stream"
+                # a POST whose body trickles in slower than the request-read
+                # timeout must still get its answer: this is a phone sending
+                # screenshots over a flaky link (ECONNRESET regression)
+                up = xc.wrap_socket(_so.create_connection(("127.0.0.1", L),
+                                                          timeout=30))
+                bodyj = json.dumps({"action": "junk",
+                                    "pad": "x" * 200000}).encode()
+                up.sendall(f"POST /api/dictate HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                           f"Authorization: Bearer {dtok}\r\n"
+                           f"Content-Type: application/json\r\n"
+                           f"Content-Length: {len(bodyj)}\r\n\r\n".encode())
+                time.sleep(2.5)   # > the patched 1 s request-read timeout
+                up.sendall(bodyj)
+                head2 = b""
+                while b"\r\n\r\n" not in head2:
+                    chunk = up.recv(4096)
+                    assert chunk, ("the LAN timeout cut a POST mid-body", head2)
+                    head2 += chunk
+                assert head2.split(b"\r\n", 1)[0].split()[1] == b"200", head2
             finally:
                 pairing.LAN_IO_TIMEOUT = real_to
-                for sk in (idle, ev):
+                for sk in (idle, ev, up):
                     if sk is not None:
                         sk.close()
             # devices/self: device Bearer only; no llm from loopback or through a proxy

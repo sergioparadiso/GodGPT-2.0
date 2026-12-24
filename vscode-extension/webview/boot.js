@@ -29,4 +29,8 @@
   // a queue restored after a reload: if the server turns out to be idle (the
   // run it waited on already ended) nothing else would ever send it
   setTimeout(function () { if (state.queue.length) { flushQueue(); } }, 2500);
-  ta.focus();
+  // Composer focus on open: desktop only. On a touch device (VS Code for web
+  // on a tablet) auto-focusing a textarea raises the soft keyboard before the
+  // user ever tapped anything — and it is hard to dismiss; a tap on the
+  // composer focuses it just as well.
+  if (!('ontouchstart' in window)) { ta.focus(); }

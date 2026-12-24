@@ -41,7 +41,10 @@ class PhoneLinkException extends ApiException {
 HttpClient pinnedHttpClient(String fp) =>
     HttpClient(context: SecurityContext(withTrustedRoots: false))
       ..connectionTimeout = kChatConnectTimeout
-      ..idleTimeout = const Duration(seconds: 15)
+      // The PC's LAN listener drops idle sockets at 15 s. Reusing a connection
+      // the PC just closed makes the next POST die with ECONNRESET (errno 104),
+      // so pooled connections must be retired well before that.
+      ..idleTimeout = const Duration(seconds: 4)
       ..badCertificateCallback = (X509Certificate cert, String host, int port) =>
           certMatchesFp(cert.der, fp);
 
@@ -623,18 +626,40 @@ class ChatApi {
           ],
       };
 
+  /// Fails fast before any connection when the projected JSON body (base64 is
+  /// ~4/3 of raw, plus slack) would exceed the PC's 64 MB POST cap. Cheap:
+  /// no base64 encoding just to measure.
+  void _checkUploadSize(List<OutMedia> media) {
+    if (media.isEmpty) return;
+    var raw = 0;
+    for (final m in media) {
+      raw += m.data.length;
+    }
+    final projected = raw * 4 ~/ 3 + 1024 * 1024; // +1 MB slack for JSON
+    if (projected > 60000000) {
+      final mb = (projected / (1024 * 1024)).round();
+      throw ApiException(
+          413,
+          'Attachments too large (~$mb MB) - the PC accepts at most 64 MB '
+          'per message; send fewer screenshots.');
+    }
+  }
+
   /// Starts a run. 409: busy, and the message has media or is a slash command
   /// (plain text is queued instead, see [RunResult.queued]).
   Future<RunResult> run(String session, String text,
-          {bool? swarm, List<OutMedia> media = const []}) async =>
-      RunResult.fromJson(await _json('POST', '/api/run',
-          body: _message(session, text, swarm, media),
-          timeout: media.isEmpty ? null : uploadTimeout));
+      {bool? swarm, List<OutMedia> media = const []}) async {
+    _checkUploadSize(media);
+    return RunResult.fromJson(await _json('POST', '/api/run',
+        body: _message(session, text, swarm, media),
+        timeout: media.isEmpty ? null : uploadTimeout));
+  }
 
   /// Interrupts the running agent with [text]. True when it was steered, false
   /// when the chat was idle and the text started a normal run.
   Future<bool> steer(String session, String text,
       {bool? swarm, List<OutMedia> media = const []}) async {
+    _checkUploadSize(media);
     final j = await _json('POST', '/api/steer',
         body: _message(session, text, swarm, media),
         timeout: media.isEmpty ? null : uploadTimeout);

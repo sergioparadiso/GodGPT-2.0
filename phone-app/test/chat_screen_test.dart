@@ -266,6 +266,30 @@ void main() {
     expect(find.byType(WorkerCard), findsOneWidget);
   });
 
+  testWidgets('a worker without a task row stays at its spawn point',
+      (tester) async {
+    // The self-review card (no `task` row on screen) used to follow the last
+    // row: while a new message streamed it stuck to the bottom of the chat.
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final old = [UserItem('a'), AssistantItem(text: 'b'),
+      RunSummaryItem(calls: 1, tools: 0, tps: 1)];
+    final ctl = _Ctl()
+      ..busyNow = true
+      ..workers = [
+        WorkerState(id: 1, role: 'worker', status: 'running', t0: now,
+            spawnKey: old.last.key),
+      ];
+    ctl.items.addAll(old);
+    var rows = transcriptRows(ctl);
+    expect(rows.indexOf(ctl.workers.single), rows.indexOf(old.last) + 1);
+    // the reply streams in below it: the card must not follow
+    final live = AssistantItem(text: 'thinking…', streaming: true);
+    ctl.items.add(live);
+    rows = transcriptRows(ctl);
+    expect(rows.indexOf(ctl.workers.single), rows.indexOf(old.last) + 1);
+    expect(rows.indexOf(live), rows.length - 1); // the live row stays last
+  });
+
   testWidgets('a failed worker stays in the top strip, not the transcript',
       (tester) async {
     final now = DateTime.now().millisecondsSinceEpoch;

@@ -59,6 +59,17 @@ _IMG_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 # bodies that big OOM the server and kill every conversation.
 _MAX_BODY = 64_000_000
 
+# v1.1: the LAN pairing listener arms a 15 s socket timeout in setup() that
+# also covers the body read. A phone behind a flaky link (cellular via a
+# Tailscale route) can stall a single recv of a multi-MB media upload for
+# longer than that; the handler then closes mid-upload and the phone sees
+# ECONNRESET ("Write failed, errno 104") instead of an answer. Once the
+# request line and headers have parsed, a POST may legitimately still be
+# uploading: re-arm this generous per-recv idle deadline for the body
+# (the same one the SSE writer uses). A connection that never sends a
+# request line at all still dies at LAN_IO_TIMEOUT.
+_LAN_POST_IDLE = 120.0
+
 
 def _image_part_from_client(m: dict) -> dict | None:
     """Validate client-supplied media[] and build an image content part.
@@ -2872,6 +2883,16 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
             self._send(404, {"ok": False, "error": "not found"})
 
         def do_POST(self):
+            if getattr(self.server, "pair_lan", False):
+                # The request line + headers are in: this POST may carry a
+                # multi-MB media body. The pairing listener's short request-
+                # read timeout (setup) is for idle or silent sockets - a
+                # phone uploading screenshots over a slow link must not be
+                # cut mid-body (see _LAN_POST_IDLE).
+                try:
+                    self.connection.settimeout(_LAN_POST_IDLE)
+                except OSError:
+                    pass
             path = urlsplit(self.path).path
             # CSRF gate BEFORE anything else: CORS only gates response READING;
             # the request itself runs, and a text/plain cross-origin POST needs
