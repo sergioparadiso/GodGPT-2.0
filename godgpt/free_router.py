@@ -19,6 +19,7 @@ on that preset first. Then fail over through the rest of the pool.
 """
 from __future__ import annotations
 
+import copy
 import re
 import threading
 import time
@@ -256,11 +257,23 @@ def is_free_model(model) -> bool:
 
 
 def _new_provider(ep, cfg):
-    """One preset's client (tests replace this with a fake). The free pool
-    never gets a thinking level (reasoning_effort & co.): no_think."""
-    p = llm.OpenAIProvider(ep, cfg)
-    p.no_think = True
-    return p
+    """One preset's client (tests replace this with a fake). It gets the chat's
+    thinking level like any OpenAI-compatible server (FreeRouter.chat stamps
+    it; auto sends nothing). A preset that 400s on the think fields is retried
+    without them inside OpenAIProvider._request, so that refusal never reaches
+    _failed() (no cooldown/disable) and the preset is not sent them again."""
+    return llm.OpenAIProvider(ep, cfg)
+
+
+def _with_level(sub, level):
+    """A shallow copy of a cached sub carrying this call's think level (the
+    cached object itself is never stamped: concurrent chats share it)."""
+    try:
+        c = copy.copy(sub)
+        c.think_level = level
+        return c
+    except Exception:
+        return sub                    # a test fake that cannot be copied/stamped
 
 
 def _spent_429(err, msg) -> bool:
@@ -443,6 +456,7 @@ class FreeRouter(llm.Provider):
                 fn(t)
             return w
         d_cb, r_cb = wrap(on_delta), wrap(on_reasoning)
+        level = llm.think_for(self)           # the chat's level, stamped on the router
         fails = []
         if note:
             fails.append({"id": "", "text": note, "status": None, "kind": "config", "wait": None})
@@ -462,8 +476,14 @@ class FreeRouter(llm.Provider):
             if need_native and not sub.native:
                 refused = True                # prompt-only preset: the request carries tool schemas
                 continue
+            # the level rides a per-call SHALLOW COPY: cached subs are shared by
+            # concurrent chats, so stamping the cached one leaked chat A's level
+            # into chat B. The copy shares ep/cfg/_mode_lock by reference; the
+            # only attributes a provider reassigns in a call (native/downgraded,
+            # downgrade_to_prompt) are applied to the cached sub below.
+            call = _with_level(sub, level)
             try:
-                rep = sub.chat(msgs, tools if native else [], model=e["model"], temperature=temperature,
+                rep = call.chat(msgs, tools if native else [], model=e["model"], temperature=temperature,
                                on_delta=d_cb, interrupt=interrupt, use_tools=use_tools,
                                on_reasoning=r_cb, on_progress=None)
             except llm.ToolModeUnsupported as err:

@@ -3,6 +3,28 @@
 Notable changes per release. Earlier releases are described in the GitHub
 release notes and the git history.
 
+## 1.0.71 (2026-12-24)
+
+### Fixed
+
+- **The thinking level now reaches the model.** Each model family gets the
+  switch it understands:
+  - **Claude (Opus and the other models through the Claude Code CLI):** the level
+    is passed as `--effort`, which current CLIs follow. Before, only a token
+    budget was set, and the CLI's own effort setting overrode it. *Off* uses the
+    lowest effort with no thinking budget.
+  - **Qwen, QwQ and GLM:** thinking is switched on or off through the chat
+    template (`enable_thinking`). These models have no strength setting, so
+    every level from low to max means "thinking on".
+  - **DeepSeek hybrid models:** switched with the chat template's `thinking`
+    flag. DeepSeek reasoner/R1 models always think.
+  - **Other models:** unchanged (`reasoning_effort`).
+- **Free models now follow the chat's thinking level too.** Before, they never
+  received one. *Auto* still sends nothing.
+- **A server that rejects one thinking setting keeps the others.** For example,
+  a server that refuses the chat-template switch still gets `reasoning_effort`
+  for its other models.
+
 ## 1.0.70 (2026-12-24)
 
 ### Fixed

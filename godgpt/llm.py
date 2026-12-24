@@ -1144,9 +1144,11 @@ class OpenAIProvider(Provider):
         if self.cfg.max_tokens:
             p["max_tokens"] = self.cfg.max_tokens
         ep = getattr(self, "ep", None)
+        url = getattr(ep, "base_url", None)
         if (not getattr(self, "no_think", False) and getattr(ep, "provider", "") != "free"
-                and getattr(ep, "base_url", None) not in NO_THINK_PARAMS):
-            p.update(openai_think(think_for(self)))
+                and url not in NO_THINK_PARAMS):
+            gone = NO_THINK_KEYS.get(url, ())     # only the field(s) this server refused
+            p.update({k: v for k, v in openai_think(think_for(self), model).items() if k not in gone})
         if tools:
             p["tools"] = tools
             p["tool_choice"] = "auto"
@@ -1155,16 +1157,18 @@ class OpenAIProvider(Provider):
     def _request(self, payload, on_delta, interrupt, used_tools, on_reasoning=None,
                  on_progress=None, on_chunk=None, on_tool_draft=None) -> Reply:
         """A server that refuses reasoning_effort / chat_template_kwargs (400/422
-        naming them) is asked once more without them, and never sent them again."""
+        naming one) is asked ONCE more without the field it named (both when
+        unclear), and that field is never sent to this base_url again."""
         kw = {"on_reasoning": on_reasoning, "on_progress": on_progress, "on_chunk": on_chunk,
               "on_tool_draft": on_tool_draft}
         try:
             return self._request_once(payload, on_delta, interrupt, used_tools, **kw)
         except ProviderError as e:
-            if not _think_refused(e, payload):
+            keys = _refused_think_keys(e, payload)
+            if not keys:
                 raise
-            NO_THINK_PARAMS.add(self.ep.base_url)
-            payload = {k: v for k, v in payload.items() if k not in _THINK_KEYS}
+            _refuse_think(self.ep.base_url, keys)
+            payload = {k: v for k, v in payload.items() if k not in keys}
             return self._request_once(payload, on_delta, interrupt, used_tools, **kw)
 
     def _request_once(self, payload, on_delta, interrupt, used_tools, on_reasoning=None,
@@ -1280,13 +1284,18 @@ def _tool_draft(st, idx, slot) -> None:
 # images go out as a text note from then on, and read_image says so
 NO_VISION: set = set()
 
-# base_urls whose server refused reasoning_effort / chat_template_kwargs (400/422):
-# the thinking level is not sent there again (same pattern as NO_VISION)
+# base_url -> think fields its server refused (400/422 naming them): only those
+# are left out from then on, so a host refusing chat_template_kwargs still gets
+# reasoning_effort (gpt-oss on Groq). NO_THINK_PARAMS = base_urls that refused
+# BOTH: no thinking field is sent there again (same pattern as NO_VISION).
+NO_THINK_KEYS: dict = {}
 NO_THINK_PARAMS: set = set()
 _THINK_KEYS = ("reasoning_effort", "chat_template_kwargs")
 # some servers name the field with a space ("Unexpected reasoning effort high.")
 _THINK_PARAM_MARKERS = ("reasoning_effort", "chat_template_kwargs", "enable_thinking",
                         "reasoning effort")
+# 'thinking' as a quoted/assigned field name (only checked when it was sent)
+_THINKING_FIELD_RE = re.compile(r"""['"`]thinking['"`]|\bthinking\s*=""")
 _GPT_OSS_THINK = {"off": "low", "low": "low", "medium": "medium", "high": "high", "max": "high"}
 # claude-cli: MAX_THINKING_TOKENS per level ('auto' = env untouched)
 CLAUDE_THINK_TOKENS = {"off": 0, "low": 4000, "medium": 10000, "high": 31999, "max": 63999}
@@ -1312,25 +1321,100 @@ def ollama_think(level, model):
     return level != "off"
 
 
-def openai_think(level) -> dict:
-    """OpenAI-compatible fields for a level ({} = auto: send nothing)."""
-    if level == "off":
-        return {"chat_template_kwargs": {"enable_thinking": False}}   # Qwen-style servers
+def openai_think(level, model="") -> dict:
+    """OpenAI-compatible fields for a level ({} = auto: send nothing, any model).
+    Hybrid models whose chat template has an on/off switch (_THINK_FAMILIES) get
+    chat_template_kwargs {<switch>: bool}: false for off, true for low..max PLUS
+    reasoning_effort (ignored by their templates, harmless on vLLM/SGLang/NIM).
+    No per-level budget is sent: its vLLM support is unverified. Other models
+    never get chat_template_kwargs for low..max (a server that 400s on it would
+    make the fallback drop a reasoning_effort that worked); their off stays
+    enable_thinking=false as before."""
     if level in ("low", "medium", "high"):
-        return {"reasoning_effort": level}
-    if level == "max":
-        return {"reasoning_effort": "high"}
-    return {}
+        out = {"reasoning_effort": level}
+    elif level == "max":
+        out = {"reasoning_effort": "high"}
+    elif level == "off":
+        out = {}
+    else:
+        return {}
+    switch = think_switch(model)
+    if level == "off":
+        return {"chat_template_kwargs": {switch or "enable_thinking": False}}
+    if switch:
+        out["chat_template_kwargs"] = {switch: True}
+    return out
+
+
+# chat_template_kwargs on/off switch per model family; first row whose 'match'
+# substring is in the lower-cased model id decides; an 'unless' hit there (a
+# substring, or a compiled regex searched in the id) means no switch (the model
+# always thinks: plain reasoning_effort like any other id).
+_THINK_FAMILIES = (
+    # DeepSeek V3.1+/V4 hybrid template: chat_template_kwargs.thinking (vLLM/SGLang
+    # docs). R1 / R1T2 / deepseek-reasoner always think and have no switch; 'r1'
+    # counts only as a token (deepseek-r1-0528, deepseek-r1t2-chimera, .../r1:free).
+    (("deepseek",), ("reasoner", re.compile(r"(^|[-/_])r1(t\d*)?($|[-_.:])")), "thinking"),
+    # Qwen3 / Qwen3.x / Qwen4 hybrid + QwQ templates: chat_template_kwargs.enable_thinking
+    (("qwen", "qwq"), (), "enable_thinking"),
+    # GLM-4.5+ (Zhipu) template: the same enable_thinking switch
+    (("glm",), (), "enable_thinking"),
+    # gpt-oss, Llama, everything else: no row -> reasoning_effort only
+)
+
+
+def think_switch(model):
+    """The chat_template_kwargs key that turns thinking on/off for this model id,
+    or None (no switch: reasoning_effort only)."""
+    m = str(model or "").lower()
+    for match, unless, key in _THINK_FAMILIES:
+        if any(s in m for s in match):
+            hit = any(s.search(m) if hasattr(s, "search") else s in m for s in unless)
+            return None if hit else key
+    return None
+
+
+def _refused_think_keys(err, payload) -> tuple:
+    """The think fields of this payload a 400/422 refuses: the one it names
+    (chat_template_kwargs / enable_thinking / 'thinking' -> chat_template_kwargs,
+    reasoning_effort / 'reasoning effort' -> reasoning_effort), every think
+    field the payload carried when the named one was not sent; () = not a
+    think refusal."""
+    sent = tuple(k for k in _THINK_KEYS if k in payload)
+    if not sent or getattr(err, "status", None) not in (400, 422, None):
+        return ()
+    text = str(err).lower()
+    named = set()
+    if "reasoning_effort" in text or "reasoning effort" in text:
+        named.add("reasoning_effort")
+    if "chat_template_kwargs" in text or "enable_thinking" in text:
+        named.add("chat_template_kwargs")
+    # DeepSeek's switch is the bare word 'thinking': count it only when this
+    # payload sent it and the error quotes it as a field name ('thinking',
+    # "thinking", thinking=), never on prose that merely says thinking
+    ctk = payload.get("chat_template_kwargs")
+    if isinstance(ctk, dict) and "thinking" in ctk and _THINKING_FIELD_RE.search(text):
+        named.add("chat_template_kwargs")
+    if not named:
+        return ()
+    return tuple(k for k in sent if k in named) or sent
 
 
 def _think_refused(err, payload) -> bool:
     """A 400/422 that names the thinking fields this payload carried."""
-    if not any(k in payload for k in _THINK_KEYS):
-        return False
-    if getattr(err, "status", None) not in (400, 422, None):
-        return False
-    text = str(err).lower()
-    return any(m in text for m in _THINK_PARAM_MARKERS)
+    return bool(_refused_think_keys(err, payload))
+
+
+_NO_THINK_LOCK = threading.Lock()
+
+
+def _refuse_think(url, keys) -> None:
+    """Remember that this base_url refuses these think fields; both -> NO_THINK_PARAMS."""
+    with _NO_THINK_LOCK:
+        gone = NO_THINK_KEYS.setdefault(url, set())
+        gone.update(keys)
+        if all(k in gone for k in _THINK_KEYS):
+            NO_THINK_PARAMS.add(url)
 _NO_VISION_MARKERS = ("image input is not supported", "mmproj", "not a multimodal model",
                       "does not support image", "image_url is not supported",
                       "multimodal is not supported", "does not support vision",

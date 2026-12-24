@@ -255,6 +255,146 @@ def think_level_parsing():
 
 
 @check
+def think_level_per_call_and_refused_keys():
+    """Free router: the level rides a per-call copy (no leak between concurrent
+    chats, cached sub untouched); a think refusal strips only the named field,
+    is remembered per (base_url, field), and never reaches _failed/cooldown."""
+    import threading as _th
+    from . import llm, free_router
+    cfg = make_cfg()
+    cfg.think = None
+    msgs = [{"role": "user", "content": "hi"}]
+    keys = ("reasoning_effort", "chat_template_kwargs")
+    q4 = "qwen/qwen4-35b-a3b"
+    # (d) deepseek: 'r1' only as a token (R1/R1T2 always think: no switch)
+    for mid, sw in (("deepseek-r1t2-chimera", None), ("DeepSeek-R1-0528", None),
+                    ("tngtech/deepseek-r1t2-chimera:free", None), ("deepseek/deepseek-r1:free", None),
+                    ("deepseek-reasoner", None), ("deepseek-v3.1-terminus", "thinking")):
+        assert llm.think_switch(mid) == sw, (mid, llm.think_switch(mid))
+    url = "http://127.0.0.1:8/v1"
+
+    def reset():
+        llm.NO_THINK_KEYS.pop(url, None)
+        llm.NO_THINK_PARAMS.discard(url)
+    reset()
+
+    def router(pid, sub):
+        rt = free_router.FreeRouter(Endpoint(provider="free", base_url="", model="free"), cfg)
+        ent = {"id": pid, "model": q4, "context": 32768, "base_url": url, "key": "", "vision": False}
+        rt.candidates = lambda model=None: ([ent], "")
+        rt._sub = lambda e, build=True: sub
+        return rt
+    # (a) two overlapping chats through ONE router and ONE cached sub: A (high)
+    # reads its level only after B (auto) was stamped and entered
+    entered = {1: _th.Event(), 2: _th.Event()}
+    gate, built, errs = _th.Barrier(2, timeout=5), {}, []
+
+    class _Race(llm.OpenAIProvider):
+        def _payload(self, msgs_, tools, model, temp, native):
+            entered[temp].set()
+            gate.wait()                       # both calls are inside chat() now
+            return super()._payload(msgs_, tools, model, temp, native)
+
+        def _request(self, payload, *a_, **k_):
+            built[payload["temperature"]] = payload
+            return llm.Reply(text="ok")
+    sub = _Race(Endpoint(provider="openai", base_url=url, model=q4, tool_mode="prompt"), cfg)
+    before = dict(vars(sub))
+    rt = router("selftest-race", sub)
+
+    def run(tag):
+        try:
+            assert rt.chat(msgs, temperature=tag).text == "ok"
+        except BaseException as ex:       # noqa: BLE001 - reported below
+            errs.append(ex)
+    try:
+        rt.think_level = "high"
+        ta = _th.Thread(target=run, args=(1,), daemon=True)
+        ta.start()
+        assert entered[1].wait(5), "chat A never reached the sub"
+        rt.think_level = "auto"
+        tb = _th.Thread(target=run, args=(2,), daemon=True)
+        tb.start()
+        ta.join(10)
+        tb.join(10)
+        assert not errs, errs
+        assert built[1]["reasoning_effort"] == "high", built[1]
+        assert built[1]["chat_template_kwargs"] == {"enable_thinking": True}, built[1]
+        assert not any(k in built[2] for k in keys), ("auto leaked think fields", built[2])
+        assert vars(sub) == before and "think_level" not in vars(sub), vars(sub)
+        # (b) a server that 400s on chat_template_kwargs only
+        a = llm.OpenAIProvider(Endpoint(provider="openai", base_url=url, model=q4, tool_mode="prompt"), cfg)
+        a.think_level = "high"
+        calls, refuse = [], ["chat_template_kwargs"]
+
+        def server(payload, *a_, **k_):
+            calls.append(dict(payload))
+            if refuse[0] in payload:
+                e = llm.ProviderError(f"HTTP 400 from {url}: extra fields not permitted: {refuse[0]}")
+                e.status = 400
+                raise e
+            return llm.Reply(text="ok")
+        a._request_once = server
+        assert a.chat(msgs, model=q4).text == "ok" and len(calls) == 2, calls
+        assert "chat_template_kwargs" in calls[0] and "chat_template_kwargs" not in calls[1], calls
+        assert calls[1].get("reasoning_effort") == "high", calls[1]
+        assert llm.NO_THINK_KEYS.get(url) == {"chat_template_kwargs"} and url not in llm.NO_THINK_PARAMS
+        for mid in ("openai/gpt-oss-120b", q4):    # later requests: reasoning_effort only, no retry
+            calls.clear()
+            assert a.chat(msgs, model=mid).text == "ok" and len(calls) == 1, (mid, calls)
+            assert calls[0].get("reasoning_effort") == "high" and "chat_template_kwargs" not in calls[0], calls
+        # ... then it refuses reasoning_effort too: both remembered -> NO_THINK_PARAMS
+        refuse[0] = "reasoning_effort"
+        calls.clear()
+        assert a.chat(msgs, model=q4).text == "ok" and len(calls) == 2 and not any(k in calls[1] for k in keys)
+        assert url in llm.NO_THINK_PARAMS and not any(k in a._payload(msgs, [], q4, 0.2, False) for k in keys)
+        # a server naming reasoning_effort: only that is stripped
+        reset()
+        calls.clear()
+        assert a.chat(msgs, model=q4).text == "ok" and len(calls) == 2, calls
+        assert calls[1] == {k: v for k, v in calls[0].items() if k != "reasoning_effort"}, calls
+        assert calls[1]["chat_template_kwargs"] == {"enable_thinking": True}, calls[1]
+        assert llm.NO_THINK_KEYS.get(url) == {"reasoning_effort"} and url not in llm.NO_THINK_PARAMS
+        # at most one retry per request
+        reset()
+        calls.clear()
+
+        def stubborn(payload, *a_, **k_):
+            calls.append(dict(payload))
+            e = llm.ProviderError("HTTP 400: unknown field chat_template_kwargs")
+            e.status = 400
+            raise e
+        a._request_once = stubborn
+        try:
+            a.chat(msgs, model=q4)
+            raise AssertionError("a stubborn 400 did not surface")
+        except llm.ProviderError:
+            pass
+        assert len(calls) == 2, calls
+        # (c) a think refusal inside a free preset is retried there: no _failed, no cooldown
+        reset()
+        calls.clear()
+        refuse[0] = "chat_template_kwargs"
+        fs = free_router._new_provider(Endpoint(provider="openai", base_url=url, model=q4,
+                                                tool_mode="prompt"), cfg)
+        fs._request_once = server
+        rt2 = router("selftest-think-refuse", fs)
+        rt2.think_level = "high"
+        failed, real_failed = [], free_router._failed
+        free_router._failed = lambda e, err: failed.append(str(err)) or real_failed(e, err)
+        try:
+            rep = rt2.chat(msgs)
+        finally:
+            free_router._failed = real_failed
+        assert rep.text == "ok" and not failed, failed
+        assert not free_router._cooling("selftest-think-refuse", q4)
+        assert len(calls) == 2 and calls[1].get("reasoning_effort") == "high", calls
+        assert "think_level" not in vars(fs), "the cached free sub was stamped"
+    finally:
+        reset()
+
+
+@check
 def think_level_provider_mapping():
     """Ollama/OpenAI payloads and claude-cli env per level; auto = unchanged."""
     import threading as _th
@@ -284,6 +424,7 @@ def think_level_provider_mapping():
     cfg.think = None
     url = "http://127.0.0.1:9/v1"
     llm.NO_THINK_PARAMS.discard(url)
+    llm.NO_THINK_KEYS.pop(url, None)
     a = llm.OpenAIProvider(Endpoint(provider="openai", base_url=url, model="m", tool_mode="prompt"), cfg)
     keys = ("reasoning_effort", "chat_template_kwargs")
     assert not any(k in pay(a, None) or k in pay(a, "auto") for k in keys)
@@ -291,8 +432,59 @@ def think_level_provider_mapping():
     assert pay(a, "high")["reasoning_effort"] == "high" and pay(a, "max")["reasoning_effort"] == "high"
     off = pay(a, "off")
     assert off["chat_template_kwargs"] == {"enable_thinking": False} and "reasoning_effort" not in off, off
+    # family table: hybrid templates get chat_template_kwargs {<switch>: bool}
+    # (false on off, true + reasoning_effort on low..max); auto = nothing, any model
+    qw = "Qwen/Qwen3.8-Flash-Next"
+    fams = {"qwen/qwen4-35b-a3b": "enable_thinking", qw: "enable_thinking",
+            "glm-4.6": "enable_thinking", "DeepSeek-V4.1-Flash-1017": "thinking",
+            "deepseek-reasoner": None, "DeepSeek-R1": None,      # always think: no switch
+            "gpt-oss-120b": None, "llama-3.3-70b": None, "m": None}
+    for mid, sw in fams.items():
+        base = pay(a, "auto", mid)
+        assert not any(k in base or k in pay(a, None, mid) for k in keys), mid
+        assert llm.openai_think("auto", mid) == {}, mid
+        offp = pay(a, "off", mid)
+        assert offp == {**base, "chat_template_kwargs": {sw or "enable_thinking": False}}, (mid, offp)
+        for lv, eff in (("low", "low"), ("medium", "medium"), ("high", "high"), ("max", "high")):
+            want = {"reasoning_effort": eff, **({"chat_template_kwargs": {sw: True}} if sw else {})}
+            assert pay(a, lv, mid) == {**base, **want}, (mid, lv, pay(a, lv, mid))
+    assert llm.openai_think("high") == {"reasoning_effort": "high"}
+    # DeepSeek's bare 'thinking' switch counts as refused only as a quoted field
+    # name, and only when the payload sent it
+    ds = pay(a, "high", "DeepSeek-V4.1-Flash-1017")
+    for msg, want in (("HTTP 400: got an unexpected keyword argument 'thinking'", True),
+                      ("HTTP 400: model is still thinking, retry later", False)):
+        e = llm.ProviderError(msg)
+        e.status = 400
+        assert llm._think_refused(e, ds) is want, msg
+    e = llm.ProviderError("HTTP 400: unexpected keyword argument 'thinking'")
+    e.status = 400
+    assert not llm._think_refused(e, pay(a, "high")), "'thinking' matched a payload without it"
+    # the free pool gets the chat's level too (auto: still nothing)
     fr = free_router._new_provider(Endpoint(provider="openai", base_url=url, model="m", tool_mode="prompt"), cfg)
-    assert not any(k in pay(fr, "high") or k in pay(fr, "off") for k in keys), "free pool got a level"
+    q4 = "qwen/qwen4-35b-a3b"
+    assert not any(k in pay(fr, "auto", q4) or k in pay(fr, None, q4) for k in keys), "free auto sent think fields"
+    assert pay(fr, "high", q4)["chat_template_kwargs"] == {"enable_thinking": True}
+    assert pay(fr, "high", q4)["reasoning_effort"] == "high"
+    assert pay(fr, "off", "DeepSeek-V4.1-Flash-1017")["chat_template_kwargs"] == {"thinking": False}
+    # ... and the router passes its stamped level down to the preset it calls
+    seen = []
+
+    class _Sub:
+        native = False
+
+        def chat(self, *a_, **k_):
+            seen.append(getattr(self, "think_level", None))
+            return llm.Reply(text="ok")
+    rt = free_router.FreeRouter(Endpoint(provider="free", base_url="", model="free"), cfg)
+    ent = {"id": "selftest-think", "model": q4, "context": 32768, "base_url": url, "key": "", "vision": False}
+    rt.candidates = lambda model=None: ([ent], "")
+    sub = _Sub()
+    rt._sub = lambda e, build=True: sub
+    for lv in ("high", "auto"):
+        rt.think_level = lv
+        assert rt.chat(msgs).text == "ok"
+    assert seen == ["high", "auto"], seen
     # a server refusing the field: one retry without it, never sent again
     hi = pay(a, "high")
     for msg in ("HTTP 400: Unrecognized request argument supplied: reasoning_effort",
@@ -317,7 +509,7 @@ def think_level_provider_mapping():
     try:
         r = a._request(pay(a, "high"), None, _th.Event(), False)
         assert r.text == "ok" and "reasoning_effort" in calls[0] and "reasoning_effort" not in calls[1], calls
-        assert url in llm.NO_THINK_PARAMS and "reasoning_effort" not in pay(a, "high")
+        assert llm.NO_THINK_KEYS.get(url) == {"reasoning_effort"} and "reasoning_effort" not in pay(a, "high")
 
         def other(payload, *a_, **k_):
             e = llm.ProviderError("HTTP 400 from x: model not found")
@@ -325,36 +517,69 @@ def think_level_provider_mapping():
             raise e
         a._request_once = other
         llm.NO_THINK_PARAMS.discard(url)
+        llm.NO_THINK_KEYS.pop(url, None)
         try:
             a._request(pay(a, "high"), None, _th.Event(), False)
             raise AssertionError("an unrelated 400 was retried away")
         except llm.ProviderError as e:
-            assert "model not found" in str(e) and url not in llm.NO_THINK_PARAMS
+            assert "model not found" in str(e) and url not in llm.NO_THINK_PARAMS and url not in llm.NO_THINK_KEYS
     finally:
         llm.NO_THINK_PARAMS.discard(url)
-    # claude-cli: MAX_THINKING_TOKENS, auto = env None (inherited)
+        llm.NO_THINK_KEYS.pop(url, None)
+    # claude-cli: --effort when the CLI lists it, else MAX_THINKING_TOKENS; auto =
+    # no flag + env None (inherited). The help text is stubbed (no real CLI probe).
     c = ClaudeCliProvider(Endpoint(provider="claude-cli", model="m"), cfg)
-    assert c._env() is None
-    for lv, n in (("off", 0), ("low", 4000), ("medium", 10000), ("high", 31999), ("max", 63999)):
-        c.think_level = lv
-        env = c._env()
-        assert env["MAX_THINKING_TOKENS"] == str(n) and len(env) > 1, (lv, env.get("MAX_THINKING_TOKENS"))
-    seen, real = [], _cc.subprocess.Popen
-
-    def fake(*a_, **k_):
-        seen.append(k_.get("env"))
-        raise OSError("no cli here")
-    _cc.subprocess.Popen = fake
+    real_help, help_txt = _cc._help_text, [""]
+    saved_env = {k: os.environ.get(k) for k in ("MAX_THINKING_TOKENS", "CLAUDE_CODE_EFFORT_LEVEL")}
+    _cc._help_text = lambda cmd: help_txt[0]
     try:
-        for lv in ("auto", "high"):
-            c.think_level = lv
-            try:
-                c._run_proc("hi", None, _th.Event())
-            except llm.ProviderError:
-                pass
+        os.environ["MAX_THINKING_TOKENS"] = "777"
+        os.environ["CLAUDE_CODE_EFFORT_LEVEL"] = "xhigh"
+
+        def flag(resume=False):
+            c._sid = c._sid or "sid-1"
+            argv = c._argv(resume=resume)
+            return argv[argv.index("--effort") + 1] if "--effort" in argv else None
+        for help_txt[0] in ("Usage: claude\n  --model <m>\n  --effort-x <e>\n",   # no --effort
+                            "Usage: claude\n  --effort <level>  low|medium|high|xhigh|max\n"):
+            has = "--effort <" in help_txt[0]
+            c.think_level = "auto"
+            assert c._env() is None and flag() is None and flag(True) is None, help_txt[0]
+            for lv, n, eff in (("off", 0, "low"), ("low", 4000, "low"), ("medium", 10000, "medium"),
+                               ("high", 31999, "high"), ("max", 63999, "max")):
+                c.think_level = lv
+                env = c._env()
+                assert "CLAUDE_CODE_EFFORT_LEVEL" not in env and len(env) > 1, (lv, has)
+                want = eff if has else None
+                assert flag() == want and flag(True) == want, (lv, has, c._argv(resume=True))
+                if has and lv != "off":
+                    assert "MAX_THINKING_TOKENS" not in env, (lv, env.get("MAX_THINKING_TOKENS"))
+                else:
+                    assert env["MAX_THINKING_TOKENS"] == str(n), (lv, has, env.get("MAX_THINKING_TOKENS"))
+        help_txt[0] = ""
+        seen, real = [], _cc.subprocess.Popen
+
+        def fake(*a_, **k_):
+            seen.append(k_.get("env"))
+            raise OSError("no cli here")
+        _cc.subprocess.Popen = fake
+        try:
+            for lv in ("auto", "high"):
+                c.think_level = lv
+                try:
+                    c._run_proc("hi", None, _th.Event())
+                except llm.ProviderError:
+                    pass
+        finally:
+            _cc.subprocess.Popen = real
+        assert seen[0] is None and seen[1]["MAX_THINKING_TOKENS"] == "31999", seen[:1]
     finally:
-        _cc.subprocess.Popen = real
-    assert seen[0] is None and seen[1]["MAX_THINKING_TOKENS"] == "31999", seen[:1]
+        _cc._help_text = real_help
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 @check

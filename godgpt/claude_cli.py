@@ -141,6 +141,16 @@ def _lean_flags(cmd) -> list:
     return out
 
 
+# chat thinking level -> `--effort` value (Claude Code has no 'off': lowest effort
+# plus MAX_THINKING_TOKENS=0); 'auto' = no flag
+_EFFORT = {"off": "low", "low": "low", "medium": "medium", "high": "high", "max": "max"}
+
+
+def _effort_ok(cmd) -> bool:
+    """Does this CLI take `--effort`? (it overrides MAX_THINKING_TOKENS there)."""
+    return bool(re.search(r"(?:^|[\s,])--effort(?![\w-])", _help_text(cmd), re.M))
+
+
 def _image_of(part):
     """(media_type, base64) for an image part the CLI can take, else None
     (disk-copy stubs, non-base64 urls, unsupported types)."""
@@ -280,16 +290,35 @@ class ClaudeCliProvider:
             argv += ["--model", model]
         if self._stream_in:
             argv += ["--input-format", "stream-json"]
+        eff = self._effort()
+        if eff:
+            argv += ["--effort", eff]
         return argv
 
+    def _effort(self):
+        """The `--effort` value for this chat's level, None for 'auto' or a CLI
+        without the flag (the level is checked first: auto never probes --help)."""
+        from .llm import think_for
+        eff = _EFFORT.get(think_for(self))
+        return eff if eff and _effort_ok(self.cfg.claude_command) else None
+
     def _env(self):
-        """The CLI's environment for this chat's thinking level: MAX_THINKING_TOKENS
-        (off=0 .. max=63999); 'auto' = None, the inherited environment as before."""
+        """The CLI's environment for this chat's thinking level; 'auto' = None, the
+        inherited environment as before. off: MAX_THINKING_TOKENS=0. Other levels:
+        the --effort flag carries them, so an inherited MAX_THINKING_TOKENS is
+        dropped; a CLI without --effort gets the token table (low=4000..max=63999).
+        An inherited CLAUDE_CODE_EFFORT_LEVEL would beat both, so it is dropped."""
         from .llm import CLAUDE_THINK_TOKENS, think_for
-        n = CLAUDE_THINK_TOKENS.get(think_for(self))
+        lv = think_for(self)
+        n = CLAUDE_THINK_TOKENS.get(lv)
         if n is None:
             return None
-        return {**os.environ, "MAX_THINKING_TOKENS": str(n)}
+        env = {k: v for k, v in os.environ.items() if k.upper() != "CLAUDE_CODE_EFFORT_LEVEL"}
+        if lv != "off" and self._effort():
+            env = {k: v for k, v in env.items() if k.upper() != "MAX_THINKING_TOKENS"}
+        else:
+            env["MAX_THINKING_TOKENS"] = str(n)
+        return env
 
 
     def _run_proc(self, prompt: str, on_delta, interrupt, on_reasoning=None) -> tuple[str, dict, int, int]:
