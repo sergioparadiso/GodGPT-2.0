@@ -2681,7 +2681,9 @@ def close_chat(chats: dict, chats_lock, cid: str,
             pass
         try:   # its model choice goes with it: a later chat may get this id
             from .agent import session_path
-            chat_sidecar(session_path(c["ctx"])).unlink()
+            sp = session_path(c["ctx"])
+            sp.with_name(sp.stem + ".claude.json").unlink(missing_ok=True)
+            chat_sidecar(sp).unlink()
         except (OSError, ValueError):
             pass
         return 200, {"ok": True}

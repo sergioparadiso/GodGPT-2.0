@@ -3,6 +3,32 @@
 Notable changes per release. Earlier releases are described in the GitHub
 release notes and the git history.
 
+## 1.0.72 (2026-12-25)
+
+### Added
+
+- **Chats and workers know who else is working.** A chat is told at the start of
+  its turn which other chats are busy, what they are doing, which workers they
+  run and which files they edited lately, and hears about it when another chat
+  starts or stops. A worker gets the same list when it starts, plus its
+  teammates. Nothing is sent when nobody else is working.
+
+### Changed
+
+- **Claude through your subscription resends less history.** A chat continues its
+  Claude session after a server restart, an overloaded server or a dropped
+  connection, and sends only the messages Claude has not seen. Before, the whole
+  conversation was sent again.
+- **Claude sessions with the same instructions can share the cached copy.** This
+  helps most with several workers of the same role. It needs a Claude Code CLI
+  that supports `--system-prompt-file`; older ones work as before.
+
+### Fixed
+
+- **A server that refuses one thinking level gets the nearest one it supports.**
+  Before, a single refusal switched the thinking level off for every chat on that
+  server.
+
 ## 1.0.71 (2026-12-24)
 
 ### Fixed

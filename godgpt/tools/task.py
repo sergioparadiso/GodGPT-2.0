@@ -508,6 +508,12 @@ def _task(args, ctx):
         return (f"ERROR: task support unavailable ({type(e).__name__}: {e}); "
                 f"do it yourself with read tools.")
 
+    # each worker is told who else is in its batch (presence.py)
+    names = [f"wave {s['wave']}, {s['role'] or 'worker'}: "
+             + " ".join(s["prompt"].split())[:80] for s in specs]
+    for k, s in enumerate(specs):
+        s["_team"] = names[:k] + names[k + 1:]
+
     # --- swarm progress ------------------------------------------------------
     # ui.batch_progress(payload) is the contract the server broadcasts as the
     # SSE event "batch" (ServeUI.batch_progress). Emitted at batch start, on

@@ -993,6 +993,9 @@ class Ctx:
                 key = (ep.model, ep.provider)
                 if key not in cache:
                     cache[key] = llm.build_provider(ep, self.cfg)
+                    keep = getattr(cache[key], "attach_store", None)
+                    if callable(keep) and not getattr(owner, "worker", True):
+                        keep(session_path(self), self.root)     # survives a restart
                 return self._stamp(cache[key])
             return self._stamp(llm.build_provider(ep, self.cfg))
         # api_key: a profile's key is resolved at use time, so a changed one
@@ -1122,6 +1125,7 @@ class Ctx:
         w.hub = self.hub                  # one graph for the whole tree
         w.agent_index = self.agent_index
         w.current_agent_id = self.current_agent_id   # run_task reads this as parent
+        w.peers = getattr(self, "peers", None)     # the server's chats (presence.py)
         return w
 
 
@@ -1466,6 +1470,7 @@ class Agent:
             self._inbox.append(text)
 
     def _drain_inbox(self) -> None:
+        from . import presence
         # serve wires the CHAT's /api/queue inbox here (main agent only): a
         # message queued while the agent blocks in a task fan-out lands at
         # the next step boundary, not only when the whole turn ends. Two
@@ -1489,6 +1494,7 @@ class Agent:
             texts, self._inbox = self._inbox, []
         for t in texts:
             self._push({"role": "user", "content": f"[message from the user mid-run] {t}"})
+        presence.on_step(self)     # another chat started or stopped meanwhile
 
     def _pre_step_hook(self) -> None:
         """Run the serve-installed step-boundary callback (a /compact asked for
@@ -1716,6 +1722,8 @@ class Agent:
         if media:
             content += list(media)
         self._push({"role": "user", "content": content})
+        from . import presence
+        presence.on_start(self)    # who else is working right now
         if self._inst is not None and not self.worker and not self._inst.get("label"):
             self.ctx.hub.update(self.id, label=" ".join(str(user_text).split())[:100])
         # Memory is read once per turn: the system prompt stays byte-stable

@@ -276,6 +276,7 @@ def think_level_per_call_and_refused_keys():
     def reset():
         llm.NO_THINK_KEYS.pop(url, None)
         llm.NO_THINK_PARAMS.discard(url)
+        llm.EFFORT_ALTS.pop(url, None)
     reset()
 
     def router(pid, sub):
@@ -371,6 +372,47 @@ def think_level_per_call_and_refused_keys():
         except llm.ProviderError:
             pass
         assert len(calls) == 2, calls
+        # (b2) a 400 that refuses the VALUE of reasoning_effort but lists the
+        # supported ones: retry with the nearest one, keep the field, remember it
+        reset()
+        llm.EFFORT_ALTS.pop(url, None)
+        calls.clear()
+
+        def effort_server(payload, *a_, **k_):
+            calls.append(dict(payload))
+            if payload.get("reasoning_effort") == "high":
+                e = llm.ProviderError("HTTP 400 from x: Unexpected reasoning effort high. "
+                                      "Supported types are xhigh (default), medium, and low.")
+                e.status = 400
+                raise e
+            return llm.Reply(text="ok")
+        a._request_once = effort_server
+        assert a.chat(msgs, model=q4).text == "ok" and len(calls) == 2, calls
+        assert calls[1]["reasoning_effort"] == "xhigh", calls[1]   # high -> nearest up
+        assert llm.NO_THINK_KEYS.get(url) is None and url not in llm.NO_THINK_PARAMS
+        assert llm.EFFORT_ALTS.get(url) == {"high": "xhigh"}
+        calls.clear()                                             # later: sent directly
+        assert a.chat(msgs, model=q4).text == "ok" and len(calls) == 1, calls
+        assert calls[0]["reasoning_effort"] == "xhigh", calls[0]
+        assert a._payload(msgs, [], q4, 0.2, False)["reasoning_effort"] == "xhigh"
+        a.think_level = "low"                                     # low was supported: untouched
+        assert a._payload(msgs, [], q4, 0.2, False)["reasoning_effort"] == "low"
+        a.think_level = "high"
+        # a learned alt that still 400s: the field is refused for real
+        def no_effort(payload, *a_, **k_):
+            calls.append(dict(payload))
+            if "reasoning_effort" in payload:
+                e = llm.ProviderError("HTTP 400: unsupported reasoning effort")
+                e.status = 400
+                raise e
+            return llm.Reply(text="ok")
+        a._request_once = no_effort
+        calls.clear()
+        assert a.chat(msgs, model="gpt-oss-120b").text == "ok" and len(calls) == 2, calls
+        assert "reasoning_effort" not in calls[1], calls[1]
+        assert url in llm.NO_THINK_PARAMS or llm.NO_THINK_KEYS.get(url) == {"reasoning_effort"}
+        assert llm.EFFORT_ALTS.get(url) is None, "alt kept after the field was refused"
+        llm.EFFORT_ALTS.pop(url, None)
         # (c) a think refusal inside a free preset is retried there: no _failed, no cooldown
         reset()
         calls.clear()
@@ -492,14 +534,16 @@ def think_level_provider_mapping():
         e = llm.ProviderError(msg)
         e.status = 400
         assert llm._think_refused(e, hi), msg
-    # both spellings end the retry loop the same way
+    # a refusal that lists supported values (spaces spelling too) retries with the
+    # nearest one and KEEPS the field; one that lists none strips it for good
     calls = []
+    llm.EFFORT_ALTS.pop(url, None)
 
     def once(payload, *a_, **k_):
         calls.append(dict(payload))
         if len(calls) == 1:
-            # some servers spell the field with spaces: "Unexpected reasoning
-            # effort high." — that must trigger the no-think retry too
+            # some servers spell the field with spaces AND reject the value
+            # 'high' but list xhigh/medium/low: retry with xhigh, keep the field
             e = llm.ProviderError(f"HTTP 400 from {url}: Unexpected reasoning effort high. "
                                   "Supported types are xhigh (default), medium, and low.")
             e.status = 400
@@ -507,6 +551,22 @@ def think_level_provider_mapping():
         return llm.Reply(text="ok")
     a._request_once = once
     try:
+        r = a._request(pay(a, "high"), None, _th.Event(), False)
+        assert r.text == "ok" and calls[0]["reasoning_effort"] == "high" \
+            and calls[1]["reasoning_effort"] == "xhigh", calls
+        assert llm.NO_THINK_KEYS.get(url) is None and llm.EFFORT_ALTS.get(url) == {"high": "xhigh"}
+        # a refusal naming the field but listing no supported value: strip it for good
+        calls.clear()
+        llm.EFFORT_ALTS.pop(url, None)
+
+        def no_list(payload, *a_, **k_):
+            calls.append(dict(payload))
+            if "reasoning_effort" in payload:
+                e = llm.ProviderError(f"HTTP 400 from {url}: Unrecognized argument reasoning_effort")
+                e.status = 400
+                raise e
+            return llm.Reply(text="ok")
+        a._request_once = no_list
         r = a._request(pay(a, "high"), None, _th.Event(), False)
         assert r.text == "ok" and "reasoning_effort" in calls[0] and "reasoning_effort" not in calls[1], calls
         assert llm.NO_THINK_KEYS.get(url) == {"reasoning_effort"} and "reasoning_effort" not in pay(a, "high")
@@ -526,6 +586,7 @@ def think_level_provider_mapping():
     finally:
         llm.NO_THINK_PARAMS.discard(url)
         llm.NO_THINK_KEYS.pop(url, None)
+        llm.EFFORT_ALTS.pop(url, None)
     # claude-cli: --effort when the CLI lists it, else MAX_THINKING_TOKENS; auto =
     # no flag + env None (inherited). The help text is stubbed (no real CLI probe).
     c = ClaudeCliProvider(Endpoint(provider="claude-cli", model="m"), cfg)
@@ -2240,6 +2301,52 @@ def board_all():
     assert {r["chat"] for r in rows} == {"main", "client"}
     assert len(board_all_payload(chats, cap=5)) == 5
     assert board_all_payload({}) == []
+
+
+@check
+def presence_tells_chats_and_workers_who_is_working():
+    """A chat hears about the other busy chats at turn start and when that
+    changes mid-run; a worker also hears about its teammates. Alone = no note."""
+    from types import SimpleNamespace as NS
+    from . import presence
+    with tempfile.TemporaryDirectory() as td:
+        ctx, other = new_ctx(td), new_ctx(td)
+        me, peer = Agent(ctx), Agent(other)
+        peer.msgs = [
+            {"role": "user", "content": "[Project knowledge - x]\n- a.py:1: y\n\nfix the login bug"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "1", "name": "edit_file", "args": {"path": "src/login.py"}}]},
+            {"role": "user", "content": "(system note) not the goal"}]
+        pui = NS(busy=False)
+        chats = {"main": {"ui": NS(busy=True), "ctx": ctx, "state": {"agent": me}},
+                 "p1": {"ui": pui, "ctx": other, "state": {"agent": peer}}}
+        ctx.peers = lambda: list(chats.items())
+        presence.on_start(me)
+        assert me.msgs == [], me.msgs            # nobody else is working
+        pui.busy = True
+        me._drain_inbox()
+        got = me.msgs[-1]["content"]
+        assert "chat p1: fix the login bug" in got and "just started" in got, got
+        assert "src/login.py" in got and "chat main" not in got, got
+        me._drain_inbox()
+        assert len(me.msgs) == 1, me.msgs        # unchanged = silent
+        presence.on_start(me)
+        presence.on_start(me)
+        assert len(me.msgs) == 2, me.msgs        # the same roster is not repeated
+        assert _is_injected_note(me.msgs[-1])
+        w = Agent(ctx.fork_worker(), worker=True)
+        w.team = ["wave 0, tester: run the suite"]
+        presence.on_start(w)
+        got = w.msgs[-1]["content"]
+        assert "chat p1" in got and "tester: run the suite" in got, got
+        pui.busy = False
+        me._drain_inbox()
+        assert "chat p1: finished" in me.msgs[-1]["content"], me.msgs[-1]
+
+
+def _is_injected_note(m):
+    from .agent import _is_injected
+    return _is_injected(m)
 
 
 @check
@@ -7896,6 +8003,129 @@ def claude_cli_lean_calls():
         assert cc._lean_flags(str(exe)) == [], cc._lean_flags(str(exe))
         assert cc.stream_input_ok(str(exe)) is False
         cc._HELP.pop(str(exe), None)
+
+
+@check
+def claude_cli_session_survives_restart():
+    """A new provider (server restart) resumes the stored CLI session and sends
+    only what it lacks, also after a limit or a dropped connection; an edited
+    history or any other error opens a new one."""
+    from . import claude_cli as cc
+    with tempfile.TemporaryDirectory() as td:
+        sent = []
+
+        def make(fail=""):
+            p = ClaudeCliProvider(Endpoint(provider="claude-cli", model="opus"), make_cfg())
+            p.cfg.claude_command = "claude-selftest-old"    # knows no optional flag
+            cc._HELP["claude-selftest-old"] = ""
+            p.attach_store(Path(td) / ".godgpt" / "session-a.jsonl", td)
+
+            def run(prompt, on_delta, interrupt, on_reasoning=None):
+                sent.append(prompt)
+                if fail:
+                    raise llm.ProviderError(fail)
+                return "REPLY-ONE", {}, 5, 2
+            p._run_proc = run
+            return p
+
+        first = [{"role": "system", "content": "SYS"}, {"role": "user", "content": "first-ask"}]
+        more = first + [{"role": "assistant", "content": "REPLY-ONE"},
+                        {"role": "user", "content": "second-ask"}]
+        a = make()
+        a.chat(first)
+        assert cc._PREAMBLE in sent[-1] and "first-ask" in sent[-1], sent[-1]
+        # same opening message in an emptied chat: nothing to resume
+        b = make()
+        b.chat(first)
+        assert b._sid != a._sid and "first-ask" in sent[-1]
+        c = make()
+        c.chat(more)
+        assert c._sid == b._sid and "second-ask" in sent[-1], (c._sid, b._sid)
+        for old in ("first-ask", "SYS", "REPLY-ONE", cc._PREAMBLE):
+            assert old not in sent[-1], sent[-1]
+        nxt = more + [{"role": "assistant", "content": "REPLY-ONE"},
+                      {"role": "user", "content": "third-ask"}]
+        edited = [dict(m) for m in nxt]
+        edited[1]["content"] = "rewritten-ask"
+        d = make()
+        assert d._plan(llm.wire_prompt(edited))[0] is not None and d._sid != c._sid
+
+        def failed(why, msgs):
+            p = make(fail=why)
+            try:
+                p.chat(msgs)
+            except llm.ProviderError:
+                return p
+            raise AssertionError("the failed call returned")
+
+        d._save(False)
+        c._save(True)                     # the plan above only touched d
+        f = failed("claude CLI error: API Error: 529 overloaded", nxt)
+        assert f._sid == c._sid and f._repeat, (f._sid, c._sid)
+        g = make()                        # and the server restarts on top of it
+        g.chat(nxt)
+        assert g._sid == c._sid and cc._REPEAT in sent[-1] and "third-ask" in sent[-1], sent[-1]
+        assert "first-ask" not in sent[-1], sent[-1]
+        end = nxt + [{"role": "assistant", "content": "REPLY-ONE"},
+                     {"role": "user", "content": "fourth-ask"}]
+        assert failed("safeguards flagged this session", end)._sid is None
+        e = make()
+        e.chat(end)
+        assert e._sid != c._sid and "first-ask" in sent[-1], "resumed a refused session"
+        assert cc._REPEAT not in sent[-1]
+
+
+@check
+def claude_cli_shares_system_file():
+    """Sessions with the same system text point at one file, a session keeps its
+    file when the text changes later, and a lost file means a new session."""
+    from . import claude_cli as cc
+    cmd, keep = "claude-selftest-fake", cc._SYS_DIR
+    cc._HELP[cmd] = "  --system-prompt <prompt>  x\n  --bare  --system-prompt[-file],\n"
+    with tempfile.TemporaryDirectory() as td:
+        cc._SYS_DIR = Path(td) / "sys"
+        try:
+            calls = []
+
+            def make(name):
+                cfg = make_cfg()
+                cfg.claude_command = cmd
+                p = ClaudeCliProvider(Endpoint(provider="claude-cli", model="opus"), cfg)
+                p.attach_store(Path(td) / f"session-{name}.jsonl", td)
+
+                def run(prompt, on_delta, interrupt, on_reasoning=None):
+                    argv = p._argv(resume=p._sent > 0)
+                    assert "--system-prompt" not in argv, argv
+                    calls.append((argv[argv.index("--system-prompt-file") + 1], prompt))
+                    return "R", {}, 5, 2
+                p._run_proc = run
+                return p
+
+            def ask(text, system="SYS-TEXT"):
+                return [{"role": "system", "content": system}, {"role": "user", "content": text}]
+
+            a = make("a")
+            a.chat(ask("ask-a"))
+            make("b").chat(ask("ask-b"))
+            f, text = Path(calls[0][0]), calls[0][1]
+            assert calls[1][0] == str(f) and "ask-b" in calls[1][1], calls
+            body = f.read_text(encoding="utf-8")
+            assert "SYS-TEXT" in body and cc._PREAMBLE in body, body
+            assert "SYS-TEXT" not in text and cc._PREAMBLE not in text and "ask-a" in text, text
+            more = ask("ask-a", "SYS-NEW") + [{"role": "assistant", "content": "R"},
+                                             {"role": "user", "content": "next"}]
+            again = make("a")             # restarted, and the system text moved on
+            again.chat(more)
+            assert again._sid == a._sid and calls[-1][0] == str(f), calls[-1]
+            f.unlink()
+            lost = make("a")
+            lost.chat(more + [{"role": "assistant", "content": "R"},
+                              {"role": "user", "content": "last"}])
+            assert lost._sid != a._sid and "ask-a" in calls[-1][1], calls[-1]
+            assert "SYS-NEW" in Path(calls[-1][0]).read_text(encoding="utf-8")
+        finally:
+            cc._SYS_DIR = keep
+            cc._HELP.pop(cmd, None)
 
 
 @check

@@ -35,6 +35,7 @@ import sys
 import threading
 import time
 import uuid
+from pathlib import Path
 
 from .llm import Interrupted, ProviderError, Reply, note_claude_window
 
@@ -62,6 +63,15 @@ _NATIVE_NUDGE = (
 # "You've hit your 5-hour limit · resets 4:20am". Not a plain 429, which clears.
 _QUOTA_RE = re.compile(r"hit your [\w\- ]*limit|usage limit|out of (?:extra )?(?:usage|credits)"
                        r"|credit balance is too low", re.I)
+
+# Failures that say nothing against the session itself: resume it afterwards.
+_KEEP_RE = re.compile(r"API Error: (?:5\d\d|429)|overloaded|rate.?limit|ECONN|ETIMEDOUT"
+                      r"|connection (?:refused|reset|error)|timed out|no output within"
+                      r"|empty result", re.I)
+
+# Opens a prompt sent after such a failure.
+_REPEAT = ("The previous message got no complete reply. The messages below may repeat "
+           "it: treat repeated ones as sent once.")
 
 _PREAMBLE = (
     "You are the language model inside the GodGPT agent. GodGPT shows you a "
@@ -141,6 +151,44 @@ def _lean_flags(cmd) -> list:
     return out
 
 
+# System texts by content hash. Per user, not in the project: they hold memory.
+_SYS_DIR = Path.home() / ".godgpt" / "claude-system"
+_SYS_KEEP_DAYS = 14
+
+
+def _system_file_ok(cmd) -> bool:
+    """Does this CLI take --system-prompt-file? (--help writes it [-file])."""
+    return bool(re.search(r"(?<![\w-])--system-prompt(?:\[-file\]|-file(?![\w-]))",
+                          _help_text(cmd)))
+
+
+def _system_file(content: str) -> str:
+    """Path of a file with the preamble and these system instructions, '' if it
+    cannot be written. The API caches the system prompt as a prefix of its own,
+    so sessions with the same text (workers of one role) share it; inside the
+    first user message every session paid for it again."""
+    raw = (_PREAMBLE + "\n\nSystem instructions:\n" + content).encode("utf-8", "replace")
+    f = _SYS_DIR / (hashlib.sha1(raw).hexdigest() + ".txt")
+    try:
+        if f.is_file():
+            os.utime(f)
+            return str(f)
+        _SYS_DIR.mkdir(parents=True, exist_ok=True)
+        old = time.time() - _SYS_KEEP_DAYS * 86400
+        for x in _SYS_DIR.glob("*.txt"):
+            try:
+                if x.stat().st_mtime < old:
+                    x.unlink()
+            except OSError:
+                pass
+        tmp = f.with_name(f"{f.stem}.{uuid.uuid4().hex}.tmp")   # workers start in parallel
+        tmp.write_bytes(raw)
+        tmp.replace(f)
+        return str(f)
+    except OSError:
+        return str(f) if f.is_file() else ""
+
+
 # chat thinking level -> `--effort` value (Claude Code has no 'off': lowest effort
 # plus MAX_THINKING_TOKENS=0); 'auto' = no flag
 _EFFORT = {"off": "low", "low": "low", "medium": "medium", "high": "high", "max": "max"}
@@ -195,6 +243,11 @@ class ClaudeCliProvider:
         self._last = ""                   # the reply the CLI session already holds
         self._stream_in = False           # this call feeds stream-json (set in chat)
         self._lean: list = []             # _lean_flags of this CLI (set in chat)
+        self._sysf = ""                   # this session's system file ('' = in the prompt)
+        self._repeat = False              # the last call failed: its messages go again
+        self._fails = 0                   # failed calls in a row
+        self._store = None                # sidecar file keeping the session (attach_store)
+        self._cwd = None                  # the CLI files its sessions per working directory
 
     # -- session bookkeeping ---------------------------------------------------
     @staticmethod
@@ -208,6 +261,67 @@ class ClaudeCliProvider:
         """Forget the resumed CLI session: the next chat() opens a fresh one and
         sends the full message list (the agent calls this after compaction)."""
         self._sid, self._sent, self._fp = None, 0, ""
+        self._repeat, self._fails = False, 0
+        self._save(False)
+
+    def attach_store(self, session_file, root) -> None:
+        """Keep this chat's CLI session across a server restart, in
+        <session stem>.claude.json. Without it every restart sent the whole
+        history into a new session, all of it a cache write."""
+        self._store = session_file.with_name(session_file.stem + ".claude.json")
+        self._cwd = os.path.abspath(str(root or "."))
+
+    def _load_store(self) -> dict:
+        try:
+            data = json.loads(self._store.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _save(self, keep: bool, busy: bool = False) -> None:
+        """Store this model's session (keep) or forget it. busy = a call is
+        running: if we die now, the CLI session may already hold messages that
+        got no reply, and the next call says so (_REPEAT)."""
+        if self._store is None:
+            return
+        data, key = self._load_store(), str(self.ep.model or "")
+        if data.pop(key, None) is None and not keep:
+            return
+        if keep:
+            data[key] = {"sid": self._sid, "sent": self._sent, "fp": self._fp,
+                         "last": self._last, "cwd": self._cwd, "busy": busy,
+                         "sys": self._sysf}
+        tmp = self._store.with_name(self._store.name + ".tmp")
+        try:
+            self._store.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self._store)
+        except OSError:
+            try:
+                self._store.unlink()      # no entry is safe, a stale one is not
+            except OSError:
+                pass
+
+    def _restore(self, body) -> bool:
+        """Adopt the stored session if it holds exactly the start of `body` and
+        the reply to it follows."""
+        if self._store is None:
+            return False
+        st = self._load_store().get(str(self.ep.model or ""))
+        if not isinstance(st, dict) or st.get("cwd") != self._cwd:
+            return False
+        sid, n = st.get("sid"), st.get("sent")
+        if not (isinstance(sid, str) and sid and isinstance(n, int) and 0 < n < len(body)):
+            return False
+        if body[n]["role"] != "assistant" or self._fp_of(body[:n]) != st.get("fp"):
+            return False
+        sysf = str(st.get("sys") or "")
+        if sysf and not os.path.isfile(sysf):
+            return False
+        self._sid, self._sent, self._fp, self._sysf = sid, n, st["fp"], sysf
+        self._last = str(st.get("last") or "")
+        self._repeat = bool(st.get("busy"))
+        return True
 
     def _plan(self, wired):
         """(system_or_None, messages_to_send); None system = resume incrementally."""
@@ -215,16 +329,24 @@ class ClaudeCliProvider:
         if self._sid and len(body) >= self._sent and \
                 self._fp_of(body[:self._sent]) == self._fp:
             return None, body[self._sent:]
+        if not self._sid and self._restore(body):
+            return None, body[self._sent:]
         sysm = next((m for m in wired if m["role"] == "system"), None)
         self._sid, self._sent, self._fp = str(uuid.uuid4()), 0, ""
+        self._repeat, self._sysf = False, ""
         return sysm, body
 
     def _prompt_text(self, sysm, body) -> str:
-        chunks = [_PREAMBLE]
+        resume = self._sent > 0           # the session already holds the preamble
+        if resume:
+            chunks = [_REPEAT] if self._repeat else []
+        else:
+            chunks = [] if self._sysf else [_PREAMBLE]
         if sysm is not None:
             chunks.append("System instructions:\n" + str(sysm["content"]))
         if body:
-            chunks.append("Conversation so far (you write the next ASSISTANT turn):")
+            chunks.append("New messages (you write the next ASSISTANT turn):" if resume else
+                          "Conversation so far (you write the next ASSISTANT turn):")
             for m in body:
                 role = {"user": "USER", "assistant": "ASSISTANT", "tool": "TOOL_RESULT"}.get(m["role"], m["role"].upper())
                 chunks.append(f"{role}:\n{m['content']}")
@@ -280,7 +402,16 @@ class ClaudeCliProvider:
                 "session for this conversation; start a new one")
         argv = _exe_argv(str(self.cfg.claude_command or "claude"))
         argv += ["-p", "--output-format", "stream-json", "--verbose",
-                 "--max-turns", "1", "--disallowedTools", _DISALLOWED] + self._lean
+                 "--max-turns", "1", "--disallowedTools", _DISALLOWED]
+        lean = list(self._lean)
+        if self._sysf:
+            # the same file on every resume: another system prompt would throw
+            # away the cache of the whole conversation
+            if "--system-prompt" in lean:
+                i = lean.index("--system-prompt")
+                del lean[i:i + 2]
+            lean += ["--system-prompt-file", self._sysf]
+        argv += lean
         if resume:
             argv += ["--resume", self._sid]
         else:
@@ -325,7 +456,7 @@ class ClaudeCliProvider:
         try:
             proc = subprocess.Popen(self._argv(resume=self._sent > 0), stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    cwd=None, env=self._env())
+                                    cwd=self._cwd, env=self._env())
         except OSError as e:
             raise ProviderError(
                 f"cannot start Claude CLI ({self.cfg.claude_command!r}): {e} — "
@@ -476,12 +607,23 @@ class ClaudeCliProvider:
             body = body[1:]               # its own last reply: the session has it
         self._stream_in = stream_input_ok(self.cfg.claude_command)
         self._lean = _lean_flags(self.cfg.claude_command)
+        if sysm is not None and _system_file_ok(self.cfg.claude_command):
+            self._sysf = _system_file(str(sysm["content"]))
+            if self._sysf:
+                sysm = None               # not in the prompt as well
+        elif self._sysf:
+            try:
+                os.utime(self._sysf)      # in use: _system_file must not expire it
+            except OSError:
+                pass
         if self._stream_in:
             src = [m for m in msgs if m["role"] != "system"]   # 1:1 with wired non-system
             payload, _ = self._stream_line(sysm, body, src[len(src) - len(body):])
         else:
             payload = self._prompt_text(sysm, body)
         resume = self._sent > 0
+        before = (self._sid, self._sent, self._fp) if resume else None
+        self._save(resume, busy=True)
         try:
             try:
                 text, usage, pt, ct = self._run_proc(payload, on_delta, interrupt, on_reasoning)
@@ -497,18 +639,25 @@ class ClaudeCliProvider:
                 # blip, truncated stream). Raise so the agent loop's built-in retry
                 # fires; accepting it would end the turn with "(no response)".
                 raise ProviderError("claude CLI returned an empty result (retrying)")
-        except BaseException:
-            if resume:
-                # killed / timed out / errored mid-resume: the CLI may already have
-                # appended these messages to its session, so resuming again would
-                # send them twice. Drop the session; the next call opens a fresh
-                # one with a full resend.
-                self._sid, self._sent, self._fp = None, 0, ""
+        except BaseException as e:
+            self._fails += 1
+            if before and self._fails < 4 and (
+                    isinstance(e, Interrupted) or getattr(e, "quota", False)
+                    or (isinstance(e, ProviderError) and _KEEP_RE.search(str(e)))):
+                # The CLI may already have appended these messages, so the next
+                # call can send them twice and says so (_REPEAT). That costs one
+                # step; a fresh session costs the whole history again.
+                self._sid, self._sent, self._fp = before
+                self._repeat = True
+            elif resume:
+                self.reset_session()      # the session itself may be the problem
             raise
         # only remember what was sent once the reply landed
         base = [m for m in wired if m["role"] != "system"]
         self._sent, self._fp = len(base), self._fp_of(base)
         self._last = text.strip()
+        self._repeat, self._fails = False, 0
+        self._save(True)
         rep = Reply(text=text.strip())
         rep.prompt_tokens, rep.completion_tokens = pt, ct
         return rep

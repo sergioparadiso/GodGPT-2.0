@@ -1802,6 +1802,7 @@ def run_server(ctx, host: str = "127.0.0.1", port: int = 8712, public_url: str =
         # a background job finishing on an idle chat starts a wake-up run
         chat_ctx.job_wake = lambda: _wake_if_idle(chat)
         chat_ctx.chat_api = lambda op, args, _c=chat_ctx: chat_api(_c, op, args)
+        chat_ctx.peers = lambda: list(chats.items())     # presence.py
         chat_ctx.config_changed = lambda: clear_provider_caches()    # /profile in any chat
         chat["thread"] = threading.Thread(target=worker_loop, args=(chat,),
                                           daemon=True, name=f"godgpt-run-{cid}")

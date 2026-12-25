@@ -172,6 +172,7 @@ def run_task(spec, ctx) -> dict:
               extra_system=persona, job=role,
               label=(f"{role}: " if role else "") + str(spec.get("prompt") or "")[:100])
     # what 'Re-run' in the Agents tab starts again (serve_cmds.rerun_worker)
+    a.team = spec.get("_team")      # same-batch teammates (presence.py)
     a.job_spec = {"prompt": str(spec.get("prompt") or ""), "role": role,
                   "model": str(spec.get("model") or ""), "tools": list(allowed),
                   "max_steps": spec.get("max_steps") or 0}
@@ -206,6 +207,7 @@ def run_task(spec, ctx) -> dict:
                        model=spec.get("model"), extra_system=persona, job=role,
                        label=(f"{role}: " if role else "") + str(spec.get("prompt") or "")[:100])
             a2.job_spec = a.job_spec
+            a2.team = a.team
             _stamp(a2)
             _publish(spec, a2)
             try:

@@ -1149,6 +1149,9 @@ class OpenAIProvider(Provider):
                 and url not in NO_THINK_PARAMS):
             gone = NO_THINK_KEYS.get(url, ())     # only the field(s) this server refused
             p.update({k: v for k, v in openai_think(think_for(self), model).items() if k not in gone})
+            alt = EFFORT_ALTS.get(url)            # a value this server accepts (learned on a 400)
+            if alt and p.get("reasoning_effort") in alt:
+                p["reasoning_effort"] = alt[p["reasoning_effort"]]
         if tools:
             p["tools"] = tools
             p["tool_choice"] = "auto"
@@ -1158,13 +1161,20 @@ class OpenAIProvider(Provider):
                  on_progress=None, on_chunk=None, on_tool_draft=None) -> Reply:
         """A server that refuses reasoning_effort / chat_template_kwargs (400/422
         naming one) is asked ONCE more without the field it named (both when
-        unclear), and that field is never sent to this base_url again."""
+        unclear), and that field is never sent to this base_url again - unless
+        the refusal only rejects the VALUE of reasoning_effort and lists the
+        supported ones: then the nearest supported value is retried and kept."""
         kw = {"on_reasoning": on_reasoning, "on_progress": on_progress, "on_chunk": on_chunk,
               "on_tool_draft": on_tool_draft}
         try:
             return self._request_once(payload, on_delta, interrupt, used_tools, **kw)
         except ProviderError as e:
             keys = _refused_think_keys(e, payload)
+            if "reasoning_effort" in keys:
+                alt = _effort_alt(self.ep.base_url, e, payload)
+                if alt:      # the value was refused, not the field
+                    return self._request_once(dict(payload, reasoning_effort=alt),
+                                              on_delta, interrupt, used_tools, **kw)
             if not keys:
                 raise
             _refuse_think(self.ep.base_url, keys)
@@ -1291,6 +1301,12 @@ NO_VISION: set = set()
 NO_THINK_KEYS: dict = {}
 NO_THINK_PARAMS: set = set()
 _THINK_KEYS = ("reasoning_effort", "chat_template_kwargs")
+# base_url -> {reasoning_effort value we sent: the value this server accepts},
+# learned from a 400 that refuses the VALUE but lists its supported ones
+# ("Supported types are xhigh (default), medium, and low."): high/max map to
+# the nearest supported value instead of blacklisting the whole field, so a
+# server without 'high' keeps working at low/medium too.
+EFFORT_ALTS: dict = {}
 # some servers name the field with a space ("Unexpected reasoning effort high.")
 _THINK_PARAM_MARKERS = ("reasoning_effort", "chat_template_kwargs", "enable_thinking",
                         "reasoning effort")
@@ -1400,6 +1416,35 @@ def _refused_think_keys(err, payload) -> tuple:
     return tuple(k for k in sent if k in named) or sent
 
 
+_EFFORT_RANK = {"minimal": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 4}
+
+
+def _supported_efforts(err) -> tuple:
+    """The reasoning_effort values a refusal lists as supported ('Supported
+    types are xhigh (default), medium, and low.'), () when it names none."""
+    m = re.search(r"supported[^.\n]*", str(err), re.I)
+    if not m:
+        return ()
+    txt = m.group(0)
+    return tuple(v for v in _EFFORT_RANK if re.search(r"(?<!\w)" + v + r"(?!\w)", txt, re.I))
+
+
+def _effort_alt(url, err, payload):
+    """A refusal of reasoning_effort that lists other supported values: the
+    nearest supported value for the one we sent (high -> xhigh), remembered
+    per base_url so later calls send it directly. None = no alternative."""
+    sent = str((payload or {}).get("reasoning_effort") or "")
+    if sent not in _EFFORT_RANK:
+        return None
+    sup = _supported_efforts(err)
+    if not sup or sent in sup:
+        return None
+    r = _EFFORT_RANK[sent]
+    alt = sorted(sup, key=lambda s: (abs(_EFFORT_RANK[s] - r), -_EFFORT_RANK[s]))[0]
+    EFFORT_ALTS.setdefault(str(url), {})[sent] = alt
+    return alt
+
+
 def _think_refused(err, payload) -> bool:
     """A 400/422 that names the thinking fields this payload carried."""
     return bool(_refused_think_keys(err, payload))
@@ -1413,6 +1458,8 @@ def _refuse_think(url, keys) -> None:
     with _NO_THINK_LOCK:
         gone = NO_THINK_KEYS.setdefault(url, set())
         gone.update(keys)
+        if "reasoning_effort" in keys:
+            EFFORT_ALTS.pop(str(url), None)       # a learned alt did not help either
         if all(k in gone for k in _THINK_KEYS):
             NO_THINK_PARAMS.add(url)
 _NO_VISION_MARKERS = ("image input is not supported", "mmproj", "not a multimodal model",
