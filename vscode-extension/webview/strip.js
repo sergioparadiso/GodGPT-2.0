@@ -33,6 +33,8 @@
     var rows = log.querySelectorAll(':scope > .toolrow, :scope > .trow, :scope > .worksum, :scope > .line, ' +
       ':scope > .readgroup, :scope > .aggroup');
     var anchor = rows.length ? rows[rows.length - 1] : null;
+    // already there: leave the DOM alone (this runs on every worker event)
+    if (waitLine.parentNode === log && (anchor ? anchor.nextSibling === waitLine : log.lastChild === waitLine)) { return; }
     if (anchor && anchor.nextSibling) { log.insertBefore(waitLine, anchor.nextSibling); }
     else { log.appendChild(waitLine); }
   }
@@ -44,9 +46,10 @@
       if (!waitLine || !waitLine.parentNode) {
         waitLine = el('div', 'waitingline');
       }
-      waitLine.textContent = '⏳ waiting for ' + liveCount + ' worker' +
+      var wt = '⏳ waiting for ' + liveCount + ' worker' +
         (liveCount > 1 ? 's' : '') + '… their live progress is in the strip above ' +
-        '(click a row for the transcript)';
+        '(click a row to jump to its card)';
+      if (waitLine.textContent !== wt) { waitLine.textContent = wt; }
       anchorWaitLine();
       // the waiting line re-anchors on its own timer — never yank the view
       scrollToBottom();
@@ -76,6 +79,8 @@
     // o.r is refreshed every render so the handler never goes stale
     o.row.addEventListener('click', function () {
       if (!o.r) { return; }
+      // its card in this chat; no card (dropped from the view): the transcript
+      if (jumpToWorker(agKey(o.r.chat || state.chat, o.r.id))) { return; }
       showTab('agents');
       openTranscript(String(o.r.id), o.r.chat);
     });
@@ -102,11 +107,13 @@
     // must say WHY it is quiet — one live line under the last tool row
     updateWaitingLine(runAlive ? live.length : 0);
     workerPanel.classList.toggle('hidden', !show);
-    // auto-collapse when the run finishes; user can expand to see finished workers
-    if (!runAlive && wsOpen) {
-      wsOpen = false;
-      workerPanel.classList.add('collapsed');
-      wsChev.textContent = '▸';
+    // auto-collapse at the moment the run finishes, not on every later render:
+    // opened afterwards (or toggled during the run) it stays as the user left
+    // it. The next run unfolds it again unless the user had closed it.
+    if (runAlive !== wsWasAlive) {
+      wsWasAlive = runAlive;
+      if (!runAlive) { if (!wsUserSet) { setWsOpen(false); } }
+      else if (wsOpen || !wsUserSet) { wsUserSet = false; setWsOpen(true); }
     }
     if (!show) {
       if (wsTimer) { clearInterval(wsTimer); wsTimer = 0; }
@@ -134,9 +141,13 @@
       // live activity: what this worker is in right now (thinking… / calling X)
       wsSetText(o.doing, (r.doing && (r.status === 'running' || r.status === 'idle')) ? String(r.doing) : '');
       var meta = (Number(r.steps || 0)) + ' steps · ' + Number(r.tool_calls || 0) + ' tools · ' + fmtTok(r.tokens) + ' tok';
-      if (r.status === 'running' && r.seenAt) { meta += ' · ' + agoText(Date.now() - r.seenAt); }
+      // the server's clock (agents.js agElapsed); an older server sends none:
+      // time since this window first saw the worker
+      var elp = agElapsed(r);
+      if (elp) { meta += ' · ' + agoText(elp.live ? Date.now() - elp.t0 : elp.ms); }
+      else if (r.status === 'running' && r.seenAt) { meta += ' · ' + agoText(Date.now() - r.seenAt); }
       wsSetText(o.meta, meta);
-      var ttl = (r.job || r.label || ('worker #' + r.id)) + ' — click for its live transcript';
+      var ttl = (r.job || r.label || ('worker #' + r.id)) + ' — click to jump to its card in the chat';
       if (o.row.title !== ttl) { o.row.title = ttl; }
       // move only when out of place: re-inserting a focused node blurs it
       if (wsBody.children[i] !== o.row) { wsBody.insertBefore(o.row, wsBody.children[i] || null); }

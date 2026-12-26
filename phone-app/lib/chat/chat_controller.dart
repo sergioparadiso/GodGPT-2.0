@@ -154,6 +154,11 @@ class ChatController extends ChangeNotifier {
   final Map<String, _Worker> _workers = {};
   final Map<String, _Worker> _workerByHubId = {};
   int _workerSeq = 0;
+
+  /// Set while the saved worker log is replayed: the entry's time (epoch ms)
+  /// and its [WorkerState.homeKey]. 0 for live events.
+  int _replayMs = 0;
+  int _replayHome = 0;
   List<WorkerState>? _orderedCache;
   final Map<String, _Batch> _batches = {};
   int _batchSeq = 0;
@@ -1008,7 +1013,59 @@ class ChatController extends ChangeNotifier {
     _notifyNow();
   }
 
+  /// Reloading rebuilds every row: opens the calls in [now] that were open in
+  /// [old], with the full text already fetched for them.
+  static void _keepOpen(List<ToolItem> old, List<ToolItem> now) {
+    for (final o in old) {
+      if (!o.expanded || o.id == null) continue;
+      ToolItem? hit;
+      for (final n in now) {
+        if (n.id != o.id || n.name != o.name) continue;
+        hit = n;
+        // Some models number their calls, so ids repeat: `mi` tells them apart.
+        if (o.mi != null && n.mi == o.mi) break;
+      }
+      if (hit == null) continue;
+      hit.expanded = true;
+      if (o.full != null &&
+          !o.running &&
+          !hit.running &&
+          o.fullDone != false) {
+        hit
+          ..full = o.full
+          ..fullArgs = o.fullArgs
+          ..fullLen = o.fullLen
+          ..fullDone = o.fullDone;
+      }
+    }
+  }
+
+  /// Where a saved worker's card goes, as a [WorkerState.homeKey]. [after] is
+  /// the number of rows the transcript had at the worker's first event;
+  /// [rowEnds] holds the last item on screen after each history row.
+  ///
+  /// A tool row is saved when its call returns, so the `task` call a worker
+  /// runs under is the next one in the same run of tool rows.
+  static int _homeKeyOf(int after, List<ChatItem?> rowEnds) {
+    final at = after.clamp(0, rowEnds.length);
+    for (var i = at; i < rowEnds.length; i++) {
+      final it = rowEnds[i];
+      if (it is! ToolItem) break;
+      if (it.name == 'task') return it.key;
+    }
+    // A background task can return before its worker's first event.
+    for (var i = at - 1; i >= 0; i--) {
+      final it = rowEnds[i];
+      if (it is! ToolItem) break;
+      if (it.name == 'task') return it.key;
+    }
+    return at == 0 ? -1 : (rowEnds[at - 1]?.key ?? -1);
+  }
+
   void _applyHistory(HistorySnapshot h) {
+    final oldTools = items.whereType<ToolItem>().toList();
+    final oldWorkers = [for (final w in _workers.values) w.state];
+    final rowEnds = <ChatItem?>[];
     items.clear();
     asks.clear(); // pending prompts are replayed on every connect
     approvals.clear();
@@ -1026,8 +1083,15 @@ class ChatController extends ChangeNotifier {
         debugPrint('ChatController: history row failed: $e\n$st');
         items.add(NoteItem(NoteKind.error, 'Could not show a history row: $e'));
       }
+      rowEnds.add(items.isEmpty ? null : items.last);
     }
-    _replayWorkers(h.workers);
+    _replayWorkers(h.workers, rowEnds);
+    _keepOpen(oldTools, items.whereType<ToolItem>().toList());
+    for (final o in oldWorkers) {
+      // Known by its hub id only before the reload, by its uid now.
+      final w = _workers[o.key] ?? _workerByHubId[o.key];
+      if (w != null) _keepOpen(o.tools, w.state.tools);
+    }
     if (h.liveText.isNotEmpty || h.liveReasoning.isNotEmpty) {
       final a = AssistantItem(
           text: h.liveText, reasoning: h.liveReasoning, streaming: true);
@@ -1060,7 +1124,10 @@ class ChatController extends ChangeNotifier {
       // it if the chat is idle.
       final open = result == '(stopped here)';
       final ok = r['ok'];
+      // An open call has no result yet, so its `ts` is when it was made.
+      final ts = open ? jInt(r['ts']) : 0;
       items.add(ToolItem(
+        startedAt: ts > 0 ? ts : null,
         name: jStr(r['name']),
         id: _idOf(r['id']),
         args: r['args'],
@@ -1690,11 +1757,15 @@ class ChatController extends ChangeNotifier {
     mainDoing = '';
   }
 
-  void _replayWorkers(List<Map<String, dynamic>> log) {
+  void _replayWorkers(
+      List<Map<String, dynamic>> log, List<ChatItem?> rowEnds) {
     final sorted = [...log]
       ..sort((a, b) => jInt(a['seq']).compareTo(jInt(b['seq'])));
     for (final e in sorted) {
       try {
+        _replayMs = _epochMs(e['ts']);
+        _replayHome =
+            e['after'] == null ? 0 : _homeKeyOf(jInt(e['after']), rowEnds);
         final d = e['d'];
         if (d is! Map) continue;
         final m = Map<String, dynamic>.from(d);
@@ -1706,6 +1777,7 @@ class ChatController extends ChangeNotifier {
             NoteItem(NoteKind.error, 'Could not show a worker log row: $err'));
       }
     }
+    _replayMs = _replayHome = 0;
   }
 
   _Worker _workerFor(Map<String, dynamic> ag) {
@@ -1725,6 +1797,7 @@ class ChatController extends ChangeNotifier {
         final old = byId.key;
         _workers.remove(old);
         byId.key = key;
+        byId.state.key = key;
         _workers[key] = byId;
         for (final w in _workers.values) {
           if (w.parentKey == old) w.parentKey = key;
@@ -1744,7 +1817,9 @@ class ChatController extends ChangeNotifier {
           label: _taskOf(ag['label']),
           doing: 'starting…',
           status: 'starting',
-          t0: _nowMs(),
+          t0: _replayMs > 0 ? _replayMs : _nowMs(),
+          key: key,
+          homeKey: _replayHome,
           // Remember where the transcript ended: a worker nobody delegated via
           // a visible `task` row (the self-review reflector) stays here while
           // new main-agent rows stream in below it, instead of being dragged
@@ -1873,13 +1948,16 @@ class ChatController extends ChangeNotifier {
     }
   }
 
-  void _endWorker(_Worker w, String status, {String report = ''}) {
+  void _endWorker(_Worker w, String status,
+      {String report = '', int endedMs = 0}) {
     final s = w.state;
     if (s.report.isEmpty) s.report = report;
     _orderedCache = null;
     if (w.done) return;
     w.done = true;
     s.status = status;
+    s.endedAt =
+        endedMs > 0 ? endedMs : (_replayMs > 0 ? _replayMs : _nowMs());
     for (final t in s.tools) {
       t.running = false;
     }
@@ -1942,7 +2020,7 @@ class ChatController extends ChangeNotifier {
       } else if (_workerEnd.contains(st)) {
         // A batch timeout outranks the hub's 'stopped'.
         _endWorker(w, timedOut.contains(id) ? 'timeout' : st,
-            report: jStr(r['result']));
+            report: jStr(r['result']), endedMs: _epochMs(r['ended']));
       }
     }
   }

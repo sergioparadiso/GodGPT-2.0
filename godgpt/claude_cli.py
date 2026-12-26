@@ -154,6 +154,7 @@ def _lean_flags(cmd) -> list:
 # System texts by content hash. Per user, not in the project: they hold memory.
 _SYS_DIR = Path.home() / ".godgpt" / "claude-system"
 _SYS_KEEP_DAYS = 14
+_LOG_MAX = 5 * 1024 * 1024          # usage log: one older file is kept beside it
 
 
 def _system_file_ok(cmd) -> bool:
@@ -248,6 +249,10 @@ class ClaudeCliProvider:
         self._fails = 0                   # failed calls in a row
         self._store = None                # sidecar file keeping the session (attach_store)
         self._cwd = None                  # the CLI files its sessions per working directory
+        self._why = ""                    # why the next session is a fresh one (usage log)
+        self._at = 0.0                    # when the last reply landed
+        self.usage_log = None             # Ctx.provider_for: file for _log_usage
+        self.usage_who: dict = {}         # and whose calls these are
 
     # -- session bookkeeping ---------------------------------------------------
     @staticmethod
@@ -257,12 +262,37 @@ class ClaudeCliProvider:
             h.update(f"{m['role']}|{m['content']}\x00".encode("utf-8", "replace"))
         return h.hexdigest()
 
-    def reset_session(self):
+    def reset_session(self, why: str = "history rewritten or cleared"):
         """Forget the resumed CLI session: the next chat() opens a fresh one and
         sends the full message list (the agent calls this after compaction)."""
         self._sid, self._sent, self._fp = None, 0, ""
-        self._repeat, self._fails = False, 0
+        self._repeat, self._fails, self._why = False, 0, why
         self._save(False)
+
+    def _log_usage(self, u: dict, fresh: str) -> None:
+        """One line per call: what the prompt cache gave and cost, and why a new
+        session was opened. Numbers only, no message text. Never raises."""
+        now, last, self._at = time.time(), self._at, time.time()
+        if self.usage_log is None:
+            return
+        row = {"ts": round(now), **self.usage_who, "model": str(self.ep.model or ""),
+               "read": int(u.get("cache_read_input_tokens") or 0),
+               "write": int(u.get("cache_creation_input_tokens") or 0),
+               "uncached": int(u.get("input_tokens") or 0),
+               "out": int(u.get("output_tokens") or 0)}
+        if last:
+            row["idle_min"] = round((now - last) / 60, 1)
+        if fresh:
+            row["fresh"] = fresh
+        f = Path(self.usage_log)
+        try:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            if f.exists() and f.stat().st_size > _LOG_MAX:
+                f.replace(f.with_name(f.name + ".old"))
+            with f.open("a", encoding="utf-8") as h:
+                h.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
 
     def attach_store(self, session_file, root) -> None:
         """Keep this chat's CLI session across a server restart, in
@@ -331,6 +361,11 @@ class ClaudeCliProvider:
             return None, body[self._sent:]
         if not self._sid and self._restore(body):
             return None, body[self._sent:]
+        if self._sid and self._sent:
+            self._why = "a message already sent has changed"
+        elif not self._why:
+            self._why = ("new conversation" if not any(m["role"] == "assistant" for m in body)
+                         else "no stored session matches")
         sysm = next((m for m in wired if m["role"] == "system"), None)
         self._sid, self._sent, self._fp = str(uuid.uuid4()), 0, ""
         self._repeat, self._sysf = False, ""
@@ -623,17 +658,25 @@ class ClaudeCliProvider:
             payload = self._prompt_text(sysm, body)
         resume = self._sent > 0
         before = (self._sid, self._sent, self._fp) if resume else None
+        fresh = "" if resume else self._why
         self._save(resume, busy=True)
+        think: list[str] = []             # display only: never sent back, not in _fp/_last
+
+        def on_think(t):
+            think.append(str(t))
+            if on_reasoning:
+                on_reasoning(t)
+
         try:
             try:
-                text, usage, pt, ct = self._run_proc(payload, on_delta, interrupt, on_reasoning)
+                text, usage, pt, ct = self._run_proc(payload, on_delta, interrupt, on_think)
             except _NativeCall:
                 # ask again inside the same session (all of it cached) instead of
                 # resending the whole conversation in a new one; once per call
                 resume, self._sent = True, max(1, self._sent)     # _sent > 0 = --resume
                 nudge = (self._stream_line(None, [], [], _NATIVE_NUDGE)[0]
                          if self._stream_in else _NATIVE_NUDGE)
-                text, usage, pt, ct = self._run_proc(nudge, on_delta, interrupt, on_reasoning)
+                text, usage, pt, ct = self._run_proc(nudge, on_delta, interrupt, on_think)
             if not text.strip():
                 # The CLI exited 0 with an empty result — a transient glitch (rate
                 # blip, truncated stream). Raise so the agent loop's built-in retry
@@ -650,7 +693,8 @@ class ClaudeCliProvider:
                 self._sid, self._sent, self._fp = before
                 self._repeat = True
             elif resume:
-                self.reset_session()      # the session itself may be the problem
+                # the session itself may be the problem
+                self.reset_session("error: " + " ".join(str(e).split())[:160])
             raise
         # only remember what was sent once the reply landed
         base = [m for m in wired if m["role"] != "system"]
@@ -658,7 +702,9 @@ class ClaudeCliProvider:
         self._last = text.strip()
         self._repeat, self._fails = False, 0
         self._save(True)
-        rep = Reply(text=text.strip())
+        self._why = ""
+        self._log_usage(usage, fresh)
+        rep = Reply(text=text.strip(), reasoning="\n\n".join(think))
         rep.prompt_tokens, rep.completion_tokens = pt, ct
         return rep
 

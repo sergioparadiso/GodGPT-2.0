@@ -543,6 +543,12 @@ class Memory:
             return out
 
     # -- prompt injection ------------------------------------------------------
+    def rows(self) -> set:
+        """Every entry as inject_block writes it (Agent._sync_memory compares them)."""
+        with self._lock:
+            self._refresh()
+            return {f"- [{e['kind']}] {e['text']}" for e in self._entries}
+
     def inject_block(self) -> str:
         """The block prepended to the main system prompt: lessons first (they
         are earned), then skills, preferences and facts, newest wins inside a kind."""

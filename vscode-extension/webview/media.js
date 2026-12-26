@@ -296,7 +296,8 @@
     var b = el('div', 'msg user' + (queued ? ' queued' : ''));
     if (remote) {
       // a run streaming its answer: the reply to this message goes below it
-      if (state.assistant && (state.assistant.got || pendingDelta)) { closeAssistant(); }
+      // (its first words may still wait for their frame, with no bubble yet)
+      if (pendingDelta.trim() || (state.assistant && (state.assistant.got || pendingDelta))) { closeAssistant(); }
       var nf = Number(files) || 0;
       files = nf ? [nf + (nf === 1 ? ' attachment' : ' attachments')] : [];
     } else {
@@ -444,7 +445,10 @@
       pendingDelta = '';
     }
     var a = assistantEl();
+    if (a.raw.trim()) { a.got = true; }   // text that never reached flushDelta
     var rawText = a.got ? a.raw : '';   // raw markdown source for the dup guard
+    a.root.__raw = rawText;             // history.js liveSteps compares these with the saved rows
+    a.root.__think = a.thinkText;
     if (a.think) {
       if (!a.thinkChars) { a.think.remove(); }   // no reasoning this turn: no empty block
       else {
@@ -452,7 +456,8 @@
         if (a.thinkText.length > 40000) { a.thinkText = a.thinkText.slice(-40000); }
         a.thinkBody.textContent = a.thinkText;   // final flush (rAF was cancelled)
         a.thinkSum.textContent = '💭 thought (' + fmtTok(a.thinkChars) + ' chars)';
-        a.think.open = false;                    // collapse once the answer starts
+        // collapse once the answer starts, but not under someone reading it
+        if (!held) { a.think.open = false; }
       }
     }
     if (!a.got && a.thinkChars) {
@@ -665,6 +670,12 @@
     // the jump pill and its unseen counters belong to the OLD chat's log —
     // a fresh view starts at the bottom with nothing unseen (see the scroll
     // handler in core.js for the same reset on a normal scroll-to-bottom)
+    held = false;
+    stick = true;
+    chatPos = null;
+    // the worker strip starts over too: no toggle of the old chat's carries over
+    wsUserSet = false;
+    wsWasAlive = true;
     showJump(false);
     resetUnseen();
     emptyEl = null;

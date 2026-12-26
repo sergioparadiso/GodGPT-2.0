@@ -10,6 +10,7 @@ import '../net/device_registry.dart';
 import '../net/discovery.dart';
 import '../net/pc_store.dart';
 import '../chat/chat_screen.dart';
+import '../theme.dart';
 import 'pair_dialog.dart';
 
 /// Auto-open runs at most once per cold launch.
@@ -365,6 +366,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Widget _phoneCard() {
     final llm = PhoneLlm.instance;
     return Card(
+      margin: const EdgeInsets.symmetric(vertical: Gg.s1),
       child: ListenableBuilder(
         listenable: llm,
         builder: (context, _) {
@@ -440,10 +442,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Widget _pairedTile(PairedPc pc) {
     final theme = Theme.of(context);
     final online = _online.contains(pc.id);
+    final gg = GgColors.of(context);
     return Card(
+      margin: const EdgeInsets.symmetric(vertical: Gg.s1),
       child: ListTile(
-        leading: Icon(Icons.circle,
-            size: 14, color: online ? Colors.green : theme.disabledColor),
+        leading: Icon(online ? Icons.circle : Icons.circle_outlined,
+            size: 14, color: online ? gg.ok : gg.idle),
         title: Row(children: [
           Flexible(child: Text(pc.name, overflow: TextOverflow.ellipsis)),
           if (pc.unpaired) ...[
@@ -500,6 +504,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Widget _nearbyTile(DiscoveredServer s) {
     return Card(
+      margin: const EdgeInsets.symmetric(vertical: Gg.s1),
       child: ListTile(
         leading: const Icon(Icons.computer),
         title: Text(s.name),

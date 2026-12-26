@@ -3,6 +3,45 @@
 Notable changes per release. Earlier releases are described in the GitHub
 release notes and the git history.
 
+## 1.0.74 (2026-12-25)
+
+### Fixed
+
+- **File search understands `{a,b}` patterns.** A pattern like `*.{ts,html}` used
+  to match nothing, without saying so. It now works when listing files and when
+  searching inside them.
+- **Two quick edits to `CLAUDE.md` or `AGENTS.md` are both noticed.** Before, the
+  second one could be missed when it came within a few milliseconds.
+
+## 1.0.73 (2026-12-25)
+
+### Changed
+
+- **Scrolling no longer fights the reader.** A small scroll up stops following at
+  once, and opening a worker, folding a panel or new output keeps the text you
+  are reading where it is. Scroll back to the end to follow again.
+- **Workers are easier to track.** An open worker keeps its header in view, with
+  its state, tool count and time. Clicking a worker in the strip opens its card
+  in the chat, and a transcript has a "back to chat" button that returns to where
+  you were.
+- **Phone app: a worker opens in its own sheet** instead of growing inside the
+  chat. Failed workers can be read too, and "Show in chat" has a way back.
+- **One look for the extension and the phone app.** Running, done, waiting and
+  failed have the same colours everywhere, answers use the full width, tool rows
+  are quieter and approvals stand out. The phone chat follows the system's light
+  or dark setting.
+
+### Fixed
+
+- **Messages between tool calls are always shown.** Text the assistant wrote
+  before a tool call was missing until a reload with Claude through your
+  subscription and with other models that use text-mode tools, and short texts
+  could disappear in the extension with any model. Reloading while a tool runs
+  no longer loses or repeats them, and raw tool blocks are hidden after a reload.
+- **Tool rows no longer go missing** in the extension when a chat has an unsent
+  draft.
+- **A finished `task` row stays above its workers** after a reload.
+
 ## 1.0.72 (2026-12-25)
 
 ### Added

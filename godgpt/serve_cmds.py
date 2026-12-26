@@ -2756,19 +2756,19 @@ def _row_marks(msgs: list) -> tuple:
     total row count history_view returns before its limit cut (it appends one
     '(stopped here)' row per tool call still pending at the end). Mirrors
     agent.history_view's row rules exactly."""
-    from . import llm as _llm
+    from .agent import shown_text
     marks, n, pending = [0], 0, {}
-    for m in msgs:
+    for i, m in enumerate(msgs):
         role = m.get("role")
         if role == "tool":
             pending.pop(m.get("tool_call_id"), None)
             n += 1
         elif role == "assistant" and m.get("tool_calls"):
-            if _llm._text_of(m.get("content")).strip():
+            if shown_text(m).strip():
                 n += 1
             for t in m["tool_calls"]:
                 pending[t.get("id")] = 1
-        elif _llm._text_of(m.get("content")).strip():
+        elif shown_text(m, msgs[i + 1] if i + 1 < len(msgs) else None).strip():
             n += 1
         marks.append(n)
     return marks, n + len(pending)

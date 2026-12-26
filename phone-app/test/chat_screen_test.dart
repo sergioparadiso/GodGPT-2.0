@@ -9,12 +9,14 @@ import 'package:godgpt_phone/chat/chat_controller.dart';
 import 'package:godgpt_phone/chat/chat_models.dart';
 import 'package:godgpt_phone/chat/chat_panels.dart';
 import 'package:godgpt_phone/chat/chat_screen.dart';
+import 'package:godgpt_phone/chat/chat_widgets.dart' show ToolCard;
 import 'package:godgpt_phone/chat/composer.dart';
 import 'package:godgpt_phone/chat/jobs_panel.dart';
 import 'package:godgpt_phone/chat/row_guard.dart';
 import 'package:godgpt_phone/chat/settings_sheet.dart';
 import 'package:godgpt_phone/chat/workers_panel.dart';
 import 'package:godgpt_phone/net/pc_store.dart';
+import 'package:godgpt_phone/theme.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Settings endpoints without a network.
@@ -166,6 +168,9 @@ Future<void> _frames(WidgetTester tester, [int n = 20]) async {
   }
 }
 
+Finder _inSheet(Finder f) =>
+    find.descendant(of: find.byType(WorkerSheet), matching: f);
+
 class _Boom extends StatelessWidget {
   const _Boom(this.broken);
   final bool Function() broken;
@@ -264,6 +269,68 @@ void main() {
     expect(find.text('demo'), findsOneWidget);
     expect(find.byType(WorkerStrip), findsOneWidget);
     expect(find.byType(WorkerCard), findsOneWidget);
+    // Status and Stop are in the BusyBar only.
+    expect(find.textContaining('running tools'), findsOneWidget);
+    expect(find.byTooltip('Stop'), findsOneWidget);
+  });
+
+  for (final scale in [1.0, 1.3, 2.0, 3.0]) {
+    testWidgets('strip activities share one column at 360 dp, text x$scale',
+        (tester) async {
+      tester.view.physicalSize = const Size(360, 2400);
+      tester.view.devicePixelRatio = 1;
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(tester.view.reset);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final t0 = DateTime.now().millisecondsSinceEpoch - 73000;
+      final ctl = _Ctl()
+        ..workers = [
+          WorkerState(
+              id: 1, role: 'builder', status: 'running', doing: 'act one', t0: t0),
+          WorkerState(id: 2, role: 'reviewer', status: 'done', label: 'act two'),
+          WorkerState(
+              id: 13,
+              role: 'researcher',
+              status: 'timeout',
+              label: 'act three',
+              batchTag: 'B2',
+              depth: 4),
+        ];
+      addTearDown(ctl.dispose);
+      await tester.pumpWidget(MaterialApp(
+          home: Scaffold(body: WorkerStrip(ctl: ctl, onOpen: (_) {}))));
+      expect(tester.takeException(), isNull);
+      final x = tester.getTopLeft(find.text('act one')).dx;
+      expect(tester.getTopLeft(find.text('act two')).dx, x);
+      expect(tester.getTopLeft(find.text('act three')).dx, x);
+      // Closed, the head has its longest text.
+      await tester.tap(find.textContaining('1 running'));
+      await tester.pump();
+      expect(find.text('act one'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('the model chip uses the whole width of its row',
+      (tester) async {
+    final ctl = _Ctl()
+      ..model = 'vendor/some-very-long-model-name-that-does-not-fit-at-all'
+      ..safety = 'ask'
+      ..thinkSupported = true
+      ..thinkLevel = 'medium';
+    await _open(tester, ctl);
+    expect(find.text('safety ask'), findsOneWidget);
+    expect(
+        tester.getTopRight(find.byKey(const ValueKey('think-chip'))).dx,
+        moreOrLessEquals(
+            tester
+                .getTopLeft(find.ancestor(
+                    of: find.byIcon(Icons.settings_outlined),
+                    matching: find.byType(IconButton)))
+                .dx,
+            epsilon: 1));
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('a worker without a task row stays at its spawn point',
@@ -310,6 +377,289 @@ void main() {
     expect(find.text('#2 reviewer'), findsNWidgets(2)); // strip + card
     expect(find.text('#3 tester'), findsNWidgets(2)); // strip + card
     expect(find.byType(WorkerCard), findsNWidgets(2)); // done + running
+
+    ctl.workers.first.report = 'it broke';
+    await tester.tap(find.text('#1 builder'));
+    await _frames(tester);
+    expect(_inSheet(find.text('failed')), findsOneWidget);
+    expect(_inSheet(find.text('it broke')), findsOneWidget);
+    expect(find.text('Show in chat'), findsNothing); // it has no card
+    await tester.tap(find.byTooltip('Close'));
+    await _frames(tester);
+    expect(find.byType(WorkerSheet), findsNothing);
+  });
+
+  testWidgets('each worker state has its own colour and word', (tester) async {
+    late BuildContext context;
+    await tester.pumpWidget(MaterialApp(
+      home: Builder(builder: (c) {
+        context = c;
+        return const SizedBox();
+      }),
+    ));
+    final gg = GgColors.of(context);
+    (Color, String) look(String status) {
+      final l = workerLook(context, WorkerState(id: 1, status: status));
+      return (l.color, l.label);
+    }
+
+    expect(look('running'), (gg.run, 'running'));
+    expect(look('starting'), (gg.run, 'running'));
+    expect(look('done'), (gg.ok, 'done'));
+    expect(look('timeout'), (gg.wait, 'timeout'));
+    expect(look('limit'), (gg.wait, 'limit'));
+    expect(look('stopped'), (gg.idle, 'stopped'));
+    expect(look('error'), (gg.fail, 'failed'));
+  });
+
+  testWidgets('a replayed worker sits under the row its log names',
+      (tester) async {
+    // History `task` rows have no start time to match a worker against.
+    final first = ToolItem(name: 'task', id: 't1');
+    final ctl = _Ctl()
+      ..workers = [
+        WorkerState(id: 1, status: 'done', t0: 1000, homeKey: first.key),
+        WorkerState(id: 2, status: 'done', t0: 1000, homeKey: -1),
+      ];
+    ctl.items.addAll([
+      UserItem('go'),
+      first,
+      ToolItem(name: 'task', id: 't2'),
+    ]);
+    final rows = transcriptRows(ctl);
+    expect(rows.indexOf(ctl.workers[0]), rows.indexOf(first) + 1);
+    expect(rows.first, ctl.workers[1]);
+  });
+
+  group('scrolled up', () {
+    late _Ctl ctl;
+    late AssistantItem live;
+    ScrollPosition pos(WidgetTester tester) => tester
+        .state<ScrollableState>(find
+            .descendant(
+                of: find.byType(CustomScrollView),
+                matching: find.byType(Scrollable))
+            .first)
+        .position;
+
+    Future<void> start(WidgetTester tester) async {
+      ctl = _Ctl();
+      live = AssistantItem(text: 'word', streaming: true);
+      ctl.items.addAll([
+        for (var i = 0; i < 80; i++) NoteItem(NoteKind.info, 'line $i'),
+        live,
+      ]);
+      await _open(tester, ctl);
+    }
+
+    void grow() {
+      live.text += '\n\nmore text' * 5;
+      ctl.items.add(NoteItem(NoteKind.info, 'late ${ctl.items.length}'));
+      ctl.ping();
+    }
+
+    testWidgets('the end follows new rows', (tester) async {
+      await start(tester);
+      grow();
+      await tester.pump();
+      expect(pos(tester).pixels, 0);
+      expect(find.text('late 81'), findsOneWidget);
+      expect(find.byTooltip('Jump to the latest'), findsNothing);
+    });
+
+    for (final by in [150.0, 1200.0]) {
+      testWidgets('streaming below does not move the text ($by px up)',
+          (tester) async {
+        await start(tester);
+        await tester.drag(find.byType(CustomScrollView), Offset(0, by));
+        await tester.pumpAndSettle();
+        final text = tester
+            .widgetList<Text>(find.textContaining(RegExp(r'^line \d+$')))
+            .map((t) => t.data!)
+            .toList();
+        final line = find.text(text[text.length ~/ 2]);
+        final at = tester.getTopLeft(line);
+        for (var i = 0; i < 6; i++) {
+          grow();
+          await tester.pump(); // the first frame must be right already
+          expect(tester.getTopLeft(line).dy, moreOrLessEquals(at.dy));
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        live.text = 'word'; // far more than the list keeps built off screen
+        ctl.ping();
+        await tester.pump();
+        expect(tester.getTopLeft(line).dy, moreOrLessEquals(at.dy));
+        expect(find.text('6 new'), findsOneWidget);
+        await tester.tap(find.byTooltip('Jump to the latest'));
+        await _frames(tester);
+        expect(pos(tester).pixels, 0);
+        expect(find.text('late 86'), findsOneWidget);
+      });
+    }
+
+    testWidgets('streaming below does not stop a fling or a drag',
+        (tester) async {
+      await start(tester);
+      await tester.fling(
+          find.byType(CustomScrollView), const Offset(0, 300), 2000);
+      await tester.pump(const Duration(milliseconds: 50));
+      for (var i = 0; i < 3; i++) {
+        final from = pos(tester).pixels;
+        grow();
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(pos(tester).isScrollingNotifier.value, isTrue);
+        expect(pos(tester).pixels, greaterThan(from));
+      }
+      await tester.pumpAndSettle();
+
+      final finger =
+          await tester.startGesture(tester.getCenter(find.byType(CustomScrollView)));
+      await finger.moveBy(const Offset(0, 40));
+      await tester.pump();
+      grow();
+      await tester.pump();
+      final text = tester
+          .widget<Text>(find.textContaining(RegExp(r'^line \d+$')).at(5))
+          .data!;
+      final y = tester.getTopLeft(find.text(text)).dy;
+      await finger.moveBy(const Offset(0, 40));
+      await tester.pump();
+      expect(tester.getTopLeft(find.text(text)).dy, moreOrLessEquals(y + 40));
+      await finger.up();
+      await tester.pumpAndSettle();
+    });
+
+    for (final up in [0.0, 500.0]) {
+      testWidgets('a tapped header stays still ($up px up)', (tester) async {
+        final tool = ToolItem(
+            name: 'run_command',
+            id: 'c1',
+            ok: true,
+            args: const {'command': 'dir'},
+            result: 'out\n' * 30);
+        final ctl = _Ctl();
+        ctl.items.addAll([
+          for (var i = 0; i < 40; i++) NoteItem(NoteKind.info, 'line $i'),
+          tool,
+          for (var i = 0; i < (up > 0 ? 20 : 2); i++)
+            NoteItem(NoteKind.info, 'after $i'),
+        ]);
+        await _open(tester, ctl);
+        if (up > 0) {
+          await tester.drag(find.byType(CustomScrollView), Offset(0, up));
+          await tester.pumpAndSettle();
+        }
+        final card = find.byType(ToolCard);
+        final y = tester.getTopLeft(card).dy;
+        final size = tester.getSize(card).height;
+        await tester.tapAt(tester.getTopLeft(card) + const Offset(60, 12));
+        await tester.pump();
+        expect(tool.expanded, isTrue);
+        expect(tester.getSize(card).height, greaterThan(size + 100));
+        expect(tester.getTopLeft(card).dy, moreOrLessEquals(y));
+        await _frames(tester);
+        expect(tester.getTopLeft(card).dy, moreOrLessEquals(y));
+
+        await tester.tapAt(tester.getTopLeft(card) + const Offset(60, 12));
+        await tester.pump();
+        expect(tool.expanded, isFalse);
+        expect(tester.getTopLeft(card).dy, moreOrLessEquals(y));
+      });
+    }
+  });
+
+  group('worker sheet', () {
+    WorkerState worker({int tools = 2, String status = 'running'}) =>
+        WorkerState(
+          id: 1,
+          role: 'builder',
+          status: status,
+          key: 'u1',
+          t0: DateTime.now().millisecondsSinceEpoch,
+          tools: [
+            for (var i = 0; i < tools; i++)
+              ToolItem(
+                  name: 'read_file',
+                  id: 'w$i',
+                  ok: true,
+                  args: {'path': 'file$i.txt'}),
+          ],
+        );
+
+    testWidgets('survives a history reload', (tester) async {
+      final ctl = _Ctl()..workers = [worker()];
+      ctl.items.add(UserItem('go'));
+      await _open(tester, ctl);
+      await tester.tap(find.byType(WorkerCard));
+      await _frames(tester);
+      expect(_inSheet(find.text(' · 2 tools')), findsOneWidget);
+
+      // Every object is new after a reload; only the key is the same.
+      ctl.workers = [worker(tools: 3)];
+      ctl.items
+        ..clear()
+        ..add(UserItem('go'));
+      ctl.ping();
+      await _frames(tester);
+      expect(_inSheet(find.text(' · 3 tools')), findsOneWidget);
+      expect(_inSheet(find.textContaining('file2.txt')), findsOneWidget);
+
+      ctl.workers = [];
+      ctl.ping();
+      await _frames(tester);
+      expect(_inSheet(find.textContaining('No longer listed')), findsOneWidget);
+      expect(_inSheet(find.textContaining('file2.txt')), findsOneWidget);
+    });
+
+    testWidgets('stays open when its worker fails', (tester) async {
+      final w = worker();
+      final ctl = _Ctl()..workers = [w];
+      ctl.items.add(UserItem('go'));
+      await _open(tester, ctl);
+      await tester.tap(find.byType(WorkerCard));
+      await _frames(tester);
+      expect(_inSheet(find.text('running')), findsOneWidget);
+      expect(find.text('Show in chat'), findsOneWidget);
+
+      w
+        ..status = 'error'
+        ..report = 'out of memory';
+      ctl.ping();
+      await _frames(tester);
+      expect(find.byType(WorkerCard), findsNothing); // the card is gone
+      expect(_inSheet(find.text('failed')), findsOneWidget);
+      expect(_inSheet(find.text('out of memory')), findsOneWidget);
+      expect(find.text('Show in chat'), findsNothing);
+    });
+
+    testWidgets('follows new tools only from the end', (tester) async {
+      final w = worker(tools: 40);
+      final ctl = _Ctl()..workers = [w];
+      ctl.items.add(UserItem('go'));
+      await _open(tester, ctl);
+      await tester.tap(find.byType(WorkerCard));
+      await _frames(tester);
+      void add(String path) {
+        w.tools.add(ToolItem(name: 'read_file', ok: true, args: {'path': path}));
+        ctl.ping();
+      }
+
+      final list = _inSheet(find.byType(ListView));
+      expect(_inSheet(find.textContaining('file39.txt')), findsOneWidget);
+      add('new1.txt');
+      await _frames(tester);
+      expect(_inSheet(find.textContaining('new1.txt')).hitTestable(),
+          findsOneWidget);
+
+      await tester.drag(list, const Offset(0, 400));
+      await tester.pump(const Duration(seconds: 1));
+      await _frames(tester);
+      final pos = tester.widget<ListView>(list).controller!.position;
+      final at = pos.pixels;
+      add('new2.txt');
+      await _frames(tester);
+      expect(pos.pixels, at);
+    });
   });
 
   testWidgets('panels still fit', (tester) async {
@@ -366,7 +716,7 @@ void main() {
     expect(find.text('Copy'), findsOneWidget);
     expect(find.text('closed: approved'), findsOneWidget);
     expect(find.text('closed: answered: a'), findsOneWidget);
-    expect(find.text('Yes'), findsOneWidget);
+    expect(find.text('Allow'), findsOneWidget);
     expect(find.text('b'), findsNothing);
     expect(find.text('task'), findsNothing);
     await tester.tap(find.byTooltip('Raw tool names and arguments: hidden'));
@@ -378,7 +728,7 @@ void main() {
     expect(find.text('cancel'), findsOneWidget);
   });
 
-  testWidgets('a strip row jumps to the off-screen worker card and opens it',
+  testWidgets('a strip row opens the sheet; Show in chat, Back and the latest',
       (tester) async {
     final now = DateTime.now().millisecondsSinceEpoch;
     final ctl = _Ctl()
@@ -399,10 +749,26 @@ void main() {
     expect(find.byType(WorkerCard), findsNothing);
     expect(find.byTooltip('Jump to the latest'), findsNothing);
 
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, 200));
+    await _frames(tester);
+    final line = find.text('line 70');
+    final y = tester.getTopLeft(line).dy;
+
     await tester.tap(find.text('#1 builder'));
+    await _frames(tester);
+    expect(_inSheet(find.text('all good')), findsOneWidget);
+    expect(find.byType(WorkerCard), findsNothing); // the chat did not move
+    expect(tester.getTopLeft(line).dy, y);
+
+    await tester.tap(find.text('Show in chat'));
     await _frames(tester, 40);
-    expect(find.byType(WorkerCard), findsOneWidget);
-    expect(find.text('all good'), findsOneWidget);
+    expect(find.byType(WorkerSheet), findsNothing);
+    expect(find.byType(WorkerCard).hitTestable(), findsOneWidget);
+
+    await tester.tap(find.text('Back'));
+    await _frames(tester);
+    expect(tester.getTopLeft(line).dy, moreOrLessEquals(y));
+    expect(find.text('Back'), findsNothing);
 
     await tester.tap(find.byTooltip('Jump to the latest'));
     await _frames(tester);
@@ -550,6 +916,17 @@ void main() {
     await _open(tester, ctl);
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.byKey(const ValueKey('think-chip')), findsOneWidget);
+    // Both app bar chips have a 40 dp tap area inside the bar.
+    final bar = tester.getRect(find.byType(AppBar));
+    for (final chip in [
+      find.byKey(const ValueKey('think-chip')),
+      find.ancestor(of: find.text('model'), matching: find.byType(InkWell)),
+    ]) {
+      final r = tester.getRect(chip.first);
+      expect(r.height, greaterThanOrEqualTo(40));
+      expect(r.width, greaterThanOrEqualTo(40));
+      expect(r.top >= bar.top && r.bottom <= bar.bottom, isTrue);
+    }
 
     await tester.tap(find.byKey(const ValueKey('think-chip')));
     await _frames(tester);

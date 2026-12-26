@@ -2,15 +2,21 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../theme.dart';
 import 'chat_api.dart' show thinkLabel, thinkLevels;
 import 'chat_controller.dart';
 
 /// App-bar chip '💭 mid': this chat's thinking level. Hidden while unknown
 /// and on an older PC (no /api/chat/(id)/think).
 class ThinkChip extends StatelessWidget {
-  const ThinkChip({super.key, required this.ctl, this.enabled = true});
+  const ThinkChip(
+      {super.key, required this.ctl, this.enabled = true, this.hitHeight = 0});
   final ChatController ctl;
   final bool enabled;
+
+  /// Height of the tap area around the chip. Pass [Gg.hitDense] where there is
+  /// room; the default 56 dp app bar has none under its title.
+  final double hitHeight;
 
   @override
   Widget build(BuildContext context) {
@@ -26,18 +32,26 @@ class ThinkChip extends StatelessWidget {
       child: InkWell(
         key: const ValueKey('think-chip'),
         onTap: enabled ? () => unawaited(ThinkPicker.open(context, ctl)) : null,
-        borderRadius: BorderRadius.circular(10),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: cs.outlineVariant),
-          ),
-          child: Text(
-            '💭 ${thinkLabel(level)}',
-            maxLines: 1,
-            style: theme.textTheme.bodySmall
-                ?.copyWith(color: cs.onSurfaceVariant),
+        borderRadius: BorderRadius.circular(Gg.rMd),
+        child: ConstrainedBox(
+          constraints:
+              BoxConstraints(minWidth: Gg.hitDense, minHeight: hitHeight),
+          child: Center(
+            widthFactor: 1,
+            heightFactor: 1,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(Gg.rMd),
+                border: Border.all(color: cs.outlineVariant),
+              ),
+              child: Text(
+                '💭 ${thinkLabel(level)}',
+                maxLines: 1,
+                style: theme.textTheme.bodySmall
+                    ?.copyWith(color: cs.onSurfaceVariant),
+              ),
+            ),
           ),
         ),
       ),

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../net/api_client.dart' show ApiException;
+import '../theme.dart';
 import 'chat_api.dart' show ChatInfo, FolderInfo;
 import 'chat_controller.dart' show ChatController, ConnState;
 import 'chat_models.dart';
@@ -71,9 +72,15 @@ class ConnectionBanner extends StatelessWidget {
               ),
             ),
             if (state == ConnState.unauthorized)
-              TextButton(onPressed: onBack, child: const Text('Back'))
+              TextButton(
+                  onPressed: onBack,
+                  style: TextButton.styleFrom(foregroundColor: fg),
+                  child: const Text('Back'))
             else if (state != ConnState.connecting)
-              TextButton(onPressed: onRetry, child: const Text('Retry')),
+              TextButton(
+                  onPressed: onRetry,
+                  style: TextButton.styleFrom(foregroundColor: fg),
+                  child: const Text('Retry')),
           ],
         ),
       ),
@@ -98,21 +105,22 @@ class OtherBusyBanner extends StatelessWidget {
   Widget build(BuildContext context) {
     final others = chats.where((c) => c.busy).toList();
     if (others.isEmpty) return const SizedBox.shrink();
-    final theme = Theme.of(context);
-    final cs = theme.colorScheme;
     final text = others.length == 1
         ? '● another chat is working: ${_short(others[0].label, 48)} · open'
         : '● ${others.length} other chats are working · open';
     return Material(
-      color: cs.tertiaryContainer,
+      color: GgColors.of(context).surf1,
       child: InkWell(
         onTap: others.length == 1 ? () => onSwitch(others[0].id) : onOpen,
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
+          padding: const EdgeInsets.symmetric(horizontal: Gg.s3, vertical: 12),
           child: Text(text,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(color: cs.onTertiaryContainer)),
+              style: Theme.of(context)
+                  .textTheme
+                  .bodySmall
+                  ?.copyWith(color: GgColors.of(context).run)),
         ),
       ),
     );
@@ -137,34 +145,37 @@ class _TodoPanelState extends State<TodoPanel> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final cs = theme.colorScheme;
+    final gg = GgColors.of(context);
+    final small = theme.textTheme.bodySmall;
     final todos = widget.todos;
     final done = todos.where((t) => t.done).length;
     final current =
         todos.where((t) => t.doing).map((t) => t.content).firstOrNull ?? '';
-    return Material(
-      color: cs.surfaceContainer,
+    // Same inset panel as the worker strip and the jobs panel.
+    return Card(
+      margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      color: gg.surf1,
+      clipBehavior: Clip.antiAlias,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           InkWell(
             onTap: () => setState(() => _open = !_open),
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
               child: Row(
                 children: [
-                  const Icon(Icons.checklist, size: 18),
-                  const SizedBox(width: 8),
+                  Icon(_open ? Icons.expand_less : Icons.expand_more, size: 18),
+                  const SizedBox(width: 6),
                   Text('Plan $done/${todos.length}',
-                      style: theme.textTheme.labelLarge),
+                      style: theme.textTheme.titleSmall),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(current,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodySmall),
+                        style: small?.copyWith(color: gg.idle)),
                   ),
-                  Icon(_open ? Icons.expand_less : Icons.expand_more, size: 18),
                 ],
               ),
             ),
@@ -184,20 +195,22 @@ class _TodoPanelState extends State<TodoPanel> {
                         children: [
                           Icon(
                             t.done
-                                ? Icons.check_box
+                                ? Icons.check
                                 : (t.doing
-                                    ? Icons.indeterminate_check_box_outlined
-                                    : Icons.check_box_outline_blank),
+                                    ? Icons.play_arrow
+                                    : Icons.circle_outlined),
                             size: 16,
-                            color: t.doing ? cs.primary : cs.onSurfaceVariant,
+                            color: t.done
+                                ? gg.ok
+                                : (t.doing ? gg.run : gg.idle),
                           ),
                           const SizedBox(width: 6),
                           Expanded(
                             child: Text(t.content,
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                    decoration: t.done
-                                        ? TextDecoration.lineThrough
-                                        : null)),
+                                style: small?.copyWith(
+                                    color: t.done ? gg.idle : null,
+                                    fontWeight:
+                                        t.doing ? FontWeight.w600 : null)),
                           ),
                         ],
                       ),
@@ -205,14 +218,14 @@ class _TodoPanelState extends State<TodoPanel> {
                 ],
               ),
             ),
-          const Divider(height: 1),
         ],
       ),
     );
   }
 }
 
-/// Busy indicator with the status line and a Stop button.
+/// Busy indicator with the status line and the only Stop button: it stays in
+/// place while a steer is being typed.
 class BusyBar extends StatelessWidget {
   const BusyBar({
     super.key,
@@ -227,12 +240,13 @@ class BusyBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final gg = GgColors.of(context);
     return Material(
-      color: theme.colorScheme.surfaceContainer,
+      color: gg.surf1,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (busy) const LinearProgressIndicator(minHeight: 2),
+          if (busy) LinearProgressIndicator(minHeight: 2, color: gg.run),
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 2, 4, 2),
             child: Row(
@@ -246,10 +260,14 @@ class BusyBar extends StatelessWidget {
                   ),
                 ),
                 if (busy)
-                  TextButton.icon(
-                    onPressed: onStop,
-                    icon: const Icon(Icons.stop_circle_outlined),
-                    label: const Text('Stop'),
+                  Tooltip(
+                    message: 'Stop',
+                    child: TextButton.icon(
+                      onPressed: onStop,
+                      style: TextButton.styleFrom(foregroundColor: gg.fail),
+                      icon: const Icon(Icons.stop_circle_outlined),
+                      label: const Text('Stop'),
+                    ),
                   ),
               ],
             ),
@@ -656,6 +674,78 @@ class _ChatDrawerState extends State<ChatDrawer> {
       );
 }
 
+/// The frame of a question or an approval. While it waits for the user it is
+/// the loudest row of the chat (wait border, thick rail, strong fill); once
+/// closed it steps back.
+class _PromptCard extends StatelessWidget {
+  const _PromptCard({
+    required this.icon,
+    required this.title,
+    required this.sending,
+    required this.closed,
+    required this.children,
+  });
+  final IconData icon;
+  final String title;
+  final bool sending;
+  final String? closed;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final gg = GgColors.of(context);
+    final open = closed == null;
+    return Card(
+      color: open ? gg.surf2 : gg.surf1,
+      margin: const EdgeInsets.symmetric(vertical: 6),
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(Gg.rMd),
+        side: BorderSide(color: open ? gg.wait : gg.line),
+      ),
+      child: Container(
+        decoration: BoxDecoration(
+          border: Border(
+              left: BorderSide(color: open ? gg.wait : gg.line, width: 4)),
+        ),
+        padding: const EdgeInsets.all(Gg.s3),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(icon, color: open ? gg.wait : gg.idle),
+                const SizedBox(width: Gg.s2),
+                Expanded(
+                  child: Text(title,
+                      style: open
+                          ? theme.textTheme.titleMedium
+                              ?.copyWith(fontWeight: FontWeight.w700)
+                          : theme.textTheme.titleSmall
+                              ?.copyWith(color: gg.idle)),
+                ),
+                if (sending)
+                  const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2)),
+              ],
+            ),
+            ...children,
+            if (closed != null) ...[
+              const SizedBox(height: Gg.s2),
+              Text('closed: $closed',
+                  style:
+                      theme.textTheme.bodySmall?.copyWith(color: gg.idle)),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 /// ask_user prompt: option buttons plus a free-text answer.
 class AskCard extends StatefulWidget {
   const AskCard({super.key, required this.ask, required this.onAnswer});
@@ -684,82 +774,55 @@ class _AskCardState extends State<AskCard> {
   Widget build(BuildContext context) {
     final a = widget.ask;
     final closed = a.closedReason;
-    final theme = Theme.of(context);
-    final cs = theme.colorScheme;
-    return Card(
-      color: cs.secondaryContainer,
-      margin: const EdgeInsets.symmetric(vertical: 6),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
+    return _PromptCard(
+      icon: Icons.help_outline,
+      title: a.agent.isEmpty ? 'The agent asks' : 'Worker ${a.agent} asks',
+      sending: a.sending,
+      closed: closed,
+      children: [
+        const SizedBox(height: Gg.s2),
+        SelectableText(a.question),
+        if (closed == null) ...[
+          if (a.options.isNotEmpty) ...[
+            const SizedBox(height: Gg.s2),
+            Wrap(
+              spacing: Gg.s2,
+              runSpacing: Gg.s1,
               children: [
-                Icon(Icons.help_outline, color: cs.onSecondaryContainer),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    a.agent.isEmpty ? 'The agent asks' : 'Worker ${a.agent} asks',
-                    style: theme.textTheme.titleSmall
-                        ?.copyWith(color: cs.onSecondaryContainer),
+                for (final o in a.options)
+                  OutlinedButton(
+                    onPressed: a.sending ? null : () => widget.onAnswer(o),
+                    child: Text(o),
                   ),
-                ),
-                if (a.sending)
-                  const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2)),
-              ],
-            ),
-            const SizedBox(height: 8),
-            SelectableText(a.question,
-                style: TextStyle(color: cs.onSecondaryContainer)),
-            if (closed == null && a.options.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 4,
-                children: [
-                  for (final o in a.options)
-                    OutlinedButton(
-                      onPressed: a.sending ? null : () => widget.onAnswer(o),
-                      child: Text(o),
-                    ),
-                ],
-              ),
-            ],
-            const SizedBox(height: 8),
-            if (closed != null)
-              Text('closed: $closed',
-                  style: TextStyle(color: cs.onSecondaryContainer))
-            else
-              Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _text,
-                    enabled: !a.sending,
-                    decoration: const InputDecoration(
-                        hintText: 'Type an answer', isDense: true),
-                    onSubmitted: (_) => _submit(),
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Answer',
-                  onPressed: a.sending ? null : _submit,
-                  icon: const Icon(Icons.send),
-                ),
               ],
             ),
           ],
-        ),
-      ),
+          const SizedBox(height: Gg.s2),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _text,
+                  enabled: !a.sending,
+                  decoration: const InputDecoration(
+                      hintText: 'Type an answer', isDense: true),
+                  onSubmitted: (_) => _submit(),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Answer',
+                onPressed: a.sending ? null : _submit,
+                icon: const Icon(Icons.send),
+              ),
+            ],
+          ),
+        ],
+      ],
     );
   }
 }
 
-/// Tool approval prompt: Yes / Always / No.
+/// Tool approval prompt: Allow / Always / Deny.
 class ApprovalCard extends StatelessWidget {
   const ApprovalCard({
     super.key,
@@ -773,63 +836,41 @@ class ApprovalCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final a = approval;
     final closed = a.closedReason;
-    final theme = Theme.of(context);
-    final cs = theme.colorScheme;
     final args = prettyArgs(a.args);
     final who = a.agent.isEmpty ? 'Approve' : 'Worker ${a.agent}: approve';
-    return Card(
-      color: cs.tertiaryContainer,
-      margin: const EdgeInsets.symmetric(vertical: 6),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(Icons.shield_outlined, color: cs.onTertiaryContainer),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text('$who ${a.name}?',
-                      style: theme.textTheme.titleSmall
-                          ?.copyWith(color: cs.onTertiaryContainer)),
-                ),
-                if (a.sending)
-                  const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2)),
-              ],
-            ),
-            if (a.diff.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              DiffText(a.diff, maxHeight: 220),
-            ] else if (args.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              MonoBox(args, maxHeight: 160),
+    return _PromptCard(
+      icon: Icons.shield_outlined,
+      title: '$who ${a.name}?',
+      sending: a.sending,
+      closed: closed,
+      children: [
+        if (a.diff.isNotEmpty) ...[
+          const SizedBox(height: Gg.s2),
+          DiffText(a.diff, maxHeight: 220),
+        ] else if (args.isNotEmpty) ...[
+          const SizedBox(height: Gg.s2),
+          MonoBox(args, maxHeight: 160),
+        ],
+        if (closed == null) ...[
+          const SizedBox(height: Gg.s2),
+          Wrap(
+            spacing: Gg.s2,
+            children: [
+              FilledButton(
+                  onPressed: a.sending ? null : () => onDecide('yes'),
+                  child: const Text('Allow')),
+              OutlinedButton(
+                  onPressed: a.sending ? null : () => onDecide('all'),
+                  child: const Text('Always')),
+              TextButton(
+                  onPressed: a.sending ? null : () => onDecide('no'),
+                  style: TextButton.styleFrom(
+                      foregroundColor: GgColors.of(context).fail),
+                  child: const Text('Deny')),
             ],
-            const SizedBox(height: 8),
-            if (closed != null)
-              Text('closed: $closed',
-                  style: TextStyle(color: cs.onTertiaryContainer))
-            else
-              Wrap(
-              spacing: 8,
-              children: [
-                FilledButton(
-                    onPressed: a.sending ? null : () => onDecide('yes'),
-                    child: const Text('Yes')),
-                OutlinedButton(
-                    onPressed: a.sending ? null : () => onDecide('all'),
-                    child: const Text('Always')),
-                TextButton(
-                    onPressed: a.sending ? null : () => onDecide('no'),
-                    child: const Text('No')),
-              ],
-            ),
-          ],
-        ),
-      ),
+          ),
+        ],
+      ],
     );
   }
 }

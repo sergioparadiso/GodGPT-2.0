@@ -7,16 +7,63 @@ import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:markdown/markdown.dart' as md;
 import 'package:url_launcher/url_launcher.dart';
 
+import '../theme.dart';
 import 'chat_api.dart';
 import 'chat_controller.dart';
 import 'chat_models.dart';
+import 'hold_position.dart';
 import 'image_view.dart';
 
 const TextStyle _mono =
-    TextStyle(fontFamily: 'monospace', fontSize: 12.5, height: 1.3);
+    TextStyle(fontFamily: 'monospace', fontSize: 12, height: 1.35);
+
+/// What the user opened or closed by hand, per transcript item: the row keeps
+/// it when it scrolls out of view and when its content finishes.
+final Expando<bool> _userOpen = Expando<bool>('userOpen');
+
+/// Code, arguments and diffs: a hairline box on the page colour, so coloured
+/// text keeps its contrast on every parent.
+BoxDecoration _boxDecoration(GgColors gg) => BoxDecoration(
+    color: gg.surf0,
+    border: Border.all(color: gg.line),
+    borderRadius: BorderRadius.circular(Gg.rSm));
+
+/// A flat transcript row with a 2 dp state rail on its left.
+class _RailRow extends StatelessWidget {
+  const _RailRow({required this.color, required this.child});
+  final Color color;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Container(
+        margin: const EdgeInsets.symmetric(vertical: 2),
+        decoration: BoxDecoration(
+            border: Border(left: BorderSide(color: color, width: 2))),
+        child: child,
+      );
+}
+
+/// The tappable single-line head of a [_RailRow].
+class _RailHead extends StatelessWidget {
+  const _RailHead({required this.onTap, required this.children});
+  final VoidCallback onTap;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => InkWell(
+        onTap: onTap,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: Gg.hitDense),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: Gg.s2),
+            child: Row(children: children),
+          ),
+        ),
+      );
+}
 
 /// Builds the row for one transcript item. [gears] shows raw tool names and
-/// arguments inline.
+/// arguments inline, and the full stats pills.
 Widget buildChatItem(
   ChatItem item, {
   required ChatController ctl,
@@ -24,12 +71,12 @@ Widget buildChatItem(
 }) =>
     switch (item) {
       UserItem u => UserBubble(item: u, api: ctl.api),
-      AssistantItem a => AssistantBubble(item: a),
+      AssistantItem a => AssistantBubble(item: a, gears: gears),
       ToolItem t => ToolCard(item: t, ctl: ctl, gears: gears),
       NoteItem n => NoteRow(item: n, api: ctl.api),
       DraftItem d => DraftRow(item: d),
       DiffItem d => DiffCard(item: d),
-      RunSummaryItem r => RunSummaryRow(item: r),
+      RunSummaryItem r => RunSummaryRow(item: r, gears: gears),
     };
 
 void copyText(BuildContext context, String text, {String done = 'Copied'}) {
@@ -113,6 +160,23 @@ String _short(Object? v, int n) {
   return s.length > n ? '${s.substring(0, n)}…' : s;
 }
 
+/// Figures as one quiet line; [_Pill]s replace it when Gears is on.
+class _StatsLine extends StatelessWidget {
+  const _StatsLine(this.parts);
+  final List<String> parts;
+
+  @override
+  Widget build(BuildContext context) => Text(
+        parts.join(' · '),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: Theme.of(context)
+            .textTheme
+            .labelSmall
+            ?.copyWith(color: GgColors.of(context).idle),
+      );
+}
+
 /// One small pill in a stats row (mobile.py pill).
 class _Pill extends StatelessWidget {
   const _Pill(this.label, {this.strong});
@@ -172,7 +236,7 @@ class UserBubble extends StatelessWidget {
               // C2: dimmed until the running agent picks it up
               color: cs.primaryContainer
                   .withValues(alpha: item.queued ? 0.5 : 1),
-              borderRadius: BorderRadius.circular(14)),
+              borderRadius: BorderRadius.circular(Gg.rMd)),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.end,
             mainAxisSize: MainAxisSize.min,
@@ -207,9 +271,24 @@ class UserBubble extends StatelessWidget {
   }
 }
 
+/// The answer: flat and full width, only the user gets a bubble.
 class AssistantBubble extends StatelessWidget {
-  const AssistantBubble({super.key, required this.item});
+  const AssistantBubble({super.key, required this.item, this.gears = false});
   final AssistantItem item;
+
+  /// Full stats pills instead of one muted line.
+  final bool gears;
+
+  static List<String> _statParts(AssistantItem a) {
+    final s = a.speed;
+    return [
+      if (a.model.isNotEmpty) a.model.split('/').last,
+      if (s == null && a.stats.isNotEmpty) a.stats,
+      if (s != null && s.genTps > 0) '${s.genTps.toStringAsFixed(1)} t/s',
+      if (s != null && s.genN > 0) '${fmtN(s.genN)} tokens',
+      if (s != null && s.totalMs > 0) fmtMs(s.totalMs),
+    ];
+  }
 
   /// The exact figures of this call (mobile.py attachSpeed).
   static List<Widget> _speedPills(SpeedInfo s) => [
@@ -224,20 +303,16 @@ class AssistantBubble extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final cs = theme.colorScheme;
-
-    return Container(
-      margin: const EdgeInsets.symmetric(vertical: 4),
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
-      decoration: BoxDecoration(
-          color: cs.surfaceContainerHigh,
-          borderRadius: BorderRadius.circular(14)),
+    final statParts = _statParts(item);
+    return Padding(
+      padding:
+          const EdgeInsets.symmetric(horizontal: Gg.s1, vertical: Gg.s2),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (item.reasoning.isNotEmpty)
             ThinkingBlock(
+              owner: item,
               text: item.reasoning,
               live: item.streaming && item.text.isEmpty,
               durationMs: item.thoughtMs,
@@ -253,35 +328,37 @@ class AssistantBubble extends StatelessWidget {
             ),
           // D3: the stats row under a finished reply (mobile.py:617-653)
           if (!item.streaming && item.text.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Wrap(
-                      children: [
-                        if (item.model.isNotEmpty)
-                          Tooltip(
-                            message: 'model that generated this reply: '
-                                '${item.model}',
-                            child: _Pill(item.model.split('/').last),
-                          ),
-                        if (item.speed != null)
-                          ..._speedPills(item.speed!)
-                        else if (item.stats.isNotEmpty)
-                          _Pill(item.stats),
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    iconSize: 16,
-                    tooltip: 'Copy',
-                    icon: const Icon(Icons.copy),
-                    onPressed: () => copyText(context, item.text),
-                  ),
-                ],
-              ),
+            Row(
+              children: [
+                Expanded(
+                  child: gears
+                      ? Wrap(
+                          children: [
+                            if (item.model.isNotEmpty)
+                              Tooltip(
+                                message: 'model that generated this reply: '
+                                    '${item.model}',
+                                child: _Pill(item.model.split('/').last),
+                              ),
+                            if (item.speed != null)
+                              ..._speedPills(item.speed!)
+                            else if (item.stats.isNotEmpty)
+                              _Pill(item.stats),
+                          ],
+                        )
+                      : _StatsLine(statParts),
+                ),
+                IconButton(
+                  iconSize: 16,
+                  tooltip: 'Copy',
+                  color: GgColors.of(context).idle,
+                  style: IconButton.styleFrom(
+                      minimumSize: const Size.square(Gg.hitDense),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+                  icon: const Icon(Icons.copy),
+                  onPressed: () => copyText(context, item.text),
+                ),
+              ],
             ),
         ],
       ),
@@ -289,19 +366,23 @@ class AssistantBubble extends StatelessWidget {
   }
 }
 
-
-
 /// Collapsible model reasoning (D7): live with a ticking timer, then
 /// 'Thought for Xs'; history shows 'Thought' (mobile.py:1661-1684).
+/// Open while live, closed after, unless the user tapped it: a tap wins.
 class ThinkingBlock extends StatefulWidget {
   const ThinkingBlock({
     super.key,
     required this.text,
     this.live = false,
     this.durationMs,
+    this.owner,
   });
   final String text;
   final bool live;
+
+  /// The transcript item: remembers the user's tap while the row is off
+  /// screen. Without it the tap lasts as long as this widget's state.
+  final Object? owner;
 
   /// Duration once finished (history `thoughtMs`); null = not saved.
   final int? durationMs;
@@ -311,14 +392,15 @@ class ThinkingBlock extends StatefulWidget {
 }
 
 class _ThinkingBlockState extends State<ThinkingBlock> {
-  bool? _open;
   Timer? _tick;
   int _t0 = 0;
+
+  Object get _key => widget.owner ?? this;
+  bool get _open => _userOpen[_key] ?? widget.live;
 
   @override
   void initState() {
     super.initState();
-    _open = widget.live ? true : false;
     if (widget.live) _startTick();
   }
 
@@ -335,7 +417,6 @@ class _ThinkingBlockState extends State<ThinkingBlock> {
     if (old.live && !widget.live) {
       _tick?.cancel();
       _tick = null;
-      _open = false;
     }
   }
 
@@ -348,10 +429,10 @@ class _ThinkingBlockState extends State<ThinkingBlock> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final style = theme.textTheme.bodySmall?.copyWith(
-        color: theme.colorScheme.onSurfaceVariant,
-        fontStyle: FontStyle.italic);
-    final open = _open ?? false;
+    final gg = GgColors.of(context);
+    final style =
+        theme.textTheme.bodySmall?.copyWith(color: gg.idle, height: 1.4);
+    final open = _open;
     final String head;
     if (widget.live) {
       final ms = DateTime.now().millisecondsSinceEpoch - _t0;
@@ -365,13 +446,15 @@ class _ThinkingBlockState extends State<ThinkingBlock> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         InkWell(
-          onTap: () => setState(() => _open = !open),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 4),
+          onTap: () => HoldPosition.run(
+              context, () => setState(() => _userOpen[_key] = !open)),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: Gg.hitDense),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(open ? Icons.expand_less : Icons.expand_more, size: 16),
+                Icon(open ? Icons.expand_less : Icons.expand_more,
+                    size: 16, color: gg.idle),
                 const SizedBox(width: 4),
                 Text(head, style: style),
               ],
@@ -379,8 +462,11 @@ class _ThinkingBlockState extends State<ThinkingBlock> {
           ),
         ),
         if (open)
-          Padding(
-            padding: const EdgeInsets.only(left: 6, bottom: 6),
+          Container(
+            margin: const EdgeInsets.only(left: 7, bottom: Gg.s2),
+            padding: const EdgeInsets.only(left: Gg.s3),
+            decoration: BoxDecoration(
+                border: Border(left: BorderSide(color: gg.line, width: 2))),
             child: SelectableText(widget.text, style: style),
           ),
       ],
@@ -398,13 +484,20 @@ class MarkdownText extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
+    final gg = GgColors.of(context);
     final sheet = MarkdownStyleSheet.fromTheme(theme).copyWith(
-      code: _mono.copyWith(
-          backgroundColor: cs.surfaceContainerHighest, color: cs.onSurface),
+      p: theme.textTheme.bodyMedium?.copyWith(height: 1.45),
+      a: TextStyle(color: cs.primary, decoration: TextDecoration.underline),
+      code: _mono.copyWith(backgroundColor: gg.surf2, color: cs.onSurface),
       codeblockDecoration: BoxDecoration(
-          color: cs.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(8)),
+          color: gg.surf2, borderRadius: BorderRadius.circular(Gg.rMd)),
       codeblockPadding: const EdgeInsets.all(10),
+      // the package default is a fixed light blue, unreadable in dark mode
+      blockquoteDecoration: BoxDecoration(
+          color: gg.surf1,
+          border: Border(left: BorderSide(color: gg.line, width: 3))),
+      blockquotePadding:
+          const EdgeInsets.symmetric(horizontal: Gg.s3, vertical: Gg.s2),
     );
     return MarkdownBody(
       data: data,
@@ -432,7 +525,8 @@ class _CodeBlockBuilder extends MarkdownElementBuilder {
     TextStyle? preferredStyle,
     TextStyle? parentStyle,
   ) {
-    final code = _nodeText(element);
+    // The parser keeps the newline before the closing fence.
+    final code = _nodeText(element).replaceFirst(RegExp(r'\n+$'), '');
     if (code.isEmpty) return null;
     return CodeBlockCard(lang: _codeLang(element), code: code);
   }
@@ -493,11 +587,11 @@ class CodeBlockCard extends StatelessWidget {
                 TextButton(
                   onPressed: () => copyText(context, code),
                   style: TextButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      padding:
-                          const EdgeInsets.symmetric(horizontal: 8, vertical: 0),
-                      minimumSize: const Size(0, 28)),
-                  child: const Text('Copy', style: TextStyle(fontSize: 12)),
+                      padding: const EdgeInsets.symmetric(horizontal: Gg.s2),
+                      textStyle: theme.textTheme.labelMedium,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      minimumSize: const Size.square(Gg.hitDense)),
+                  child: const Text('Copy'),
                 ),
               ],
             ),
@@ -533,9 +627,7 @@ class MonoBox extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     return Container(
       constraints: BoxConstraints(maxHeight: maxHeight),
-      decoration: BoxDecoration(
-          color: cs.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(6)),
+      decoration: _boxDecoration(GgColors.of(context)),
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(8),
         child: SelectableText(text, style: _mono.copyWith(color: cs.onSurface)),
@@ -702,10 +794,14 @@ String todoLine(Object? args) {
 
 /// The head line of a tool row: emoji + verb (past tense when done), MCP
 /// badge, todo 'plan 2/4 → step' (mobile.py friendlyHead).
-Widget friendlyHead(BuildContext context, String name, Object? args, bool open) {
+Widget friendlyHead(BuildContext context, String name, Object? args, bool open,
+    {int? maxLines = 1}) {
   final theme = Theme.of(context);
+  final over = maxLines == null ? null : TextOverflow.ellipsis;
+  final style = theme.textTheme.bodySmall;
   if (name == 'todo') {
-    return Text('🗒️ ${todoLine(args)}', style: theme.textTheme.labelLarge);
+    return Text('🗒️ ${todoLine(args)}',
+        maxLines: maxLines, overflow: over, style: style);
   }
   final mc = mcpOf(name);
   final f = mc != null
@@ -723,7 +819,7 @@ Widget friendlyHead(BuildContext context, String name, Object? args, bool open) 
           padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
           decoration: BoxDecoration(
               color: theme.colorScheme.tertiaryContainer,
-              borderRadius: BorderRadius.circular(6)),
+              borderRadius: BorderRadius.circular(Gg.rSm)),
           child: Text(mc.server,
               style: theme.textTheme.labelSmall
                   ?.copyWith(color: theme.colorScheme.onTertiaryContainer)),
@@ -732,9 +828,13 @@ Widget friendlyHead(BuildContext context, String name, Object? args, bool open) 
       const TextSpan(text: ' '),
     ],
     TextSpan(
-        text: verb + (what.isNotEmpty ? ' $what' : ''),
-        style: theme.textTheme.labelLarge),
-  ]));
+        text: verb,
+        style: style?.copyWith(fontWeight: FontWeight.w600)),
+    if (what.isNotEmpty)
+      TextSpan(
+          text: ' $what',
+          style: style?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+  ]), maxLines: maxLines, overflow: over, style: style);
 }
 
 /// Full arguments for reading: a string argument (a file body, a command) is
@@ -836,19 +936,24 @@ class _ToolCardState extends State<ToolCard> {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final small = theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant);
+    final gg = GgColors.of(context);
+    final failed = !t.running && t.ok == false;
+    final state = t.running
+        ? gg.run
+        : (failed ? gg.fail : (t.ok == true ? gg.ok : gg.idle));
     final Widget icon = t.running
-        ? const SizedBox(
+        ? SizedBox(
             width: 14,
             height: 14,
-            child: CircularProgressIndicator(strokeWidth: 2))
+            child: CircularProgressIndicator(strokeWidth: 2, color: state))
         : Icon(
             t.ok == true
-                ? Icons.check_circle_outline
-                : (t.ok == false
+                ? Icons.check
+                : (failed
                     ? Icons.error_outline
                     : Icons.radio_button_unchecked),
             size: 16,
-            color: t.ok == false ? cs.error : cs.primary,
+            color: state,
           );
     // D10: running timer and last-line tail. startedAt is epoch seconds.
     final timer = t.running && t.startedAt != null && t.startedAt! > 0
@@ -858,12 +963,15 @@ class _ToolCardState extends State<ToolCard> {
     final tailLines =
         tailText.split('\n').where((l) => l.trim().isNotEmpty).toList();
     final tail = tailLines.isEmpty ? '' : tailLines.last;
-    final preview = t.result
-        .trim()
-        .split('\n')
-        .where((l) => l.trim().isNotEmpty)
-        .take(2)
-        .join('\n');
+    // One line per call; only a failure or Gears shows what came back.
+    final preview = failed || widget.gears
+        ? t.result
+            .trim()
+            .split('\n')
+            .where((l) => l.trim().isNotEmpty)
+            .take(2)
+            .join('\n')
+        : '';
     final args = _expanded ? prettyArgs(t.args) : '';
     final result = t.running ? t.output : (t.full ?? t.result);
     final ctl = widget.ctl;
@@ -872,59 +980,55 @@ class _ToolCardState extends State<ToolCard> {
         t.id != null &&
         (t.name == 'run_command' || t.name == 'task');
     final canBg = t.bgState == null || t.bgState == 'idle';
-    return Card(
-      margin: const EdgeInsets.symmetric(vertical: 3),
-      color: cs.surfaceContainer,
-      clipBehavior: Clip.antiAlias,
+    return _RailRow(
+      color: state,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          InkWell(
-            onTap: () => setState(() => t.expanded = !t.expanded),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-              child: Row(
-                children: [
-                  icon,
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        friendlyHead(context, t.name, t.args,
-                            t.running || t.ok == false),
-                        if (widget.gears)
-                          Text('${t.name} ${t.argsSummary}'.trim(),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: small),
-                      ],
-                    ),
-                  ),
-                  if (showBg)
-                    TextButton(
-                      onPressed:
-                          canBg ? () => unawaited(ctl.backgroundTool(t)) : null,
-                      style: TextButton.styleFrom(
-                          visualDensity: VisualDensity.compact,
-                          padding: const EdgeInsets.symmetric(horizontal: 6),
-                          minimumSize: const Size(0, 28)),
-                      child: Text(
-                          t.bgState == 'done'
-                              ? '⤴ backgrounded'
-                              : (t.bgState == 'sending' ? '…' : '⤴ background'),
-                          style: const TextStyle(fontSize: 11)),
-                    ),
-                  if (timer.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(left: 4),
-                      child: Text(timer, style: small),
-                    ),
-                  Icon(_expanded ? Icons.expand_less : Icons.expand_more,
-                      size: 18),
-                ],
+          _RailHead(
+            onTap: () => HoldPosition.run(
+                context, () => setState(() => t.expanded = !t.expanded)),
+            children: [
+              // same width running or done, so the text does not jump
+              SizedBox(width: 16, child: Center(child: icon)),
+              const SizedBox(width: Gg.s2),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    friendlyHead(
+                        context, t.name, t.args, t.running || t.ok == false,
+                        maxLines: _expanded ? null : 1),
+                    if (widget.gears)
+                      Text('${t.name} ${t.argsSummary}'.trim(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: small),
+                  ],
+                ),
               ),
-            ),
+              if (showBg)
+                TextButton(
+                  onPressed:
+                      canBg ? () => unawaited(ctl.backgroundTool(t)) : null,
+                  style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      textStyle: theme.textTheme.labelSmall,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      minimumSize: const Size.square(Gg.hitDense)),
+                  child: Text(t.bgState == 'done'
+                      ? '⤴ backgrounded'
+                      : (t.bgState == 'sending' ? '…' : '⤴ background')),
+                ),
+              if (timer.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(left: Gg.s1),
+                  child: Text(timer, style: small),
+                ),
+              Icon(_expanded ? Icons.expand_less : Icons.expand_more,
+                  size: 18, color: gg.idle),
+            ],
           ),
           if (!_expanded && tail.isNotEmpty)
             Padding(
@@ -940,7 +1044,8 @@ class _ToolCardState extends State<ToolCard> {
               child: Text(preview,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
-                  style: _mono.copyWith(color: cs.onSurfaceVariant)),
+                  style: _mono.copyWith(
+                      color: failed ? gg.fail : cs.onSurfaceVariant)),
             ),
           if (_expanded)
             Padding(
@@ -1021,35 +1126,34 @@ class DraftRow extends StatelessWidget {
         .split('\n')
         .toList();
     final last4 = tail.length <= 4 ? tail : tail.sublist(tail.length - 4);
-    return Card(
-      margin: const EdgeInsets.symmetric(vertical: 3),
-      color: cs.surfaceContainer,
-      clipBehavior: Clip.antiAlias,
+    final gg = GgColors.of(context);
+    return _RailRow(
+      color: gg.run,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+        padding: const EdgeInsets.fromLTRB(Gg.s2, 6, Gg.s2, 6),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
               children: [
                 const Text('✍'),
-                const SizedBox(width: 8),
+                const SizedBox(width: Gg.s2),
                 Expanded(
                   child: Text(
                       'writing ${item.name.isEmpty ? 'a tool call' : item.name}'
                       '… ${fmtN(item.chars)} chars',
-                      style: theme.textTheme.labelLarge),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall),
                 ),
               ],
             ),
-            if (last4.isNotEmpty) ...[
-              const SizedBox(height: 4),
+            if (last4.any((l) => l.trim().isNotEmpty)) ...[
+              const SizedBox(height: Gg.s1),
               Container(
                 width: double.infinity,
                 padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                    color: cs.surfaceContainerHighest,
-                    borderRadius: BorderRadius.circular(6)),
+                decoration: _boxDecoration(gg),
                 child: Text(last4.join('\n'),
                     style: _mono.copyWith(color: cs.onSurfaceVariant)),
               ),
@@ -1063,36 +1167,53 @@ class DraftRow extends StatelessWidget {
 
 /// D15: diff card with ± counts and coloured +/−/@@ lines
 /// (mobile.py:1100-1117).
-class DiffCard extends StatelessWidget {
+class DiffCard extends StatefulWidget {
   const DiffCard({super.key, required this.item});
   final DiffItem item;
 
   @override
+  State<DiffCard> createState() => _DiffCardState();
+}
+
+class _DiffCardState extends State<DiffCard> {
+  @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final cs = theme.colorScheme;
-    final small = theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant);
-    return Card(
-      margin: const EdgeInsets.symmetric(vertical: 3),
-      color: cs.surfaceContainer,
-      clipBehavior: Clip.antiAlias,
-      child: ExpansionTile(
-        dense: true,
-        leading: const Text('±', style: TextStyle(fontSize: 16)),
-        title: Text('✏️ edited ${_short(item.path, 64)}',
-            maxLines: 1, overflow: TextOverflow.ellipsis),
-        subtitle: Text.rich(TextSpan(children: [
-          TextSpan(
-              text: '+${item.adds}',
-              style: small?.copyWith(color: Colors.green)),
-          const TextSpan(text: ' '),
-          TextSpan(
-              text: '−${item.dels}',
-              style: small?.copyWith(color: cs.error)),
-        ])),
-        childrenPadding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+    final item = widget.item;
+    final open = _userOpen[item] ?? false;
+    final gg = GgColors.of(context);
+    final small = Theme.of(context).textTheme.bodySmall;
+    return _RailRow(
+      color: gg.ok,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          DiffText(item.lines, maxHeight: 360),
+          _RailHead(
+            onTap: () => HoldPosition.run(
+                context, () => setState(() => _userOpen[item] = !open)),
+            children: [
+              SizedBox(
+                  width: 16,
+                  child: Text('±', textAlign: TextAlign.center, style: small)),
+              const SizedBox(width: Gg.s2),
+              Expanded(
+                child: Text('✏️ edited ${_short(item.path, 64)}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: small),
+              ),
+              const SizedBox(width: Gg.s2),
+              Text('+${item.adds}', style: small?.copyWith(color: gg.ok)),
+              const SizedBox(width: Gg.s1),
+              Text('−${item.dels}', style: small?.copyWith(color: gg.fail)),
+              Icon(open ? Icons.expand_less : Icons.expand_more,
+                  size: 18, color: gg.idle),
+            ],
+          ),
+          if (open)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+              child: DiffText(item.lines, maxHeight: 360),
+            ),
         ],
       ),
     );
@@ -1105,28 +1226,27 @@ class DiffText extends StatelessWidget {
   final String lines;
   final double maxHeight;
 
-  static Color _color(String l, ColorScheme cs) {
+  static Color _color(String l, ColorScheme cs, GgColors gg) {
     if (l.startsWith('@@')) return cs.tertiary;
-    if (l.startsWith('+') && !l.startsWith('+++')) return Colors.green;
-    if (l.startsWith('-') && !l.startsWith('---')) return cs.error;
+    if (l.startsWith('+') && !l.startsWith('+++')) return gg.ok;
+    if (l.startsWith('-') && !l.startsWith('---')) return gg.fail;
     return cs.onSurface;
   }
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final gg = GgColors.of(context);
     return Container(
       constraints: BoxConstraints(maxHeight: maxHeight),
       width: double.infinity,
-      decoration: BoxDecoration(
-          color: cs.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(6)),
+      decoration: _boxDecoration(gg),
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(8),
         child: SelectableText.rich(TextSpan(children: [
           for (final l in lines.split('\n'))
             TextSpan(
-                text: '$l\n', style: _mono.copyWith(color: _color(l, cs))),
+                text: '$l\n', style: _mono.copyWith(color: _color(l, cs, gg))),
         ])),
       ),
     );
@@ -1178,8 +1298,11 @@ class NoteRow extends StatelessWidget {
 /// The model call in flight: how much of the prompt was read (D5), then live
 /// speed (D4, mobile.py:1685-1713). The parent rebuilds it every second.
 class LiveRow extends StatelessWidget {
-  const LiveRow({super.key, required this.ctl});
+  const LiveRow({super.key, required this.ctl, this.gears = false});
   final ChatController ctl;
+
+  /// Pills instead of one muted line.
+  final bool gears;
 
   @override
   Widget build(BuildContext context) {
@@ -1189,6 +1312,17 @@ class LiveRow extends StatelessWidget {
       return PromptProgressRow(progress: ctl.pp, t0Ms: call?.t0Ms);
     }
     final now = DateTime.now().millisecondsSinceEpoch;
+    if (!gears) {
+      return Padding(
+        padding: const EdgeInsets.all(Gg.s1),
+        child: _StatsLine([
+          '${call.tps(now)?.toStringAsFixed(1) ?? '…'} t/s',
+          '${fmtN(call.tokens)} tokens',
+          fmtMs(now - call.t0Ms),
+          'first token ${fmtMs(ttft)}',
+        ]),
+      );
+    }
     return Wrap(
       children: [
         _Pill('t/s', strong: call.tps(now)?.toStringAsFixed(1) ?? '…'),
@@ -1203,11 +1337,28 @@ class LiveRow extends StatelessWidget {
 /// D6: one line when a whole run ends (mobile.py:1973-1986): calls, tools,
 /// tokens in/out, average speed, time.
 class RunSummaryRow extends StatelessWidget {
-  const RunSummaryRow({super.key, required this.item});
+  const RunSummaryRow({super.key, required this.item, this.gears = false});
   final RunSummaryItem item;
+
+  /// Pills instead of one muted line.
+  final bool gears;
 
   @override
   Widget build(BuildContext context) {
+    if (!gears) {
+      return Padding(
+        padding:
+            const EdgeInsets.symmetric(horizontal: Gg.s1, vertical: Gg.s2),
+        child: _StatsLine([
+          if (item.secs > 0) fmtMs(item.secs * 1000),
+          '${item.calls} model call${item.calls == 1 ? '' : 's'}',
+          if (item.tools > 0) '${item.tools} tool${item.tools == 1 ? '' : 's'}',
+          if (item.tps > 0) '${item.tps.toStringAsFixed(1)} t/s avg',
+          if (item.outTokens > 0) '${fmtN(item.outTokens)} out',
+          if (item.inTokens > 0) '${fmtN(item.inTokens)} in',
+        ]),
+      );
+    }
     final pills = <Widget>[
       if (item.tps > 0) _Pill('t/s avg', strong: item.tps.toStringAsFixed(1)),
       _Pill('model calls', strong: '${item.calls}'),

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../theme.dart';
 import 'chat_api.dart' show JobInfo;
 import 'chat_controller.dart';
 
@@ -33,20 +34,21 @@ class _JobRow extends StatelessWidget {
         '${job.status == 'error' && exit != null ? ' · exit $exit' : ''}';
   }
 
-  Widget _icon(ColorScheme cs) => switch (job.status) {
-        'running' => const SizedBox(
+  Widget _icon(GgColors gg) => switch (job.status) {
+        'running' => SizedBox(
             width: 14,
             height: 14,
-            child: CircularProgressIndicator(strokeWidth: 2)),
-        'done' => Icon(Icons.check, size: 16, color: cs.primary),
-        'error' => Icon(Icons.close, size: 16, color: cs.error),
-        _ => Icon(Icons.stop, size: 16, color: cs.onSurfaceVariant),
+            child: CircularProgressIndicator(strokeWidth: 2, color: gg.run)),
+        'done' => Icon(Icons.check, size: 16, color: gg.ok),
+        'error' => Icon(Icons.close, size: 16, color: gg.fail),
+        _ => Icon(Icons.stop, size: 16, color: gg.wait),
       };
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
+    final gg = GgColors.of(context);
     final small =
         theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant);
     final text = ctl.jobText(job.id);
@@ -57,7 +59,7 @@ class _JobRow extends StatelessWidget {
           padding: const EdgeInsets.fromLTRB(10, 4, 10, 0),
           child: Row(
             children: [
-              _icon(cs),
+              _icon(gg),
               const SizedBox(width: 6),
               Text('#${job.id}', style: theme.textTheme.labelLarge),
               const SizedBox(width: 6),
@@ -95,15 +97,16 @@ class _JobRow extends StatelessWidget {
             margin: const EdgeInsets.fromLTRB(10, 0, 10, 6),
             constraints: const BoxConstraints(maxHeight: 160),
             decoration: BoxDecoration(
-                color: cs.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(6)),
+                color: gg.surf0,
+                border: Border.all(color: gg.line),
+                borderRadius: BorderRadius.circular(Gg.rSm)),
             child: SingleChildScrollView(
               reverse: true,
               padding: const EdgeInsets.all(8),
               child: SelectableText(
                 text,
                 style: const TextStyle(
-                    fontFamily: 'monospace', fontSize: 11.5, height: 1.25),
+                    fontFamily: 'monospace', fontSize: 12, height: 1.35),
               ),
             ),
           ),
@@ -163,10 +166,9 @@ class _JobsPanelState extends State<JobsPanel> {
     _ensureTick(running > 0);
     if (vis.isEmpty) return const SizedBox.shrink();
     final theme = Theme.of(context);
-    final cs = theme.colorScheme;
     return Card(
       margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-      color: cs.surfaceContainer,
+      color: GgColors.of(context).surf1,
       clipBehavior: Clip.antiAlias,
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -175,7 +177,7 @@ class _JobsPanelState extends State<JobsPanel> {
           InkWell(
             onTap: () => setState(() => _open = !_open),
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
               child: Row(
                 children: [
                   Icon(_open ? Icons.expand_less : Icons.expand_more, size: 18),

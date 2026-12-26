@@ -133,12 +133,57 @@
   // announcements — and each group lands before rows[after] (after the row
   // that delegated). A group left open stays in agGroups(), so live events
   // for that worker afterwards reuse it instead of opening a second one.
-  function replayWorkers(list, rowNodes, endRef) {
-    if (!Array.isArray(list) || !list.length) { return; }
+  // run = {rows, messages, busy, flight}: the rows of the same response, how many
+  // messages the file held, is a run going, is its newest step still in tools.
+  function replayWorkers(list, rowNodes, endRef, run) {
+    if (!Array.isArray(list)) { list = []; }
     var groups = agGroups();
-    function slotFor(after) {
-      var a = Math.floor(Number(after));
+    var flight = null, underTask = false;
+    // The server counts messages: a worker's events fall between the step that
+    // called task and the task's RESULT, and the task row is that result. So
+    // rows[after] is the row the groups belong under, not the one below them.
+    function taskRowFor(a, ts) {
+      var hit = null;
+      for (var j = a; j < run.rows.length; j++) {
+        var r = run.rows[j];
+        if (!r || r.role === 'user' || r.role === 'assistant') { break; }
+        if (String(r.name) !== 'task' || !rowNodes[j] || rowNodes[j].parentNode !== log) { continue; }
+        hit = rowNodes[j];
+        if (!ts || !(Number(r.ts) < ts)) { break; }   // several task calls in one step: the one not over yet
+      }
+      return hit;
+    }
+    // a task call still running is in no saved row: the live row if its start
+    // was seen, else a running row made here (the live tool_end closes it)
+    function flightRow(ts) {
+      if (flight && flight.parentNode === log) { return flight; }
+      var end = endRef && endRef.parentNode === log ? endRef : null, at = null;
+      for (var x = end; x; x = x.nextSibling) {
+        if (agIsTaskRow(x)) { flight = x; return x; }
+        if (!at && x.classList && x.classList.contains('aggroup')) { at = x; }
+      }
+      flight = makeToolRow('task', {});
+      if (ts) {
+        flight._t0 = ts * 1000;
+        var st = flight.querySelector('.tstamp');
+        if (st) { st.textContent = fmtTs(ts); st.title = new Date(ts * 1000).toLocaleString(); }
+      }
+      log.insertBefore(flight, at || end);
+      (state.openTools.task || (state.openTools.task = [])).push(
+        { el: flight, done: false, group: null, args: {}, ak: null, ag: null });
+      return flight;
+    }
+    function slotFor(w) {
+      var a = Math.floor(Number(w.after)), ts = Number(w.ts || w.d.ts) || 0;
+      underTask = false;
       if (isFinite(a) && a >= 0) {
+        var tr = taskRowFor(a, ts);
+        if (!tr && run.busy && a >= run.rows.length && Number(w.after_msg) > run.messages) { tr = flightRow(ts); }
+        if (tr) {
+          underTask = true;
+          do { tr = tr.nextSibling; } while (tr && tr.classList && tr.classList.contains('aggroup'));
+          return tr;
+        }
         for (var j = a; j < rowNodes.length; j++) {
           if (rowNodes[j] && rowNodes[j].parentNode === log) { return rowNodes[j]; }
         }
@@ -176,7 +221,13 @@
             p.g.readGroup = null; p.g.text = null; p.g.think = null;
             groups[ag.key] = p.g;
           }
-          agReplaySlot = { before: slotFor(w.after) };
+          var g0 = groups[ag.key], first = !!(p && p.frag && !p.placed), before = null;
+          if (first || !(g0 && g0.wrap.isConnected && g0.fp === agFp(ag))) { before = slotFor(w); }
+          if (first) {   // the live group moves under its task row
+            p.placed = true;
+            if (underTask) { agPlace(p.g.wrap, ag, before); }
+          }
+          agReplaySlot = { before: before, ts: Number(w.ts || d.ts) || 0 };
           switch (w.ev) {
             case 'tool_start':
               toolStart(d.name, d.args, d.id || d.call_id, ag);
@@ -228,6 +279,19 @@
         }
       });
     }
+    // a group opened by live events whose worker is not in the log yet, while
+    // the step's tools run: its task call started before this page connected
+    if (run.flight) {
+      var known = {};
+      list.forEach(function (w) { var a = w && w.d ? agentOf(w.d) : null; if (a) { known[a.key] = 1; } });
+      var loose = Array.prototype.some.call(log.children, function (n) {
+        return n.classList.contains('aggroup') && !n.classList.contains('aglinked') && !known[n.getAttribute('data-agent')];
+      });
+      if (loose) { flightRow(0); }
+    }
+    Array.prototype.forEach.call(log.children, function (n) {
+      if (n.classList.contains('aggroup')) { agLinkGroup(n); }
+    });
   }
 
   // ---------- per-turn actions: fork from here / cut the chat after here ----------
@@ -400,6 +464,153 @@
     }
   }
 
+  // a finished assistant bubble from a saved row
+  function histBubble(r) {
+    var b = el('div', 'msg assistant finished'), txt = String(r.text || '');
+    if (hasThink(r)) { b.appendChild(replayThink(r.reasoning)); }
+    if (!txt.trim() && hasThink(r)) { b.classList.add('thinkonly'); }
+    else {
+      var bt = el('div', 'msgtext', txt);
+      if (window.mdRender && txt) { try { window.mdRender(txt, bt); } catch (e) { /* raw */ } }
+      b.appendChild(bt);
+    }
+    if (r.ts || r.model) {
+      var ts = r.ts ? tsSpan(r.ts) : el('div', 'msgts', '');
+      if (r.model) {
+        var ms = el('span', 'msgmodel', ' · ' + r.model);
+        ms.title = 'model that generated this message';
+        ts.appendChild(ms);
+      }
+      b.appendChild(ts);
+    }
+    return b;
+  }
+
+  // ---------- steps that arrived live while history was being fetched ----------
+  // The stream opens before the fetch, so a step can be in the log AND in the
+  // rows. Both sides are cut into steps ({text, tools}), and the live steps
+  // that repeat the newest rows are found as an overlap of the two lists, by
+  // text and tool-call id. A step that does not match is never touched.
+  function liveSteps() {
+    var out = [], cur = null, a = state.assistant;
+    function step(root) {
+      cur = { root: root, text: (root && root.__raw) || '', think: (root && root.__think) || '', tools: [], at: null };
+      out.push(cur);
+    }
+    Array.prototype.forEach.call(log.children, function (n) {
+      var c = n.classList;
+      if (c.contains('msg')) {
+        if (c.contains('queued')) { return; }
+        cur = null;
+        if (c.contains('assistant') && !(a && a.root === n)) { step(n); }
+        return;
+      }
+      var trs = c.contains('toolrow') ? [n] : c.contains('readgroup') ? n.querySelectorAll('.toolrow') : [];
+      Array.prototype.forEach.call(trs, function (t) {
+        if (!cur) { step(null); }
+        if (!cur.at) { cur.at = n; }
+        if (!t.classList.contains('tooldraft')) { cur.tools.push({ el: t, top: n }); }
+      });
+    });
+    return { steps: out, draft: !!log.querySelector(':scope > .tooldraft'),
+             open: { text: (a ? a.raw : '') + pendingDelta, think: a ? a.thinkText : '' } };
+  }
+  // open: the step's tools are still running, its row says nothing about them
+  function rowSteps(rows, lastOpen) {
+    var out = [], cur = null;
+    rows.forEach(function (r, i) {
+      if (!r || typeof r !== 'object') { return; }
+      if (r.role === 'user') { cur = null; return; }
+      if (r.role === 'assistant') {
+        out.push(cur = { at: i, text: String(r.text || ''), tools: [],
+                         open: r.inflight === true || (lastOpen && i === rows.length - 1) });
+        return;
+      }
+      if (!cur || hasThink(r)) { out.push(cur = { at: null, text: '', tools: [], open: false }); }
+      cur.tools.push({ i: i, r: r });
+    });
+    return out;
+  }
+  // first: the page may have connected in the middle of this one, so its live
+  // side can miss the start of the text and the first calls
+  function stepMatch(L, S, first) {
+    var lt = turnNorm(L.text), st = turnNorm(S.text);
+    if (lt !== st && !(first && (!lt || st.slice(-lt.length) === lt))) { return false; }
+    if (S.open && !S.tools.length) { return true; }
+    var off = S.tools.length - L.tools.length;
+    if (off < 0 || (off && !first)) { return false; }
+    if (!L.tools.length) { return !!lt && lt === st && !S.tools.length; }
+    return L.tools.every(function (t, j) {
+      var r = S.tools[off + j].r, nm = t.el.querySelector('.tname');
+      return t.el.__cid && r.id ? t.el.__cid === String(r.id) : !!nm && nm.textContent === String(r.name);
+    });
+  }
+  // Returns {k, skip}: k = live steps that are in the rows too; skip[i] = the
+  // live node that already shows rows[i]. The first step's text comes from the
+  // row (whole), every other part stays live, where later events reach it.
+  function dropShown(rows, live, lastOpen) {
+    var Ls = live.steps, Ss = rowSteps(rows, lastOpen), n = Ss.length, skip = {}, k, i;
+    for (k = Math.min(Ls.length, n); k > 0; k--) {
+      for (i = 0; i < k && stepMatch(Ls[i], Ss[n - k + i], i === 0); i++) { /* count */ }
+      if (i === k) { break; }
+    }
+    Ls.slice(0, k).forEach(function (L, x) {
+      var S = Ss[n - k + x], row = S.at === null ? null : rows[S.at], off = S.tools.length - L.tools.length;
+      L.tools.forEach(function (t, j) {
+        var s = S.tools[off + j];
+        if (!s) { return; }
+        // a stand-in for a call whose start was missed (chat.js toolEnd): the
+        // saved row knows more
+        if (!x && t.el._args && t.el._args.note === 'reconnected' && t.el === t.top && !agIsTaskRow(t.el)) { t.el.remove(); return; }
+        skip[s.i] = { node: t.top, think: !x && !L.root };
+      });
+      if (row && x) { if (L.root) { skip[S.at] = { node: L.root }; } }
+      else if (row) {
+        if (L.root) {
+          if (!hasThink(row) && L.think) { row.reasoning = L.think; }
+          L.root.remove();
+        }
+      } else if (!x && L.root && S.tools[0] && hasThink(S.tools[0].r) && S.tools[0].r.reasoning.length > L.think.length) {
+        // thinking only: the live block may lack its start
+        var old = L.root.querySelector('.think');
+        if (old) { L.root.replaceChild(replayThink(S.tools[0].r.reasoning), old); }
+      }
+    });
+    // the text is here but its tool_start is not yet: the row shows it, and
+    // the tool row will follow below
+    var last = Ss[n - 1], ot = turnNorm(live.open.text);
+    if (!Ls.length && last && last.open && ot && ot === turnNorm(last.text)) {
+      if (rafPending) { cancelAnimationFrame(rafPending); rafPending = 0; }
+      pendingDelta = '';
+      if (state.assistant) { state.assistant.root.remove(); state.assistant = null; }
+    }
+    return { k: k, skip: skip };
+  }
+  // The snapshot's step went on to its tools before the reply was processed,
+  // and no row has it: show it finished above its first tool row, with what
+  // the stream added after the snapshot. false = no tool row to put it above.
+  function insertLost(lr, lt, live) {
+    var f = live.steps.filter(function (s) { return s.at; })[0];
+    if (!f) { return false; }
+    // the whole step came over the stream (a later step is matched only by a
+    // start long enough to mean something)
+    function has(key, snap) {
+      var s = turnNorm(snap);
+      return live.steps.concat([live.open]).some(function (x) {
+        return x[key] && (x === f || s.length >= 8) &&
+          (turnNorm(x[key]).indexOf(s) === 0 || (key === 'think' && x[key].length >= 40000));
+      });
+    }
+    var needT = !!lt.trim() && !has('text', lt), needR = !!lr.trim() && !has('think', lr);
+    if (!needT && !needR) { return true; }
+    var b = histBubble({ text: needT ? liveMerge(lt, f.text) : f.text,
+                         reasoning: needR ? liveMerge(lr, f.think) : f.think,
+                         ts: Date.now() / 1000, model: state.assistantModel });
+    log.insertBefore(b, f.root || f.at);
+    if (f.root) { f.root.remove(); }
+    return true;
+  }
+
   function loadHistory(banner) {
     var sid = state.chat;     // a late reply for a chat we left must not render
     // Claim this view generation: es.onopen won't replay it again, and a reply
@@ -441,19 +652,33 @@
       // bubble is pushed at the log's end now; the history chunks below
       // splice in ABOVE it. If live events already built the bubble during
       // the fetch, that bubble is kept and only the head it missed is
-      // prepended (liveMerge), never a second copy. Skipped entirely when a
-      // tool call began meanwhile: that step is over. Old servers: no `live`.
-      var lv = d && d.ok ? d.live : null;
-      if (runBusy && lv && typeof lv === 'object' && (state.mainToolSeq || 0) === toolSeq0) {
-        var lr = typeof lv.reasoning === 'string' ? lv.reasoning : '';
-        var lt = typeof lv.text === 'string' ? lv.text : '';
-        if (lr || lt) {
-          try { restoreLive(lr, lt); } catch (e) {
-            if (window.console) { console.log('live step restore failed:', e); }
-            cons('live step restore failed: ' + (e && e.message ? e.message : e), 'bad');
-          }
-        }
+      // prepended (liveMerge), never a second copy. When a tool call began
+      // meanwhile that step is over: its text comes from its row, or, if no
+      // row has it, from the snapshot (insertLost). Old servers: no `live`.
+      var rows = d && d.ok && Array.isArray(d.rows) ? d.rows : [];
+      var lastRow = rows[rows.length - 1];
+      var inflight = lastRow && lastRow.inflight === true ? lastRow : null;
+      var lv = runBusy && d && d.ok && d.live && typeof d.live === 'object' ? d.live : {};
+      var lr = typeof lv.reasoning === 'string' ? lv.reasoning : '';
+      var lt = typeof lv.text === 'string' ? lv.text : '';
+      if (inflight) {   // the same step in both: the row is enough
+        if (turnNorm(inflight.text).indexOf(turnNorm(lt)) === 0) { lt = ''; }
+        if (turnNorm(inflight.reasoning).indexOf(turnNorm(lr)) === 0) { lr = ''; }
       }
+      var skip = {};
+      try {
+        var live = liveSteps();
+        var shown = dropShown(rows, live, runBusy && !lr && !lt);
+        skip = shown.skip;
+        if (lr || lt) {
+          if ((state.mainToolSeq || 0) === toolSeq0 && !live.draft) { restoreLive(lr, lt); }
+          else if (!shown.k && !insertLost(lr, lt, live)) { restoreLive(lr, lt); }
+        }
+      } catch (e) {
+        if (window.console) { console.log('live step restore failed:', e); }
+        cons('live step restore failed: ' + (e && e.message ? e.message : e), 'bad');
+      }
+      anchor = log.firstChild;   // everything in the log so far is live
       if (!d || !d.ok || !(d.rows || []).length) { flushPendingDones(gen); return; }
       // Chunked replay: a heavy chat (hundreds of rows, markdown per bubble)
       // must not block the UI thread in one pass. Build nodes in per-frame
@@ -477,6 +702,13 @@
         while (i0 < d.rows.length) {
           var r = d.rows[i0++];
           if (!r || typeof r !== 'object') { continue; }  // one bad row must not kill the replay
+          var sk = skip[i0 - 1];
+          if (sk) {   // a live node below shows this row already
+            if (sk.think && hasThink(r)) { emit(histBubble({ reasoning: r.reasoning })); }
+            if (agIsTaskRow(sk.node)) { sk.node._taskRow = true; }
+            rowNodes[i0 - 1] = sk.node;
+            continue;
+          }
         if (r.role === 'user') {
           var ub = el('div', 'msg user');
           // content may be a plain string or a parts array with image
@@ -497,21 +729,7 @@
           turnActs(ub, r.turn, r.turn_key);
           emit(ub);
         } else if (r.role === 'assistant') {
-          var b = el('div', 'msg assistant finished');
-          if (hasThink(r)) { b.appendChild(replayThink(r.reasoning)); }
-          var bt = el('div', 'msgtext', r.text || '');
-          if (window.mdRender && r.text) { try { window.mdRender(r.text, bt); } catch (e) { /* raw */ } }
-          b.appendChild(bt);
-          if (r.ts || r.model) {
-            var _ts = r.ts ? tsSpan(r.ts) : el('div', 'msgts', '');
-            if (r.model) {
-              var _ms = el('span', 'msgmodel', ' · ' + r.model);
-              _ms.title = 'model that generated this message';
-              _ts.appendChild(_ms);
-            }
-            b.appendChild(_ts);
-          }
-          emit(b);
+          emit(histBubble(r));
           // remember the RAW text of the newest assistant row: a done/turn
           // event repeating it (mid-run reload) must not print it twice
           if (String(r.text || '').trim()) { lastFinal = r.text; }
@@ -572,7 +790,8 @@
         hideEmpty();
         if (i0 < d.rows.length) { requestAnimationFrame(buildChunk); return; }
         // workers' groups: rebuilt in place, before the forced scroll below
-        replayWorkers(d.workers, rowNodes, lastNode ? lastNode.nextSibling : null);
+        replayWorkers(d.workers, rowNodes, lastNode ? lastNode.nextSibling : null,
+          { rows: d.rows, messages: Number(d.messages) || 0, busy: runBusy, flight: runBusy && !!inflight });
         // now that the groups sit under their task rows: the quiet summary
         Array.prototype.forEach.call(log.querySelectorAll('.toolrow'), function (tr) {
           if (tr._taskRow) { taskSummary(tr); }

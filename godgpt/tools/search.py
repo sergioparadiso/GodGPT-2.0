@@ -17,6 +17,7 @@ _SCAN_CAP = 4000              # files examined before search_text gives up
 _LINE_LEN = 200               # matched lines are truncated to this
 _WALK_CAP = 20000             # glob_files stops walking after this many real entries
 _WALK_HARD = 400_000          # ... or this many including node_modules & co
+_BRACE_CAP = 64               # most patterns one {a,b} glob may expand to
 _MATCH_PREFIX = 4000          # a regex is only tried on line[:_MATCH_PREFIX]
 
 
@@ -73,6 +74,60 @@ def _bad_pattern(pattern: str) -> str:
     return ""
 
 
+def _split_brace(pattern: str):
+    """Alternatives of the first balanced {a,b} group spliced into the pattern,
+    or None when there is none ('{x}' without a comma stays literal)."""
+    for start, ch in enumerate(pattern):
+        if ch != "{":
+            continue
+        depth, cuts = 0, [start]
+        for i in range(start, len(pattern)):
+            c = pattern[i]
+            if c == "{":
+                depth += 1
+            elif c == "," and depth == 1:
+                cuts.append(i)
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    if len(cuts) == 1:
+                        break
+                    cuts.append(i)
+                    return [pattern[:start] + pattern[a + 1:b] + pattern[i + 1:]
+                            for a, b in zip(cuts, cuts[1:])]
+    return None
+
+
+def _expand(pattern: str) -> list[str]:
+    """Shell-style brace expansion: pathlib has none, so '*.{ts,html}' would
+    silently match nothing. Raises ValueError past _BRACE_CAP patterns."""
+    out: list[str] = []
+    queue = [pattern]
+    while queue:
+        p = queue.pop(0)
+        alts = _split_brace(p)
+        if alts is not None:
+            queue = alts + queue
+        elif p and p not in out:
+            out.append(p)
+        if len(out) + len(queue) > _BRACE_CAP:
+            raise ValueError(f"glob pattern '{pattern}' expands to more than {_BRACE_CAP} patterns")
+    return out or [pattern]
+
+
+def _walk(walker, patterns):
+    """Chain walker(pattern) over the patterns, each path once."""
+    if len(patterns) == 1:
+        yield from walker(patterns[0])
+        return
+    seen = set()
+    for pat in patterns:
+        for p in walker(pat):
+            if p not in seen:
+                seen.add(p)
+                yield p
+
+
 def _inside(root, p) -> bool:
     """True when p's REAL location (symlinks followed) is under the root."""
     try:
@@ -84,7 +139,11 @@ def _inside(root, p) -> bool:
 def _glob(args, ctx):
     path = str(args.get("path") or ".")
     pattern = str(args.get("pattern") or "**/*")
-    bad = _bad_pattern(pattern)
+    try:
+        patterns = _expand(pattern)
+    except ValueError as e:
+        return f"ERROR: {e}"
+    bad = next(filter(None, map(_bad_pattern, patterns)), "")
     if bad:
         return bad
     root = Path(ctx.root).resolve()
@@ -103,7 +162,7 @@ def _glob(args, ctx):
         # before we ever return; _WALK_CAP entries is plenty for a tool whose
         # output limit is 300 anyway. Noise directories don't count towards it —
         # node_modules alone could use the cap up and hide the project's files.
-        for n, p in enumerate(base.glob(pattern), 1):
+        for n, p in enumerate(_walk(base.glob, patterns), 1):
             if n > _WALK_HARD:
                 capped = True
                 break
@@ -140,7 +199,11 @@ def _search(args, ctx):
         return "ERROR: 'pattern' is required (a regular expression)"
     path = str(args.get("path") or ".")
     glob = str(args.get("glob") or "**/*")
-    bad = _bad_pattern(glob)
+    try:
+        patterns = _expand(glob)
+    except ValueError as e:
+        return f"ERROR: {e}"
+    bad = next(filter(None, map(_bad_pattern, patterns)), "")
     if bad:
         return bad
     root = Path(ctx.root).resolve()
@@ -160,7 +223,7 @@ def _search(args, ctx):
     if base.is_file():
         walk = iter([base])
     elif base.is_dir():
-        walk = base.rglob(glob)
+        walk = _walk(base.rglob, patterns)
     else:
         return f"ERROR: path not found: {path}"
 
@@ -227,14 +290,14 @@ def _search(args, ctx):
 
 _GLOB_PARAMS = {"type": "object", "properties": {
     "path": {"type": "string", "description": "directory to search, default project root"},
-    "pattern": {"type": "string", "description": "glob pattern, e.g. '**/*.py' (default '**/*')"},
+    "pattern": {"type": "string", "description": "glob pattern, e.g. '**/*.py' or '**/*.{ts,html}' (default '**/*')"},
     "limit": {"type": "integer", "description": "max paths returned (default and max 300)"}},
   "required": []}
 
 _SEARCH_PARAMS = {"type": "object", "properties": {
     "pattern": {"type": "string", "description": "regular expression to find"},
     "path": {"type": "string", "description": "file or directory to search, default project root"},
-    "glob": {"type": "string", "description": "only files matching this glob, e.g. '*.py' (default all)"},
+    "glob": {"type": "string", "description": "only files matching this glob, e.g. '*.py' or '*.{ts,html}' (default all)"},
     "ignore_case": {"type": "boolean", "description": "default true"},
     "max_hits": {"type": "integer", "description": "total hits to return (default and max 60)"}},
   "required": ["pattern"]}

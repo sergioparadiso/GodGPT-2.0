@@ -195,7 +195,7 @@
     wrap.appendChild(body);
     var g = { wrap: wrap, body: body, label: label, n: 0, fails: 0, files: {} };
     head.addEventListener('click', function () {
-      wrap.classList.toggle('open');
+      keepAnchor(head, function () { wrap.classList.toggle('open'); });
     });
     if (owner) { owner.body.appendChild(wrap); owner.readGroup = g; }
     else { push(wrap); state.readGroup = g; }
@@ -225,7 +225,7 @@
       n.addEventListener('click', function (ev) {
         if (window.getSelection && String(window.getSelection())) { return; }   // selecting text, not toggling
         ev.stopPropagation();
-        toggleArgs(rowEl);
+        keepAnchor(rowEl, function () { toggleArgs(rowEl); });
       });
     });
     // elapsed timer: a long tool (task fan-out, big build) must visibly tick,
@@ -294,7 +294,10 @@
   // the main agent stopped talking/thinking and is calling a tool
   function sealForTools() {
     var a = state.assistant;
-    if (a && (a.got || pendingDelta || a.thinkChars)) { closeAssistant(); }
+    // text still waiting for its frame with no bubble yet: sealed here too, or
+    // that frame would open the bubble BELOW the tool row. Blank text opens none.
+    if (!a && !pendingDelta.trim()) { pendingDelta = ''; return; }
+    if (pendingDelta || a.got || a.thinkChars) { closeAssistant(); }
   }
 
   // ---------- tool calls being written (SSE 'tool_draft') ----------
@@ -302,7 +305,8 @@
   // with a big body takes minutes and the log looked frozen. One row per call
   // index shows the tool's name, size so far and the last lines typed; the
   // real tool row replaces it at tool_start (dropDrafts).
-  var drafts = {};
+  // (core.js owns the global `drafts`: the composer texts per chat)
+  var toolDrafts = {};
   function draftTail(s) {
     // JSON-escaped argument text: unescape the common sequences so code reads as code
     var t = String(s || '').replace(/\\n/g, '\n').replace(/\\t/g, '  ').replace(/\\"/g, '"');
@@ -317,7 +321,7 @@
     }
     sealForTools();
     var k = String(d.index || 0);
-    var r = drafts[k];
+    var r = toolDrafts[k];
     if (!r || !r.el.parentNode) {
       closeReadGroup();
       var row = el('div', 'toolrow running tooldraft');
@@ -330,18 +334,18 @@
       row._t0 = Date.now();
       push(row);
       startElapsed();
-      r = drafts[k] = { el: row, lab: lab, pre: pre };
+      r = toolDrafts[k] = { el: row, lab: lab, pre: pre };
     }
     r.lab.textContent = label;
     r.pre.textContent = draftTail(d.tail);
     scrollToBottom();
   }
   function dropDrafts() {
-    Object.keys(drafts).forEach(function (k) {
-      var n = drafts[k].el;
+    Object.keys(toolDrafts).forEach(function (k) {
+      var n = toolDrafts[k].el;
       if (n.parentNode) { n.parentNode.removeChild(n); }
     });
-    drafts = {};
+    toolDrafts = {};
   }
 
   // ag = agentOf(payload) (core.js): null for the main agent / old servers.
@@ -392,10 +396,12 @@
       g.label.textContent = '👁 exploring — ' + nf + ' file' + (nf === 1 ? '' : 's') +
         ' · ' + g.n + ' look' + (g.n > 1 ? 's' : '');
       entry.group = g;
+      noteUnseen(false);
       scrollToBottom();
     } else if (owner) {
       owner.readGroup = null;
       owner.body.appendChild(rowEl);
+      noteUnseen(false);
       scrollToBottom();
     } else {
       closeReadGroup();
@@ -514,7 +520,6 @@
         (rowEl.__mi !== undefined && rowEl.__mi !== null ? '&mi=' + encodeURIComponent(rowEl.__mi) : '');
       fetch(u).then(function (r) { return r.json(); }).then(function (j) {
         if (!j || !j.ok) { throw new Error((j && j.error) || 'not found'); }
-        Array.prototype.forEach.call(det.querySelectorAll('pre'), function (p) { p.remove(); });
         var a = argsText(j.args);
         var args = el('div', 'tfullsec');
         args.appendChild(el('div', 'tfulllab', 'arguments'));
@@ -523,10 +528,13 @@
         res.appendChild(el('div', 'tfulllab', 'result \u00b7 ' + fmtTok(j.len || 0) + ' chars' +
           (j.done === false ? ' (still running)' : '')));
         res.appendChild(el('pre', 'tfull', String(j.result || '')));
-        det.insertBefore(args, b);
-        det.insertBefore(res, b);
-        det.open = true;
-        b.remove();
+        keepAnchor(det, function () {
+          Array.prototype.forEach.call(det.querySelectorAll('pre'), function (p) { p.remove(); });
+          det.insertBefore(args, b);
+          det.insertBefore(res, b);
+          det.open = true;
+          b.remove();
+        });
       }).catch(function (e) {
         b.disabled = false;
         b.textContent = '\u2922 full text';
@@ -563,13 +571,14 @@
       // synthesize the row AND apply the outcome to it — returning here left
       // the row ticking in state.openTools, so the next real tool_end of this
       // name closed the synthetic row and the real one went stale
-      entry = toolStart(name, { note: 'reconnected' }, undefined, ag);
+      entry = toolStart(name, { note: 'reconnected' }, eid || undefined, ag);
       if (!entry) { return; }
       // it is this call's row: take it out of the open list like a matched one
       // (toolStart may have created the array, so re-read it)
       var carr = state.openTools[String(name)] || [];
       var si = carr.indexOf(entry);
       if (si >= 0) { carr.splice(si, 1); }
+      if (!ag && String(name) === 'task') { agAdopt(entry.el); }
     }
     entry.done = true;
     if (state.runTools) {
@@ -700,19 +709,121 @@
       var t = agIcon(r.status);
       if (ic && ic.textContent !== t) { ic.textContent = t; }
     });
+    paintAgentStates(key);
+  }
+
+  // ---- a card's state: class st-<state> on .aggroup, word and time on its head
+  var AG_STATES = ['running', 'done', 'failed', 'stopped', 'timeout', 'waiting'];
+  // hub status -> one of them ('idle' = alive, waiting for work)
+  function agStateOf(status) {
+    if (status === 'idle') { return 'waiting'; }
+    if (status === 'limit') { return 'timeout'; }   // out of steps: same warning colour, its own word
+    return AG_STATES.indexOf(status) >= 0 ? status : 'failed';   // error, stuck
+  }
+  function agStateWord(status) {
+    return agStateOf(status) === 'failed' ? 'failed' : (STATUS_WORD[status] || String(status));
+  }
+  // the hub record, if it is about THIS delegation: ids are reused after a
+  // server restart, and an old card must not take a new worker's state
+  function agOwnRec(g) {
+    var r = agRec(g.ag);
+    if (!r.status || (r.uid && g.ag.uid && String(r.uid) !== g.ag.uid)) { return null; }
+    var s = agNum(r.started), e = agNum(r.ended);
+    if (s !== null && s * 1000 > g.t0 + 3000) { return null; }
+    if (e !== null && e * 1000 < g.t0 - 3000) { return null; }
+    return r;
+  }
+  function agAsks(key) {   // an undecided approval / question card of this worker
+    return Array.prototype.some.call(document.querySelectorAll('.approval:not(.resolved)'), function (c) {
+      return c.__agKey === key;
+    });
+  }
+  function agStateNow(g, r) {   // {st, word}
+    var hs = r ? String(r.status) : '';
+    if (g.done) {
+      if (g.ok) { return { st: 'done', word: STATUS_WORD.done }; }
+      if (g.ok === null || hs === 'stopped' || /^\s*\[(worker )?stopped/i.test(g.fin)) {
+        return { st: 'stopped', word: STATUS_WORD.stopped };
+      }
+      if (hs === 'timeout' || /^\s*(\[|ERROR\b)[^\]\n]{0,80}(timed out|timeout)/i.test(g.fin)) {
+        return { st: 'timeout', word: STATUS_WORD.timeout };
+      }
+      if (hs === 'limit') { return { st: agStateOf(hs), word: STATUS_WORD.limit }; }
+      return { st: 'failed', word: 'failed' };
+    }
+    if (agAsks(g.ag.key)) { return { st: 'waiting', word: 'needs you' }; }
+    if (hs) { return { st: agStateOf(hs), word: agStateWord(hs) }; }
+    // no record: alive only while its events arrive in a live run (a replayed
+    // card of a worker the server no longer knows is over)
+    var st = g.live && state.busy ? 'running' : 'stopped';
+    return { st: st, word: STATUS_WORD[st] };
+  }
+  function agPaintState(g) {
+    var r = agOwnRec(g), now = agStateNow(g, r);
+    if (g.st !== now.st) {
+      if (g.st) { g.wrap.classList.remove('st-' + g.st); }
+      g.st = now.st;
+      g.wrap.classList.add('st-' + now.st);
+    }
+    if (g.word.textContent !== now.word) { g.word.textContent = now.word; }
+    // elapsed: ticks on the shared agTick clock (agents.js) while it is alive
+    var s = r ? agNum(r.started) : null, e = r ? agNum(r.ended) : null;
+    var t0 = s !== null ? s * 1000 : g.t0;
+    var t1 = e !== null ? e * 1000 : g.t1, txt = '';
+    if (!g.done && (now.st === 'running' || now.st === 'waiting')) {
+      g.time.setAttribute('data-elt0', String(t0));
+      agTickStart();
+      txt = fmtDur(Date.now() - t0);
+    } else {
+      g.time.removeAttribute('data-elt0');
+      if (t1 && t1 >= t0) { txt = fmtDur(t1 - t0); }
+    }
+    if (g.time.textContent !== txt) { g.time.textContent = txt; }
+  }
+  // key omitted = every card
+  function paintAgentStates(key) {
+    Array.prototype.forEach.call(document.querySelectorAll('.aggroup'), function (w) {
+      if (w.__g && (!key || w.getAttribute('data-agent') === key)) { agPaintState(w.__g); }
+    });
   }
 
   function agGroups() { return state.agGroups || (state.agGroups = {}); }
-  function setAgGroupOpen(g, open) {
-    g.wrap.classList.toggle('open', !!open);
-    g.tog.setAttribute('aria-expanded', open ? 'true' : 'false');
+  function setAgGroupOpen(w, open) {   // w = the .aggroup node
+    w.classList.toggle('open', !!open);
+    var t = w.querySelector('.aggtoggle'), c = w.querySelector('.aggchev');
+    if (t) { t.setAttribute('aria-expanded', open ? 'true' : 'false'); }
+    if (c) { c.textContent = open ? '▾' : '▸'; }
   }
   function setAgGroupsOpen(open) {
-    Array.prototype.forEach.call(document.querySelectorAll('.aggroup'), function (w) {
-      w.classList.toggle('open', !!open);
-      var t = w.querySelector('.aggtoggle');
-      if (t) { t.setAttribute('aria-expanded', open ? 'true' : 'false'); }
-    });
+    Array.prototype.forEach.call(document.querySelectorAll('.aggroup'), function (w) { setAgGroupOpen(w, open); });
+  }
+
+  // bring a worker's newest card to the top of the view, open. false = this
+  // chat's log has none (the caller then opens the transcript instead).
+  function jumpToWorker(key) {
+    function mine(n) {
+      return !!n.classList && n.classList.contains('aggroup') && n.getAttribute('data-agent') === key;
+    }
+    function find() {
+      var all = Array.prototype.filter.call(log.querySelectorAll('.aggroup'), mine);
+      return all.length ? all[all.length - 1] : null;
+    }
+    var w = find();
+    if (!w && !logStash.some(mine)) { return false; }
+    if (state.tab !== 'chat') { showTab('chat'); }
+    while (!w && logStash.length) { showEarlierRows(); w = find(); }
+    if (!w) { return false; }
+    releaseStick();
+    setAgGroupOpen(w, true);
+    moveLog(w.getBoundingClientRect().top - log.getBoundingClientRect().top);
+    var t = w.querySelector('.aggtoggle');
+    if (t) { t.focus({ preventScroll: true }); }
+    w.classList.remove('agflash');
+    void w.offsetWidth;   // restart the animation on a second jump
+    w.classList.add('agflash');
+    clearTimeout(w.__flash);
+    w.__flash = setTimeout(function () { w.classList.remove('agflash'); }, 1600);
+    return true;
   }
 
   // where a new group goes: right after the open `task` row that spawned it
@@ -737,14 +848,26 @@
     if (g.act.textContent !== t) { g.act.textContent = t; }
   }
   function agPaintHead(g) {
-    g.cnt.textContent = g.n ? g.n + ' tool' + (g.n === 1 ? '' : 's') +
-      (g.fails ? ' · ' + g.fails + ' failed' : '') : '';
+    // only the failed part is red: a worker that finished well may have a
+    // failed call or two
+    var sig = g.n + '/' + g.fails;
+    if (g.cntSig !== sig) {
+      g.cntSig = sig;
+      clear(g.cnt);
+      if (g.n) { g.cnt.appendChild(el('span', 'aggn', g.n + ' tool' + (g.n === 1 ? '' : 's') + (g.fails ? ' · ' : ''))); }
+      if (g.fails) { g.cnt.appendChild(el('span', 'aggfail', g.fails + ' failed')); }
+    }
     g.wrap.classList.toggle('hasfail', g.fails > 0);
-    var lab = String(agRec(g.ag).label || g.ag.label || '');
-    if (lab && g.job.textContent !== lab) { g.job.textContent = lab; g.job.title = lab; }
+    // the badge says the role already: 'researcher: audit …' shows as 'audit …'
+    var lab = String(agRec(g.ag).label || g.ag.label || ''), role = agRole(g.ag), show = lab;
+    if (lab.toLowerCase().indexOf(role.toLowerCase() + ':') === 0) { show = lab.slice(role.length + 1).trim() || lab; }
+    if (lab && g.job.textContent !== show) { g.job.textContent = show; }
+    if (lab && g.job.title !== lab) { g.job.title = lab; }
+    agPaintState(g);
   }
 
-  // set only while history.js replays /api/history `workers`: {before: node|null}
+  // set only while history.js replays /api/history `workers`:
+  // {before: node|null, ts: epoch seconds of the replayed event, 0 = unknown}
   var agReplaySlot = null;
   // live and replay both keep one delegation's groups in worker-id order
   // (first-event order differs: parallel threads, and deltas aren't logged)
@@ -763,9 +886,11 @@
   function agAbandon(g) {
     if (!g || g.done) { return; }
     g.done = true;
+    g.ok = null;   // neither ok nor failed: it never said
     g.wrap.classList.add('final', 'agbad');
     g.act.textContent = '■ ended without a report';
     g.tog.title = 'this worker never reported — stopped, crashed, or the server restarted';
+    agPaintState(g);
   }
 
   // one group per worker per delegation: reused until its agent_final, and
@@ -773,7 +898,10 @@
   function ensureAgentGroup(ag) {
     var all = agGroups();
     var g = all[ag.key];
-    if (g && g.wrap.isConnected && g.fp === agFp(ag)) { return g; }
+    if (g && g.wrap.isConnected && g.fp === agFp(ag)) {
+      if (!g.live && !agReplaySlot) { g.live = true; agPaintState(g); }   // replayed, and still talking
+      return g;
+    }
     // same id, different worker: without this the new worker's events land in
     // the old card, far up the log, and its own task row shows one card fewer
     if (g && g.wrap.isConnected) { agAbandon(g); }
@@ -782,7 +910,11 @@
     wrap.setAttribute('data-agent', ag.key);
     wrap.setAttribute('data-agid', String(ag.id));
     wrap.style.setProperty('--ag', agColor(ag.key));
+    // chevron | badge | toggle (job, activity, count) | state word | elapsed
     var head = el('div', 'aggh');
+    var chev = el('span', 'aggchev', state.gears ? '▾' : '▸');
+    chev.setAttribute('aria-hidden', 'true');
+    head.appendChild(chev);
     head.appendChild(agentBadge(ag));
     var tog = el('button', 'aggtoggle');
     tog.type = 'button';
@@ -794,28 +926,36 @@
     tog.appendChild(act);
     tog.appendChild(cnt);
     head.appendChild(tog);
+    var word = el('span', 'aggstate', '');
+    var time = el('span', 'aggtime', '');
+    time.title = 'elapsed time';
+    head.appendChild(word);
+    head.appendChild(time);
     var body = el('div', 'aggbody');
     wrap.appendChild(head);
     wrap.appendChild(body);
     g = { ag: ag, wrap: wrap, head: head, body: body, tog: tog, job: job, act: act, cnt: cnt,
-          fp: agFp(ag),
+          fp: agFp(ag), word: word, time: time, st: '',
+          // live: seen on the stream, not only in replayed history. ok / fin /
+          // t1: outcome, text and time of its agent_final
+          live: !agReplaySlot, ok: null, fin: '',
+          t0: (agReplaySlot && agReplaySlot.ts * 1000) || Date.now(), t1: 0,
           n: 0, fails: 0, readGroup: null, text: null, think: null, done: false };
+    wrap.__g = g;
     tog.setAttribute('aria-expanded', state.gears ? 'true' : 'false');
-    tog.addEventListener('click', function () { setAgGroupOpen(g, !wrap.classList.contains('open')); });
-    // the whole head line is the toggle (the badge keeps its own click)
+    // the whole head line is the toggle (the badge keeps its own click). The
+    // button inside carries focus, Enter/Space and aria-expanded; its click
+    // bubbles up to here.
     head.addEventListener('click', function (ev) {
-      if (ev.target === head) { setAgGroupOpen(g, !wrap.classList.contains('open')); }
+      if (ev.detail && window.getSelection && String(window.getSelection())) { return; }   // selecting text
+      keepAnchor(head, function () { setAgGroupOpen(wrap, !wrap.classList.contains('open')); });
     });
     agActivity(g, 'starting…');
     agPaintHead(g);
     if (agReplaySlot) {
       // history.js replay: land at the slot it computed (after the row that
       // delegated); no push bookkeeping, no live task-row anchoring
-      var bef = agReplaySlot.before;
-      if (!(bef && bef.parentNode === log)) { bef = null; }
-      var prev = bef ? bef.previousSibling : log.lastChild;
-      while (prev && agIdAfter(prev, ag)) { bef = prev; prev = prev.previousSibling; }
-      log.insertBefore(wrap, bef);
+      agPlace(wrap, ag, agReplaySlot.before);
       agLinkGroup(wrap);
       all[ag.key] = g;
       return g;
@@ -848,6 +988,28 @@
     var linked = agIsTaskRow(p);
     wrap.classList.toggle('aglinked', linked);
     if (linked) { p.classList.add('agtaskrow'); }
+  }
+
+  // put a group before bef (null = the log's end), in worker-id order
+  function agPlace(wrap, ag, bef) {
+    if (bef === wrap) { bef = wrap.nextSibling; }
+    if (wrap.parentNode) { wrap.parentNode.removeChild(wrap); }
+    if (!(bef && bef.parentNode === log)) { bef = null; }
+    var prev = bef ? bef.previousSibling : log.lastChild;
+    while (prev && agIdAfter(prev, ag)) { bef = prev; prev = prev.previousSibling; }
+    log.insertBefore(wrap, bef);
+  }
+  // A task row made at its END because the start was missed (toolEnd): it goes
+  // above the groups that no task row owns yet, not below them.
+  function agAdopt(rowEl) {
+    var top = null, n;
+    for (n = rowEl.previousElementSibling; n; n = n.previousElementSibling) {
+      if (n.classList.contains('aggroup')) { if (!n.classList.contains('aglinked')) { top = n; } }
+      else if (n.classList.contains('msg') || agIsTaskRow(n)) { break; }
+    }
+    if (!top) { return; }
+    log.insertBefore(rowEl, top);
+    for (n = rowEl.nextElementSibling; n && n.classList.contains('aggroup'); n = n.nextElementSibling) { agLinkGroup(n); }
   }
 
   // a worker's streamed words / reasoning: gears-only block in its group
@@ -899,6 +1061,9 @@
     if (model) { headText += ' · ' + model; }
     g.act.textContent = headText;
     g.done = true;
+    g.ok = !!ok;
+    g.fin = t;
+    g.t1 = agReplaySlot ? agReplaySlot.ts * 1000 : Date.now();
     g.wrap.classList.add('final', ok ? 'agok' : 'agbad');
     if (t) {
       // the full result leads the body: one click on the head shows it (no
@@ -906,12 +1071,28 @@
       var res = el('div', 'aggrestext' + (ok ? '' : ' bad'), t);
       res.setAttribute('role', 'note');
       res.setAttribute('aria-label', ok ? 'result' : 'result (failed)');
-      g.body.insertBefore(res, g.body.firstChild);
+      // it goes in above the steps: someone reading those in the open card
+      // keeps their line
+      var lead = function () { g.body.insertBefore(res, g.body.firstChild); };
+      var at = agReplaySlot || refreshStick() ? null : agReadRow(g);
+      if (at) { keepPlace(at, lead); } else { lead(); }
       g.tog.title = 'show / hide this worker\u2019s result and steps (Gears shows them all)';
     }
     agPaintHead(g);
     delete agGroups()[ag.key];
+    noteUnseen(!ok);
     scrollToBottom();
+  }
+  // the first row of an open card's body that is on screen, else null
+  function agReadRow(g) {
+    if (state.tab !== 'chat') { return null; }
+    var box = log.getBoundingClientRect(), hd = g.head.getBoundingClientRect();
+    var top = Math.max(box.top, hd.bottom);
+    for (var n = g.body.firstElementChild; n; n = n.nextElementSibling) {
+      var r = n.getBoundingClientRect();
+      if (r.height && r.bottom > top) { return r.top < box.bottom ? n : null; }
+    }
+    return null;
   }
 
   // approval / ask card header: the asking worker's badge leads the line
@@ -921,6 +1102,7 @@
     var body = (text && text.nodeType) ? text : document.createTextNode(String(text));
     if (ag) {
       card.classList.add('fromagent');
+      card.__agKey = ag.key;   // its worker's card reads 'needs you' meanwhile (agAsks)
       card.style.setProperty('--ag', agColor(ag.key));
       head.appendChild(agentBadge(ag));
       head.appendChild(document.createTextNode(' '));
@@ -971,10 +1153,11 @@
     if (order.length > 5) { parts.push('+'); }
     card.appendChild(el('span', 'wsbreak', parts.join(' · ')));
     card.addEventListener('click', function () {
-      var open = !card.classList.contains('open');
-      card.classList.toggle('open', open);
-      toggleAllDetails(open);
-      scrollToBottom();
+      keepAnchor(card, function () {
+        var open = !card.classList.contains('open');
+        card.classList.toggle('open', open);
+        toggleAllDetails(open);
+      });
     });
     makeClickable(card);
     push(card);
@@ -1040,7 +1223,7 @@
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && String(e.key).toLowerCase() === 'o') {
       e.preventDefault();
       var anyClosed = document.querySelector('.readgroup:not(.open), .aggroup:not(.open), details.tres:not([open])');
-      toggleAllDetails(!!anyClosed);
+      keepView(function () { toggleAllDetails(!!anyClosed); });
       return;
     }
     // "?" outside a text field: the shortcuts cheat-sheet (discoverability —
@@ -1238,6 +1421,7 @@
           var word = apWord(card, b[1]);
           cons('approval ' + String(req.name || '?') + ' → ' + word, 'info');
           apResolve(card, word, b[1] !== 'no');
+          paintAgentStates(card.__agKey);
         }).catch(function () {
           Array.prototype.forEach.call(all, function (x) { x.disabled = false; });
           line('approval failed: cannot reach the server', 'err');
@@ -1261,6 +1445,7 @@
     var row = apFindRow(req, ag);
     card.__apRow = row;
     if (row && row.parentNode === log && card.parentNode === log) { log.insertBefore(card, row.nextSibling); }
+    if (ag) { paintAgentStates(ag.key); }
   }
 
   // ask_user: the agent's question card — quick-pick buttons plus a free
@@ -1284,6 +1469,7 @@
           toast('answer failed: HTTP ' + r.status + ' — the agent is blocked', 'bad'); return;
         }
         card.classList.add('resolved');
+        paintAgentStates(card.__agKey);
         cons('answered: ' + (ans || '(you decide)'), 'info');
       }).catch(function () {
         done = false;
@@ -1313,6 +1499,7 @@
     card.appendChild(btns);
     // same as approvalCard: an inbound question must not yank the view
     push(card);
+    if (ag) { paintAgentStates(ag.key); }
   }
 
   // approval_closed / ask_closed: a pending card is over — answered here or in
@@ -1333,7 +1520,7 @@
           decision === 'yes' || decision === 'all' ? true : decision === 'no' ? false : null);
       } else { apResolve(c, 'closed', false); }
     });
-    if (hit) { cons('approval #' + id + ' closed (' + String(reason || '?') + ')', 'warn'); }
+    if (hit) { cons('approval #' + id + ' closed (' + String(reason || '?') + ')', 'warn'); paintAgentStates(); }
   }
   function closeAskCards(id, reason) {
     var hit = false;
@@ -1345,5 +1532,5 @@
       var inp = c.querySelector('.askinput');
       if (inp) { inp.disabled = true; }
     });
-    if (hit) { cons('question #' + id + ' closed (' + String(reason || '?') + ')', 'warn'); }
+    if (hit) { cons('question #' + id + ' closed (' + String(reason || '?') + ')', 'warn'); paintAgentStates(); }
   }

@@ -244,14 +244,42 @@ def history_payload(ui, ctx, name: str = "") -> dict:
     """GET /api/history body. The live snapshot (seq + main's unsaved step)
     is taken FIRST: an event landing while rows/workers are read is then in
     rows AND replayed from seq (clients tolerate the overlap) instead of in
-    neither. Raises ValueError on a bad archive name."""
-    from .agent import history_view
-    live = ui.live_snapshot()
-    rows, n = history_view(ctx, name=name)
+    neither. A step whose tools are still running is in neither the file nor
+    `live` (tool_start cleared it): its text comes from the agent, as a last row.
+    Raises ValueError on a bad archive name."""
+    from .agent import history_view, shown_text
+    ref = getattr(ui, "agent_ref", None)
+    running = (not name and callable(ref)
+               and (getattr(ui, "busy", False) or getattr(ui, "unattended_active", False)))
+    for _ in range(3):
+        live = ui.live_snapshot()
+        rows, n = history_view(ctx, name=name)
+        # a step leaves `live` first and is saved after that: if none left
+        # while the file was read, no text is in both
+        if not running or ui.live_snapshot().get("ended") is live.get("ended"):
+            break
+    m = live.get("ended") if running else None
+    msgs = list(getattr(ref(), "msgs", None) or []) if m else []
+    # its place in the history; None: compacted away meanwhile
+    i = next((k for k in range(len(msgs) - 1, -1, -1) if msgs[k] is m), None)
     if not name:
         mark_turns(ctx, rows, n)   # per-turn fork/cut buttons
     # worker groups to splice back in (see history_workers)
     workers = history_workers(ui, ctx, name, len(rows))
+    if i is not None and not live["text"] and not live["reasoning"]:
+        text = shown_text(m, msgs[i + 1] if i + 1 < len(msgs) else None)
+        if text.strip() and not any(r.get("role") == "assistant" and r.get("ts") == m.get("ts")
+                                    for r in rows):     # same ts: saved meanwhile
+            row = {"role": "assistant", "text": text, "ts": m.get("ts")}
+            for k in ("model", "reasoning"):
+                if m.get(k):
+                    row[k] = m[k]
+            if m.get("tool_calls"):     # a client may have this text live too
+                row["inflight"] = True
+            rows.append(row)
+            for w in workers:           # the workers this step started go below it
+                if w.get("after_msg") == i + 1:
+                    w["after"] = len(rows)
     return {"ok": True, "messages": n, "rows": rows, "name": name,
             "workers": workers, "seq": live["seq"],
             "live": {} if name else {"reasoning": live["reasoning"], "text": live["text"]}}
@@ -302,6 +330,7 @@ class ServeUI:
         # the saved history yet, so /api/history hands it over (live_snapshot)
         self._live_think = ""
         self._live_text = ""
+        self._live_ended = None     # the message of the step that left them last
         self._pending: dict[int, dict] = {}
         self._aid = 0
         self.busy = False
@@ -530,11 +559,30 @@ class ServeUI:
         return q, back, resync, cur
 
     def live_snapshot(self) -> dict:
-        """{seq, reasoning, text}: the latest event id and the main agent's
-        unsaved step up to it, read together (GET /api/history)."""
+        """{seq, reasoning, text, ended}: the latest event id and the main
+        agent's unsaved step up to it, read together (GET /api/history). ended:
+        the message of the step before, which may not be saved yet either."""
         with self._lock:
             return {"seq": f"{self._epoch}:{self._seq}", "reasoning": self._live_think,
-                    "text": self._live_text}
+                    "text": self._live_text, "ended": self._live_ended}
+
+    def _last_reply(self):
+        try:
+            from .agent import last_reply
+            return last_reply(self.agent_ref()) if callable(self.agent_ref) else None
+        except Exception:
+            return None
+
+    def step_over(self) -> None:
+        """Main's step is in its history but no tool_start or done follows (a
+        call that did not parse): `live` is free for the next step. Optional UI
+        method, called before the step is saved; no event, windows keep going."""
+        if _stamp_agent() is not None:
+            return
+        ended = self._last_reply()
+        with self._lock:
+            self._live_think = self._live_text = ""
+            self._live_ended = ended
 
     def event_id(self) -> str:
         """Id of the latest broadcast (GET /api/history: connect with ?since=)."""
@@ -575,6 +623,11 @@ class ServeUI:
                 and name not in _UNSTAMPED and name not in _STATUS_EVENTS:
             payload.setdefault("agent", dict(ag))
             self._wlog_note(name, payload, ag)
+        # events after which main's step is in its message list. Not 'speed':
+        # that one comes before the message does
+        ends = (name in ("tool_start", "done", "error", "user_msg")
+                and isinstance(payload, dict) and "agent" not in payload)
+        ended = self._last_reply() if ends else None
         # under the lock: ids reach every queue in order (worker threads
         # broadcast concurrently); _put_evicting never blocks
         with self._lock:
@@ -586,8 +639,9 @@ class ServeUI:
                     self._live_think = (self._live_think + str(payload.get("text") or ""))[-20000:]
                 elif name == "delta":
                     self._live_text = (self._live_text + str(payload.get("text") or ""))[-60000:]
-                elif name in ("speed", "tool_start", "done", "error", "user_msg"):
-                    self._live_think = self._live_text = ""   # the step is saved / over
+                elif ends:
+                    self._live_think = self._live_text = ""
+                    self._live_ended = ended
             for q in self._clients:
                 _put_evicting(q, _ev(name, payload, seq))
 

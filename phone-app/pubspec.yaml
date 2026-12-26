@@ -2,7 +2,7 @@ name: godgpt_phone
 description: "GodGPT phone companion: serves an on-device LLM to the paired GodGPT PC over the LAN."
 publish_to: 'none'
 
-version: 1.0.70+70
+version: 1.0.73+73
 
 environment:
   sdk: ^3.12.2

@@ -598,33 +598,35 @@ USER_AGENT = "GodGPT/1.0 (+https://github.com/sergioparadiso/GodGPT-2.0)"
 # every call (restored after a restart, never capped) - MBs per request.
 # claude_cli caps its own path (_IMG_MAX).
 WIRE_IMG_MAX = 4
+# Old images leave in pairs: each time one leaves, an older message changes and
+# the server has to read everything after it again.
+_IMG_DROP_STEP = 2
 
 
 def _cap_images(msgs, keep: int = WIRE_IMG_MAX) -> list:
-    """msgs with all but the newest `keep` real image parts turned into a
-    short text note; the caller's list and dicts are never mutated."""
+    """msgs with at most the newest `keep` real image parts, older ones turned
+    into a short text note (_IMG_DROP_STEP at a time); the caller's list and
+    dicts are never mutated."""
     from .agent import is_image_stub
-    seen = 0
-    out = list(msgs)
-    for i in range(len(out) - 1, -1, -1):
-        m = out[i]
+    out, found = list(msgs), []
+    for i, m in enumerate(out):
         c = m.get("content")
         if not isinstance(c, list) or m.get("role") == "tool" or \
                 (m.get("role") == "assistant" and m.get("tool_calls")):
             continue   # those go out as text only
-        parts = None
-        for j in range(len(c) - 1, -1, -1):
-            p = c[j]
-            if not (isinstance(p, dict) and p.get("type") == "image") or is_image_stub(p):
-                continue
-            seen += 1
-            if seen > keep:
-                if parts is None:
-                    parts = list(c)
-                name = p.get("name") or "image"
-                parts[j] = {"type": "text", "text": f"[{name} attached earlier - not resent]"}
-        if parts is not None:
-            out[i] = dict(m, content=parts)
+        found += [(i, j) for j, p in enumerate(c) if isinstance(p, dict)
+                  and p.get("type") == "image" and not is_image_stub(p)]
+    over = len(found) - keep
+    if over <= 0:
+        return out
+    drop = -(-over // _IMG_DROP_STEP) * _IMG_DROP_STEP
+    if drop > len(found) or found[drop - 1][0] == found[-1][0]:
+        drop = over    # never give up an image of the newest message for the rounding
+    for i, j in found[:drop]:
+        parts = list(out[i]["content"])
+        name = parts[j].get("name") or "image"
+        parts[j] = {"type": "text", "text": f"[{name} attached earlier - not resent]"}
+        out[i] = dict(out[i], content=parts)
     return out
 
 

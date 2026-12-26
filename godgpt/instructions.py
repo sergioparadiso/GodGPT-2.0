@@ -117,6 +117,13 @@ def _label(p: Path, root: Path) -> str:
     return str(p).replace("\\", "/")
 
 
+def _sig(p) -> tuple:
+    """Cache stamp of a file. The size is in it because two writes within one
+    clock tick (~16 ms on Windows) leave the same mtime."""
+    st = Path(p).stat()
+    return st.st_mtime_ns, st.st_size
+
+
 def _expand_imports(text: str, path: Path, seen: set, hops: int, imports: list | None = None) -> str:
     base = path.parent
     try:
@@ -147,7 +154,7 @@ def _expand_imports(text: str, path: Path, seen: set, hops: int, imports: list |
         # so creating it later invalidates too)
         if imports is not None:
             try:
-                imports.append((str(rp), rp.stat().st_mtime_ns))
+                imports.append((str(rp), _sig(rp)))
             except OSError:
                 imports.append((str(rp), None))
         if not rp.is_file():
@@ -222,7 +229,7 @@ def load_instructions(root, max_chars: int = _MAX_CHARS) -> str:
     key = str(root)
     files = _scan(root)
     try:
-        stamp = tuple((str(p), p.stat().st_mtime_ns) for p in files)
+        stamp = tuple((str(p), _sig(p)) for p in files)
     except Exception:
         stamp = tuple(str(p) for p in files)
     with _LOCK:
@@ -238,13 +245,13 @@ def load_instructions(root, max_chars: int = _MAX_CHARS) -> str:
 
 def _imports_fresh(imports: tuple) -> bool:
     """A cache hit is only valid while every @imported file still has the
-    mtime it had at render time (None = it did not exist then)."""
-    for path, ns in imports:
+    stamp it had at render time (None = it did not exist then)."""
+    for path, sig in imports:
         try:
-            if Path(path).stat().st_mtime_ns != ns:
+            if _sig(path) != sig:
                 return False
         except OSError:
-            if ns is not None:
+            if sig is not None:
                 return False
     return True
 

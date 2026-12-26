@@ -104,7 +104,7 @@
   function agSchedule() {
     if (agRaf) { return; }
     var raf = window.requestAnimationFrame || function (f) { return setTimeout(f, 16); };
-    agRaf = raf(function () { agRaf = 0; renderAgents(); renderWorkers(); });
+    agRaf = raf(function () { agRaf = 0; renderAgents(); renderWorkers(); agPaintDrawHead(); });
   }
 
   function upsertAgent(rec) {
@@ -170,7 +170,8 @@
         if (typeof paintAgentBadges === 'function') { paintAgentBadges(); }
         agSchedule();
         boardAgentsChanged();
-      }).catch(function () { /* offline: keep what we have */ });
+      }, function () { /* offline: keep what we have */ })
+      .catch(function (e) { renderFail('agents', e); });
   }
 
   // Rows PERSIST, keyed chat/id, and are patched in place: focus, typed say
@@ -215,7 +216,6 @@
       var r = state.agents[o.key];
       if (!r) { return; }
       openTranscript(String(r.id), r.chat);
-      try { agDraw.scrollIntoView({ block: 'nearest' }); } catch (e) { /* no-op */ }
     });
     return o;
   }
@@ -544,27 +544,69 @@
     state.openAgentChat = null;
     if (agPoll) { clearInterval(agPoll); agPoll = 0; }
     clear(agDraw);
+    agDrawHead = null;
     agSchedule();   // drop the row's open marker
+  }
+  // the drawer head: whose transcript, and how that agent is doing right now
+  var agDrawHead = null;   // {key, head, role, st, word, time} of the open drawer
+  function agPaintDrawHead() {
+    var h = agDrawHead;
+    if (!h) { return; }
+    var r = state.agents[h.key] || {};
+    // the job title ('researcher'); the hub's role is just 'worker'. A worker
+    // the hub no longer knows: its card in the chat still does
+    var card = null;
+    Array.prototype.forEach.call(log.querySelectorAll('.aggroup'), function (w) {
+      if (w.__g && w.getAttribute('data-agent') === h.key) { card = w.__g; }
+    });
+    var role = String(r.job || (card && card.ag.role) || r.role || '');
+    agSetText(h.role, role && role !== h.id ? role : '');
+    // nothing to cancel once it is over
+    if (h.kill) { h.kill.style.display = (r.status ? !agIsLive(r) : !!(card && card.done)) ? 'none' : ''; }
+    var st = r.status ? agStateOf(String(r.status)) : '';
+    if (h.st !== st) {
+      if (h.st) { h.head.classList.remove('st-' + h.st); }
+      if (st) { h.head.classList.add('st-' + st); }
+      h.st = st;
+    }
+    agSetText(h.word, st ? agStateWord(String(r.status)) : '');
+    var x = agElapsed(r);
+    if (x && x.live) { h.time.setAttribute('data-elt0', String(x.t0)); agTickStart(); }
+    else { h.time.removeAttribute('data-elt0'); }
+    agSetText(h.time, x ? fmtDur(x.live ? Date.now() - x.t0 : x.ms) : '');
   }
   // id = agent id; chat = the chat that agent lives in (ids collide across
   // chats). Without chat: the drawer's own chat when re-opening the same id
   // (core.js showTab re-arms the poll that way), else the current chat.
-  function openTranscript(id, chat) {
+  // rearm: that showTab call, not a click: do not scroll the page to the drawer.
+  function openTranscript(id, chat, rearm) {
     var ochat = chat ? String(chat) :
       (state.openAgent === id && state.openAgentChat ? state.openAgentChat : String(state.chat || ''));
     state.openAgent = id;
     state.openAgentChat = ochat;
     clear(agDraw);
     var head = el('div', 'agdh');
+    var back = el('button', 'hbtn agback', '← back to chat');
+    back.type = 'button';
+    back.title = 'back to the chat, where you were reading';
+    back.addEventListener('click', function () { showTab('chat'); });   // showTab restores the scroll position
+    head.appendChild(back);
     head.appendChild(el('span', undefined, 'transcript \u00B7 ' + (id === 'main' ? 'main' : '#' + id) +
       (ochat !== String(state.chat || '') ? ' \u00B7 chat ' + ochat : '')));
+    agDrawHead = { key: agKey(ochat, id), id: String(id), head: head, st: '',
+                   role: el('span', 'agdrole', ''), word: el('span', 'agdstate', ''), time: el('span', 'agdtime', '') };
+    agDrawHead.time.title = 'elapsed time';
+    head.appendChild(agDrawHead.role);
+    head.appendChild(agDrawHead.word);
+    head.appendChild(agDrawHead.time);
+    agPaintDrawHead();
     var x = el('button', 'hbtn', 'close');
     x.setAttribute('aria-label', 'close transcript');
     x.addEventListener('click', closeTranscript);
     head.appendChild(el('span', 'spacer'));
     if (id !== 'main') {
       // cancel THIS worker from its transcript (the row button does the same);
-      // the server refuses a finished one with a clear message
+      // hidden once it has finished (agPaintDrawHead)
       var kill = el('button', 'hbtn agkill', 'cancel');
       kill.setAttribute('aria-label', 'cancel agent ' + id);
       kill.title = 'interrupt this worker only (the orchestrator and siblings keep running)';
@@ -581,12 +623,21 @@
         });
       });
       head.appendChild(kill);
+      agDrawHead.kill = kill;
+      agPaintDrawHead();
     }
     head.appendChild(x);
     agDraw.appendChild(head);
     var body = el('div', 'agdb');
     agDraw.appendChild(body);
     agSchedule();   // mark the open row
+    // the drawer sits below the whole list: bring it into view when it opens
+    // and once more when its first rows give it its height
+    var toShow = !rearm;
+    function show() {
+      if (state.tab === 'agents' && agDraw.scrollIntoView) { agDraw.scrollIntoView({ block: 'nearest' }); }
+    }
+    if (toShow) { show(); }
     function fill(tr) {
       // Sample stickiness BEFORE the re-render: clear() resets scrollTop to 0,
       // so testing afterwards would never follow. Opening the drawer lands at
@@ -599,6 +650,7 @@
       if (body._sig === sig) { return; }
       body._sig = sig;
       var stick = body.scrollHeight - body.scrollTop - body.clientHeight < 80;
+      var oldTop = body.scrollTop;
       // keep expanded tool results expanded across a real re-render
       var opened = {};
       Array.prototype.forEach.call(body.querySelectorAll('details[open]'), function (dd) {
@@ -632,7 +684,9 @@
           body.appendChild(d);
         }
       });
-      follow(body, stick);
+      // reading higher up: the rebuild must not throw the reader to the top
+      if (stick) { follow(body, true); } else { body.scrollTop = oldTop; }
+      if (toShow) { toShow = false; show(); }
     }
     function load() {
       if (state.tab !== 'agents') {   // tab hidden: stop the timer, the next
@@ -648,8 +702,8 @@
         .then(function (r) { return r.json(); })
         .then(function (d) {
           if (state.openAgent === id && state.openAgentChat === sess) { fill(d.transcript || []); }
-        })
-        .catch(function () { /* offline: keep the last snapshot */ });
+        }, function () { /* offline: keep the last snapshot */ })
+        .catch(function (e) { renderFail('transcript', e); });
     }
     load();
     if (agPoll) { clearInterval(agPoll); }

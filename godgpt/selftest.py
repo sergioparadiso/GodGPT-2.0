@@ -1484,6 +1484,35 @@ def search_tool_caps():
 
 
 @check
+def search_glob_braces():
+    """'*.{ts,html}' expands in glob_files and search_text (pathlib has no brace
+    support: it used to match nothing, silently), without opening a jail hole."""
+    from .tools.search import _expand, _glob, _search
+    assert _expand("*.{ts,html}") == ["*.ts", "*.html"]
+    assert _expand("{a,b{c,d}}/*.{x,y}") == [
+        "a/*.x", "a/*.y", "bc/*.x", "bc/*.y", "bd/*.x", "bd/*.y"]
+    for lit in ("{x}.ts", "{a,b", "a,b}", "*.py"):
+        assert _expand(lit) == [lit], lit
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        ctx = new_ctx(td, make_cfg())
+        (root / "sub").mkdir()
+        for name in ("a.ts", "sub/b.html", "c.py"):
+            (root / name).write_text("needle\n", encoding="utf-8")
+        out = _glob({"pattern": "**/*.{ts,html}"}, ctx)
+        assert out == "a.ts\nsub/b.html", out
+        out = _search({"pattern": "needle", "glob": "*.{ts,html}"}, ctx)
+        assert sorted(out.splitlines()) == ["a.ts:1: needle", "sub/b.html:1: needle"], out
+        # overlapping alternatives report a file once
+        out = _search({"pattern": "needle", "glob": "{*.ts,a.*}"}, ctx)
+        assert out == "a.ts:1: needle", out
+        for tool, key in ((_glob, "pattern"), (_search, "glob")):
+            for evil in ("{..,sub}/*", "{/etc,sub}/*", "{a,b}" * 7):
+                out = tool({"pattern": "needle", key: evil}, ctx)
+                assert out.startswith("ERROR"), (evil, out)
+
+
+@check
 def rag_archive_rotation_and_vacuum():
     """archive_transcript keeps only the newest _ARCHIVE_KEEP files, and
     rebuild() drops the dead ones' rows and runs the vacuum path cleanly."""
@@ -8129,6 +8158,131 @@ def claude_cli_shares_system_file():
 
 
 @check
+def system_prompt_stays_stable():
+    """Memory and plan-mode changes are appended as notes instead of rewriting the
+    system prompt, a loaded tool changes it once, and old images leave in pairs."""
+    from .agent import MEM_NOTE, PLAN_OFF, PLAN_ON
+    from .memory import get_memory
+
+    class Rec(FakeProvider):
+        def chat(self, msgs, tools=(), **kw):
+            self.sent = [dict(m) for m in msgs]
+            return super().chat(msgs, tools, **kw)
+
+    with tempfile.TemporaryDirectory() as td:
+        ctx, prov = new_ctx(td), Rec("ok")
+        ctx.provider_override["default"] = prov
+        mem = get_memory(ctx)
+        first = mem.add("alpha rule about tests", "lesson")
+        mem.add("beta rule about builds", "lesson")
+        a = Agent(ctx)
+
+        def turn(text):
+            n = len(a.msgs)
+            a.run(text)
+            return prov.sent[0]["content"], [
+                m["content"] for m in a.msgs[n:] if m["role"] == "user" and isinstance(m["content"], str)]
+
+        base, notes = turn("one")
+        assert "alpha rule" in base and "beta rule" in base and not notes, notes
+        for _ in range(3):
+            mem.search("beta builds")               # reorders inject_block
+        assert turn("two") == (base, [])
+        mem.add("gamma rule from another chat", "lesson")
+        mem.remove(first["id"])
+        system, notes = turn("three")
+        assert system == base and len(notes) == 1 and notes[0].startswith(MEM_NOTE), notes
+        assert "gamma rule" in notes[0] and "removed: - [lesson] alpha rule" in notes[0], notes
+        assert turn("four") == (base, []), "the note must not repeat"
+        # what this chat saved itself is in its history already
+        a._push({"role": "assistant", "content": "", "tool_calls": [
+            {"id": "r1", "name": "remember", "args": {"text": "delta rule of my own"}}]})
+        a._push({"role": "tool", "tool_call_id": "r1", "name": "remember", "content": "ok"})
+        mem.add("delta rule of my own", "lesson")
+        assert turn("five") == (base, [])
+
+        ctx.plan_mode = True
+        assert turn("six") == (base, [PLAN_ON])
+        assert turn("seven") == (base, []), "still on: said once"
+        ctx.plan_mode = False
+        assert turn("eight") == (base, [PLAN_OFF])
+
+        # a rewritten history is sent anew anyway: memory is read afresh
+        a.hydrate([{"role": "user", "content": "old"}, {"role": "assistant", "content": "ok"}])
+        system, notes = turn("nine")
+        assert "gamma rule" in system and "alpha rule" not in system and not notes, notes
+
+        if a._lazy:
+            a._promote([next(iter(a._lazy.values()))])
+            now = a.system
+            turn("ten")
+            assert a.system == now, "the next turn changed the prompt a second time"
+
+    def sent(groups):
+        msgs = [{"role": "user", "content": [
+            {"type": "image", "name": f"{g}-{i}.png", "data_url": "data:image/png;base64,iVBORw0KGgo="}
+            for i in range(n)]} for g, n in enumerate(groups)]
+        return json.dumps(llm.wire_native(msgs, "openai")).count('"type": "image_url"')
+    assert [sent([1] * n) for n in range(3, 9)] == [3, 4, 3, 4, 3, 4]
+    assert sent([5]) == 4 and sent([1, 4]) == 4 and sent([4, 1]) == 3, "newest message keeps its images"
+
+
+@check
+def claude_cli_usage_log():
+    """Every call leaves one line with its cache numbers, a fresh session says
+    why it was opened, and no message text gets into the file."""
+    from . import claude_cli as cc
+    cmd = "claude-selftest-log"
+    cc._HELP[cmd] = ""
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = make_cfg()
+            cfg.claude_command = cmd
+            p = ClaudeCliProvider(Endpoint(provider="claude-cli", model="opus"), cfg)
+            p.usage_log, p.usage_who = Path(td) / "u" / "log.jsonl", {"chat": "main", "role": "default"}
+            fail = []
+
+            def run(prompt, on_delta, interrupt, on_reasoning=None):
+                if fail:
+                    raise llm.ProviderError(fail.pop())
+                return "SECRET-REPLY", {"cache_read_input_tokens": 40, "output_tokens": 2,
+                                        "cache_creation_input_tokens": 9, "input_tokens": 1}, 50, 2
+            p._run_proc = run
+            msgs = [{"role": "system", "content": "S"}, {"role": "user", "content": "SECRET-ASK"}]
+
+            def more():
+                msgs.extend([{"role": "assistant", "content": "SECRET-REPLY"},
+                             {"role": "user", "content": "go on"}])
+            p.chat(msgs)
+            more()
+            p.chat(msgs)                                   # resumed
+            more()
+            msgs[1] = {"role": "user", "content": "edited"}
+            p.chat(msgs)
+            p.reset_session()
+            p.chat(msgs)
+            more()
+            fail.append("safeguards flagged this session")
+            try:
+                p.chat(msgs)
+                raise AssertionError("the failed call returned")
+            except llm.ProviderError:
+                pass
+            p.chat(msgs)
+            text = p.usage_log.read_text(encoding="utf-8")
+            rows = [json.loads(x) for x in text.splitlines()]
+            assert [r.get("fresh") for r in rows] == [
+                "new conversation", None, "a message already sent has changed",
+                "history rewritten or cleared", "error: safeguards flagged this session"], rows
+            r = rows[1]
+            assert (r["read"], r["write"], r["uncached"], r["out"]) == (40, 9, 1, 2), r
+            assert r["chat"] == "main" and r["model"] == "opus" and "idle_min" in r, r
+            assert "SECRET" not in text, text
+    finally:
+        cc._HELP.pop(cmd, None)
+
+
+@check
 def usage_limit_is_not_retried():
     """A spent usage limit ends the worker after ONE call: no in-step retries and
     no fresh worker. Any other provider error keeps its retries."""
@@ -9442,6 +9596,281 @@ def reasoning_stream_pipeline():
     name, payload = q.get_nowait()
     assert name == "reasoning" and payload["text"] == "secret monologue", (name, payload)
     ui.unsubscribe(q)
+
+
+@check
+def text_mode_step_text_is_live():
+    """Text-tool mode streams nothing, so a step's thinking and prose go out
+    before its tool_start, without the tool block; native text is never sent
+    twice; history hides the block while the saved content keeps it; a reload
+    while the tool runs shows the step's text."""
+    from .agent import history_view, load_msgs, persist_msgs
+    fence = "`" * 3
+    block = fence + 'tool\n{"name": "list_dir", "arguments": {"path": "."}}\n' + fence
+    broken = fence + "tool\n{{{ nope\n" + fence
+    raw = f"Before.\n{block}\nAfter."
+    think = "a" * 4000 + "b" * 500
+
+    class Steps(FakeProvider):
+        def __init__(self, replies, native):
+            super().__init__()
+            self.replies, self.native, self.sent = list(replies), native, []
+
+        def chat(self, msgs, tools=(), *, on_delta=None, on_reasoning=None, **kw):
+            self.sent.append(copy.deepcopy(llm.wire_prompt(msgs)))
+            r = self.replies.pop(0)
+            if on_reasoning and r.reasoning:
+                on_reasoning(r.reasoning)
+            if on_delta and r.text:
+                on_delta(r.text)
+            return r
+
+    class UI(serve.ServeUI):
+        mid = None
+
+        def tool_start(self, call):
+            super().tool_start(call)
+            self.mid = serve.history_payload(self, self.ctx)     # a reload right now
+
+    def run(replies, native=False):
+        with tempfile.TemporaryDirectory() as td:
+            ui = UI()
+            ctx = ui.ctx = new_ctx(td, ui=ui, safety="yolo")
+            prov = ctx.provider_override["default"] = Steps(replies, native)
+            a = Agent(ctx)
+            ui.agent_ref = lambda: a
+            ui.busy = True
+            q = ui.subscribe()
+            assert a.run("go") == "DONE"
+            evs = []
+            while not q.empty():
+                evs.append(q.get_nowait())
+            return ([(n, d) for n, d in evs if n in ("reasoning", "delta", "tool_start", "done")],
+                    history_view(ctx)[0], load_msgs(ctx), ui.mid, prov.sent)
+
+    evs, rows, saved, mid, sent = run([Reply(text=raw, reasoning=think), Reply(text="DONE")])
+    assert [n for n, _ in evs] == ["reasoning", "reasoning", "delta", "tool_start", "done"], evs
+    assert evs[0][1]["text"] + evs[1][1]["text"] == think, "thinking cut"
+    shown = evs[2][1]["text"]
+    assert "Before." in shown and "After." in shown and fence not in shown, shown
+    assert evs[4][1]["text"] == "DONE" and evs[4][1]["streamed"] is False, evs[4]
+    texts = [r["text"] for r in rows if r["role"] == "assistant"]
+    assert texts == [shown, "DONE"], texts
+    # what the model gets back is untouched: the raw block, no thinking
+    assert [m["content"] for m in saved if m["role"] == "assistant"] == [raw, "DONE"], saved
+    assert [m["content"] for m in sent[1] if m["role"] == "assistant"] == [raw], sent[1]
+    assert think[:50] not in json.dumps(sent[1])
+    # reload while the tool runs: the text is the last row, once, nothing 'stopped'
+    assert [r.get("text") for r in mid["rows"] if r["role"] == "assistant"] == [shown], mid
+    assert mid["rows"][-1]["reasoning"] == think and mid["live"]["text"] == "", mid
+    assert "(stopped here)" not in json.dumps(mid["rows"]), mid
+    # that row alone is marked, and only while it is not a saved one
+    assert [r.get("inflight") for r in mid["rows"]][-1:] == [True], mid
+    assert not any("inflight" in r for r in mid["rows"][:-1] + rows), (mid, rows)
+
+    # native: streamed by the provider, not sent again
+    call = llm.ToolCall(id="c1", name="list_dir", args={"path": "."})
+    evs, rows, _, mid, _ = run([Reply(text="Looking.", reasoning="hm", tool_calls=[call]),
+                                Reply(text="DONE")], native=True)
+    assert [(n, d.get("text")) for n, d in evs] == [
+        ("reasoning", "hm"), ("delta", "Looking."), ("tool_start", None),
+        ("delta", "DONE"), ("done", "DONE")], evs
+    assert [r["text"] for r in mid["rows"] if r["role"] == "assistant"] == ["Looking."], mid
+
+    # a block that does not parse: its prose is shown too
+    from .serve_cmds import _row_marks
+    bad = f"Trying.\n{broken}"
+    evs, rows, saved, _, sent = run([Reply(text=bad), Reply(text="DONE")])
+    assert [n for n, _ in evs] == ["delta", "done"], evs
+    assert evs[0][1]["text"].strip() == "Trying.", evs
+    # and after a reload; the saved message and the model keep the raw block
+    assert [r["text"] for r in rows if r["role"] == "assistant"] == ["Trying.", "DONE"], rows
+    assert [m["content"] for m in saved if m["role"] == "assistant"] == [bad, "DONE"], saved
+    assert [m["content"] for m in sent[1] if m["role"] == "assistant"] == [bad], sent[1]
+    assert _row_marks(saved)[1] == len(rows), (_row_marks(saved), rows)
+    # nothing but a block: no row for it, and the worker cards' row count agrees
+    for only in (broken, block):
+        _, rows, saved, _, _ = run([Reply(text=only), Reply(text="DONE")])
+        assert [r["text"] for r in rows if r["role"] == "assistant"] == ["DONE"], rows
+        assert _row_marks(saved)[1] == len(rows), (_row_marks(saved), rows)
+
+    # an example in a message that called nothing stays; so does one in a native step
+    with tempfile.TemporaryDirectory() as td:
+        ctx = new_ctx(td)
+        persist_msgs(ctx, [
+            {"role": "assistant", "content": raw},
+            {"role": "assistant", "content": raw,
+             "tool_calls": [{"id": "call_1", "name": "list_dir", "args": {}}]}])
+        assert [r["text"] for r in history_view(ctx)[0] if r["role"] == "assistant"] == [raw, raw]
+
+
+@check
+def silent_retry_shows_its_prose():
+    """A native reply cut off mid-stream and asked for again silently: if the
+    new one calls a tool, the prose the user has not seen is sent before the
+    tool_start, and what was already shown is not repeated."""
+    def run(first, second):
+        class Drop:
+            native, calls = True, 0
+
+            def chat(self, msgs, tools=(), on_delta=None, on_reasoning=None, **kw):
+                self.calls += 1
+                if self.calls == 1:
+                    on_delta(first)
+                    e = llm.ProviderError("dropped mid-stream")
+                    e.partial, e.transient = first, True
+                    raise e
+                if self.calls == 2:
+                    assert on_delta is None
+                    return Reply(text=second, tool_calls=[
+                        llm.ToolCall(id="c1", name="list_dir", args={"path": "."})])
+                return Reply(text="DONE")
+
+        with tempfile.TemporaryDirectory() as td:
+            ui = serve.ServeUI()
+            ctx = ui.ctx = new_ctx(td, ui=ui, safety="yolo")
+            ctx.provider_override["default"] = Drop()
+            a, q, out = Agent(ctx), ui.subscribe(), []
+            assert a.run("go") == "DONE"
+            assert [m["content"] for m in a.msgs if m["role"] == "assistant"] == [second, "DONE"]
+            while not q.empty():
+                n, d = q.get_nowait()
+                if n == "tool_start":
+                    return out
+                if n == "delta":
+                    out.append(d["text"])
+
+    assert run("Let me ", "Let me look.") == ["Let me ", "look."]
+    assert run("Let me ", "Checking now.") == ["Let me ", "\n\nChecking now."]
+    assert run("Let me look.", "Let me look.") == ["Let me look."]
+    assert run("Let me look. Then", "Let me look.") == ["Let me look. Then"]
+    assert run("Let me ", "") == ["Let me "]
+
+
+@check
+def reload_finds_step_text_exactly_once():
+    """GET /api/history after any event of a run, and while the next model call
+    runs, has every text shown so far once: in the rows or in `live`."""
+    from . import agent as agent_mod
+    fence = "`" * 3
+    block = fence + 'tool\n{"name": "list_dir", "arguments": {"path": "."}}\n' + fence
+    broken = fence + "tool\n{{{ nope\n" + fence
+
+    class UI(serve.ServeUI):
+        def __init__(self):
+            self.seen, self.log = [], []
+            super().__init__()
+
+        def probe(self, where):
+            if not self.seen:
+                return
+            b = serve.history_payload(self, self.ctx)
+            texts = [r.get("text") or "" for r in b["rows"] if r["role"] == "assistant"]
+            texts.append(b["live"]["text"])
+            for t in self.seen:
+                assert sum(x.count(t) for x in texts) == 1, (where, t, b)
+            self.log.append((where, [r["text"] for r in b["rows"] if r.get("inflight")]))
+
+        def _broadcast(self, name, payload):
+            super()._broadcast(name, payload)
+            t = str(payload.get("text") or "").strip() if name in ("delta", "done") else ""
+            if t and t not in self.seen:
+                self.seen.append(t)
+            self.probe(name)
+
+        def step_over(self):
+            super().step_over()
+            self.probe("step_over")
+
+    class Steps(FakeProvider):
+        def __init__(self, ui, replies, native):
+            super().__init__()
+            self.ui, self.replies, self.native = ui, list(replies), native
+
+        def chat(self, msgs, tools=(), *, on_delta=None, **kw):
+            self.ui.probe("chat")
+            r = self.replies.pop(0)
+            r.timing = {"gen_n": 1, "gen_ms": 1}
+            if on_delta and r.text:
+                on_delta(r.text)
+            return r
+
+    def run(replies, native):
+        with tempfile.TemporaryDirectory() as td:
+            ui = UI()
+            ctx = ui.ctx = new_ctx(td, ui=ui, safety="yolo")
+            ctx.provider_override["default"] = Steps(ui, replies, native)
+            a = Agent(ctx)
+            ui.agent_ref = lambda: a
+            ui.busy = ui._in_run = True
+            assert a.run("go") == "DONE"
+            return ui.log
+
+    call = llm.ToolCall(id="c1", name="list_dir", args={"path": "."})
+    native = run([Reply(text="Looking.", tool_calls=[call]), Reply(text="DONE")], True)
+    text = run([Reply(text=f"Trying.\n{broken}"), Reply(text=f"Again.\n{block}"),
+                Reply(text="DONE")], False)
+    for log, step in ((native, "Looking."), (text, "Again.")):
+        assert {"speed", "tool_start", "tool_end", "chat", "done"} <= {w for w, _ in log}, log
+        assert ("tool_start", [step]) in log and ("tool_end", [step]) in log, log
+        # marked only while tools run, never on a streaming, saved or final step
+        assert all(not f for w, f in log if w in ("delta", "speed", "chat", "done", "step_over")), log
+    assert ("step_over", []) in text, text
+
+    # the step ends and is saved while the file is being read: still once
+    with tempfile.TemporaryDirectory() as td:
+        ui = serve.ServeUI()
+        ctx = ui.ctx = new_ctx(td, ui=ui)
+        a = Agent(ctx)
+        a.msgs = [{"role": "user", "content": "hi", "ts": 1.0}]
+        ui.agent_ref, ui.busy = (lambda: a), True
+        ui.delta("Step.")
+        real, todo = agent_mod.history_view, [1]
+
+        def late(*args, **kw):
+            if todo:
+                todo.pop()
+                a.msgs.append({"role": "assistant", "content": "Step.", "ts": 2.0, "tool_calls": [
+                    {"id": "c1", "name": "list_dir", "args": {}}]})
+                ui.tool_start(call)
+                agent_mod.persist_msgs(ctx, a.msgs)
+            return real(*args, **kw)
+
+        agent_mod.history_view = late
+        try:
+            b = serve.history_payload(ui, ctx)
+        finally:
+            agent_mod.history_view = real
+        assert [r["text"] for r in b["rows"] if r["role"] == "assistant"] == ["Step."], b
+        assert b["live"]["text"] == "" and b["seq"] == ui.event_id(), b
+
+
+@check
+def claude_cli_thinking_is_display_only():
+    """Thinking blocks of the CLI stream land in Reply.reasoning and change
+    nothing the CLI is sent or the session bookkeeping it resumes from."""
+    def talk(thinks):
+        p, sent = ClaudeCliProvider(Endpoint(provider="claude-cli"), Config()), []
+        p.cfg.claude_command = "no-such-claude-cli"
+
+        def fake(payload, on_delta, interrupt, on_reasoning=None):
+            sent.append(payload)
+            for t in thinks:
+                on_reasoning(t)
+            return "one", {}, 1, 1
+
+        p._run_proc = fake
+        msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}]
+        rep = p.chat(msgs)
+        msgs += [dict({"role": "assistant", "content": rep.text},
+                      **({"reasoning": rep.reasoning} if rep.reasoning else {})),
+                 {"role": "user", "content": "next"}]
+        p.chat(msgs)
+        return rep.reasoning, sent, (p._sent, p._fp, p._last)
+
+    plain, deep = talk([]), talk(["hm", "so"])
+    assert (plain[0], deep[0]) == ("", "hm\n\nso"), (plain[0], deep[0])
+    assert plain[1:] == deep[1:], (plain[1:], deep[1:])
 
 
 @check

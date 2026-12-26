@@ -3,11 +3,12 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../theme.dart';
 import 'attachments.dart';
 import 'chat_controller.dart';
 
-/// Composer: multiline input with send/steer/stop, swarm toggle, image
-/// attachments. Dictate with the keyboard's own mic.
+/// Composer: multiline input with send/steer, swarm toggle, image attachments.
+/// Stop lives in the BusyBar above it. Dictate with the keyboard's own mic.
 class Composer extends StatefulWidget {
   const Composer({
     super.key,
@@ -155,11 +156,12 @@ class _ComposerState extends State<Composer> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final gg = GgColors.of(context);
     final busy = _ctl.busy;
     final swarm = _ctl.swarm;
     final has = _text.text.trim().isNotEmpty || _media.isNotEmpty || _reading;
     return Material(
-      color: cs.surfaceContainerLow,
+      color: gg.surf0,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -243,32 +245,27 @@ class _ComposerState extends State<Composer> {
                                 ? 'Steer the running agent'
                                 : 'Message the agent on your PC'),
                         isDense: true,
+                        filled: true,
+                        fillColor: gg.surf1,
                         border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(20)),
+                            borderRadius: BorderRadius.circular(Gg.rMd)),
                         contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 14, vertical: 10),
+                            horizontal: Gg.s3, vertical: Gg.s3),
                       ),
                     ),
                   ),
                 ),
-                if (busy && !has)
-                  IconButton.filled(
-                    tooltip: 'Stop',
-                    onPressed:
-                        widget.enabled ? () => unawaited(_ctl.stop()) : null,
-                    icon: const Icon(Icons.stop),
-                  )
-                else
-                  IconButton.filled(
-                    tooltip: busy ? 'Steer' : 'Send',
-                    onPressed: widget.enabled && !_sending && has
-                        ? () {
-                            unawaited(_submit());
-                            setState(() {});
-                          }
-                        : null,
-                    icon: Icon(busy ? Icons.alt_route : Icons.send),
-                  ),
+                const SizedBox(width: Gg.s1),
+                IconButton.filled(
+                  tooltip: busy ? 'Steer' : 'Send',
+                  onPressed: widget.enabled && !_sending && has
+                      ? () {
+                          unawaited(_submit());
+                          setState(() {});
+                        }
+                      : null,
+                  icon: Icon(busy ? Icons.alt_route : Icons.send),
+                ),
               ],
             ),
           ),

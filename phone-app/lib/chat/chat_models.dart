@@ -248,8 +248,15 @@ class WorkerState {
     this.t0 = 0,
     this.batchTag = '',
     this.spawnKey = 0,
-  }) : tools = tools ?? [];
+    this.homeKey = 0,
+    this.endedAt = 0,
+    String key = '',
+  })  : tools = tools ?? [],
+        key = key.isEmpty ? '$id' : key;
 
+  /// Names this worker across history reloads, which rebuild this object: the
+  /// server's uid, or the hub id until the uid is known.
+  String key;
   final int id;
   String role;
   String label;
@@ -266,7 +273,14 @@ class WorkerState {
 
   /// Start time in epoch milliseconds (0 when unknown).
   int t0;
+
+  /// End time in epoch milliseconds (0 while live or when unknown).
+  int endedAt;
   String batchTag;
+
+  /// [ChatItem.key] of the row this worker's card belongs under, when the
+  /// saved worker log tells it: 0 = unknown, -1 = above the first row.
+  final int homeKey;
 
   /// [ChatItem.key] of the transcript's last row when this worker first
   /// appeared (0 = none). A worker with no `task` row to sit under (e.g. the

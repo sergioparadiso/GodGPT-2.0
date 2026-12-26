@@ -213,11 +213,23 @@
   statusEl.setAttribute('role', 'status');   // connection changes are announced
   var gearsBtn = el('button', 'hbtn icon gearsbtn', '⚙');
   gearsBtn.title = 'Gears: show the machine — every tool call, diff, argument and internal line. Off = a calm transcript where each summary still expands.';
-  gearsBtn.addEventListener('click', function () { setGears(!state.gears); });
+  gearsBtn.addEventListener('click', function () {
+    keepView(function () { setGears(!state.gears); });   // the rows being read stay put
+  });
   var thinkBtn = el('button', 'hbtn icon thinkbtn', '💭');
   thinkBtn.title = 'Thinking: show the model\u2019s thinking stream (reasoning models) in a collapsible block above each answer';
   thinkBtn.addEventListener('click', function () { setThinking(!state.showThinking); });
-  var attachBtn = el('button', 'hbtn icon attachbtn', '📎');
+  var attachBtn = el('button', 'hbtn icon attachbtn');
+  // drawn in the text colour: the 📎 emoji is dark grey, unreadable on dark themes
+  (function () {
+    var ns = 'http://www.w3.org/2000/svg';
+    var svg = document.createElementNS(ns, 'svg'), p = document.createElementNS(ns, 'path');
+    [['viewBox', '0 0 16 16'], ['width', '16'], ['height', '16'], ['aria-hidden', 'true']].forEach(function (a) { svg.setAttribute(a[0], a[1]); });
+    [['d', 'M11.5 4.5v6a3.5 3.5 0 0 1-7 0V4a2.25 2.25 0 0 1 4.5 0v6.25a1 1 0 0 1-2 0V5'], ['fill', 'none'],
+     ['stroke', 'currentColor'], ['stroke-width', '1.2'], ['stroke-linecap', 'round']].forEach(function (a) { p.setAttribute(a[0], a[1]); });
+    svg.appendChild(p);
+    attachBtn.appendChild(svg);
+  }());
   attachBtn.title = 'Attach image(s)/video to your next message — or just paste one anywhere in the panel';
   var compactBtn = el('button', 'hbtn icon', '✂');
   compactBtn.textContent = '✂';
@@ -799,12 +811,23 @@
   workerPanel.appendChild(wsHead);
   workerPanel.appendChild(wsBody);
   var wsOpen = true;
-  wsHead.addEventListener('click', function () {
-    wsOpen = !wsOpen;
+  // renderWorkers (strip.js) folds the strip when a run ends and unfolds it when
+  // one starts, on that transition only. wsUserSet: the user toggled it during
+  // this run, so their choice stands. wsWasAlive starts true: an idle chat with
+  // finished workers loads folded.
+  var wsUserSet = false, wsWasAlive = true;
+  function setWsOpen(open) {
+    wsOpen = !!open;
     workerPanel.classList.toggle('collapsed', !wsOpen);
     wsChev.textContent = wsOpen ? '▾' : '▸';
+    wsHead.setAttribute('aria-expanded', wsOpen ? 'true' : 'false');
+  }
+  wsHead.setAttribute('aria-expanded', 'true');
+  wsHead.addEventListener('click', function () {
+    wsUserSet = true;
+    setWsOpen(!wsOpen);
   });
-  wsHead.title = 'parallel workers of this chat — click a row for its live transcript';
+  wsHead.title = 'parallel workers of this chat — click a row to jump to its card in the chat';
 
   // ---- background jobs strip: shell/task jobs the server runs detached.
   // A badge next to the status label counts them; clicking it toggles a
@@ -1265,6 +1288,8 @@
     // scroll handler leave it alone while chat is hidden). Not re-measured
     // here: a row whose scroll is still pending would read as 'scrolled up'.
     var fromChat = state.tab === 'chat';
+    // reading higher up: remember the rows on screen, to come back to them
+    if (fromChat && t !== 'chat') { chatPos = stick ? null : { top: log.scrollTop, marks: logMarks() }; }
     state.tab = t;
     chatPage.classList.toggle('on', t === 'chat');
     boardPage.classList.toggle('on', t === 'board');
@@ -1284,12 +1309,20 @@
       fetchAgents();
       // a transcript drawer left open while on another tab: reopen it so the
       // live-poll timer re-arms (load() self-stops it while the tab is hidden)
-      if (state.openAgent !== null) { openTranscript(state.openAgent); }
+      if (state.openAgent !== null) { openTranscript(state.openAgent, undefined, true); }
     }
     if (t === 'memory') { memFetch(); }
     if (t === 'rag') { ragFetch(); }
     if (t === 'settings') { settingsFetch(); }
-    if (t === 'chat' && !fromChat && stick) { scrollToBottom(true); }
+    if (t === 'chat' && !fromChat) {
+      if (stick) { scrollToBottom(true); }
+      else if (chatPos) {
+        log.scrollTop = chatPos.top;
+        holdMarks(chatPos.marks);   // rows above may have grown meanwhile
+        lastTop = log.scrollTop;
+      }
+      chatPos = null;
+    }
   }
 
   // ---------- console feed + token figures ----------
@@ -1441,27 +1474,172 @@
   // grows in place (a worker group, a long tool result) moves the bottom away
   // without any scroll: measured, that read as 'scrolled up' and the next
   // approval card landed out of view.
+  // held: the reader let go of the bottom on purpose (scrolled up, opened a
+  // card). The 80px tolerance does not apply then: following resumes only when
+  // they scroll down to the very end, press the jump pill or send a message.
+  var held = false;
+  var LOG_END = 8;   // px from the end that still count as 'at the end'
+  function logGap() { return log.scrollHeight - log.scrollTop - log.clientHeight; }
+  function releaseStick() {
+    held = true;
+    stick = false;
+    stickAt = Date.now();
+  }
+  // after a layout change the user asked for: at the very end = keep following
+  function settleStick() {
+    if (logGap() > LOG_END) { releaseStick(); return; }
+    held = false;
+    stick = true;
+    showJump(false);
+    resetUnseen();
+  }
   function refreshStick() {
     if (state.tab !== 'chat' || stick) { return stick; }   // hidden: as on leaving
+    if (held) { return false; }
     var now = Date.now();
     if (now - stickAt > 120) { stickAt = now; stick = nearBottom(); }
     return stick;
   }
   var lastTop = 0;
+  var barDrag = false;   // the log's own scrollbar is being dragged
   log.addEventListener('scroll', function () {
     if (state.tab !== 'chat') { return; }   // the reset of a hidden log, not the user
-    var up = log.scrollTop < lastTop - 2;
+    var up = log.scrollTop < lastTop - 2, down = log.scrollTop > lastTop;
     lastTop = log.scrollTop;
     stickAt = Date.now();
-    stick = up ? nearBottom() : (stick || nearBottom());
+    if (up && barDrag) { held = true; }
+    if (held) {
+      stick = down && logGap() <= LOG_END;
+      if (stick) { held = false; }
+    } else { stick = up ? nearBottom() : (stick || nearBottom()); }
     if (stick) {
       showJump(false);
       resetUnseen();   // back at the bottom (or re-affirmed it): they saw it all
     }
   }, { passive: true });
+  // The gestures that let go. A shrinking scrollTop alone is no proof: removed
+  // rows clamp it too.
+  // a box inside the log that takes this scroll itself (dir < 0 = up)
+  function innerScrolls(n, dir) {
+    for (; n && n !== log && n.nodeType === 1; n = n.parentNode) {
+      var max = n.scrollHeight - n.clientHeight;
+      if (max > 1 && (dir < 0 ? n.scrollTop > 0 : n.scrollTop < max - 1)) {
+        var o = getComputedStyle(n).overflowY;
+        if (o === 'auto' || o === 'scroll') { return true; }
+      }
+    }
+    return false;
+  }
+  function logScrolls() { return log.scrollHeight - log.clientHeight > 1; }
+  log.addEventListener('wheel', function (e) {
+    if (e.ctrlKey || !e.deltaY || !logScrolls() || innerScrolls(e.target, e.deltaY)) { return; }
+    if (e.deltaY < 0) { releaseStick(); }
+    // already at the end: no scroll event will come to resume following
+    else if (held && logGap() <= LOG_END) { settleStick(); }
+  }, { passive: true });
+  var touchY = 0;
+  log.addEventListener('touchstart', function (e) {
+    if (e.touches.length) { touchY = e.touches[0].clientY; }
+  }, { passive: true });
+  log.addEventListener('touchmove', function (e) {
+    if (!e.touches.length) { return; }
+    var dy = e.touches[0].clientY - touchY;
+    if (Math.abs(dy) < 4) { return; }
+    touchY = e.touches[0].clientY;
+    if (dy > 0 && logScrolls() && !innerScrolls(e.target, -1)) { releaseStick(); }
+  }, { passive: true });
+  log.addEventListener('mousedown', function (e) {
+    barDrag = e.target === log && e.offsetX >= log.clientWidth;
+  });
+  window.addEventListener('mouseup', function () { barDrag = false; });
+  window.addEventListener('mousemove', function (e) { if (barDrag && !e.buttons) { barDrag = false; } }, { passive: true });
+  var SCROLL_UP_KEYS = { PageUp: 1, Home: 1, ArrowUp: 1 };
+  document.addEventListener('keydown', function (e) {
+    if (!SCROLL_UP_KEYS[e.key] || e.defaultPrevented || e.altKey || state.tab !== 'chat' || !logScrolls()) { return; }
+    var ae = document.activeElement;
+    if (ae && ae !== document.body && !log.contains(ae)) { return; }
+    if (ae && /^(TEXTAREA|INPUT|SELECT)$/.test(ae.tagName)) { return; }
+    releaseStick();
+    // the key moved nothing here (another box took it): keep following
+    setTimeout(function () { if (held && logGap() <= LOG_END) { settleStick(); } }, 250);
+  });
+  // a native <details> opened at the bottom (result, diff, thinking): stay on it
+  log.addEventListener('click', function (e) {
+    if (!e.target.closest || !e.target.closest('summary')) { return; }
+    releaseStick();
+    setTimeout(settleStick, 0);   // it toggles after this event
+  }, true);
+
+  // ---- keeping the reader's place while something changes size ----
+  function moveLog(d) {
+    if (Math.abs(d) >= 1) { log.scrollTop += d; }
+    lastTop = log.scrollTop;   // ours, not a scroll of the user's
+  }
+  // run fn; node stays at the same height on screen. Measured, so it holds
+  // whether or not the browser's scroll anchoring already moved the log.
+  function keepPlace(node, fn) {
+    var y = node.getBoundingClientRect().top;
+    fn();
+    if (node.isConnected && node.getClientRects().length) { moveLog(node.getBoundingClientRect().top - y); }
+  }
+  // the same for a toggle the user clicked: it also lets go of the bottom,
+  // unless the view still ends there
+  function keepAnchor(node, fn) {
+    if (state.tab !== 'chat') { fn(); return; }
+    keepPlace(node, fn);
+    settleStick();
+  }
+  // the rows on screen with their offset in the log, whole ones first
+  function logMarks() {
+    var box = log.getBoundingClientRect(), full = [], part = [];
+    for (var i = 0; i < log.children.length && full.length < 20; i++) {
+      var n = log.children[i], r = n.getBoundingClientRect();
+      if (!r.height || r.bottom <= box.top) { continue; }
+      if (r.top >= box.bottom) { break; }
+      (r.top >= box.top - 1 ? full : part).push({ n: n, y: r.top - box.top });
+    }
+    return full.concat(part);
+  }
+  // put the first of them that is still shown back where it was
+  function holdMarks(marks) {
+    for (var i = 0; i < marks.length; i++) {
+      var n = marks[i].n;
+      if (n.parentNode !== log || !n.getClientRects().length) { continue; }
+      moveLog(n.getBoundingClientRect().top - log.getBoundingClientRect().top - marks[i].y);
+      return;
+    }
+  }
+  // a toggle that changes many rows at once (Gears, Ctrl+O)
+  function keepView(fn) {
+    if (state.tab !== 'chat') { fn(); return; }
+    var marks = logMarks();
+    fn();
+    holdMarks(marks);
+    settleStick();
+  }
+  var chatPos = null;   // {top, marks} while another tab is open (showTab)
+  // The plan, jobs, worker strip and chat bar sit above the log: opening or
+  // folding one moves the log's top edge. Move the content back by as much.
+  var logTop = null;
+  if (window.ResizeObserver) {
+    new ResizeObserver(function () {
+      if (state.tab !== 'chat' || !log.clientHeight) { logTop = null; return; }
+      var y = log.getBoundingClientRect().top, d = logTop === null ? 0 : y - logTop;
+      logTop = y;
+      if (stick) { log.scrollTop = log.scrollHeight; lastTop = log.scrollTop; }
+      else { moveLog(d); }
+    }).observe(log);
+  }
+  // a render error must be seen: never swallowed by an 'offline' handler
+  function renderFail(where, e) {
+    if (window.console) { console.error(where + ' render failed:', e); }
+    cons(where + ' render failed: ' + (e && e.message ? e.message : e), 'bad');
+  }
+
   var rafPending = 0;
   function scrollToBottom(force) {
     if (force) {
+      held = false;
       stick = true;
       stickAt = Date.now();
       log.scrollTop = log.scrollHeight;
@@ -1493,13 +1671,17 @@
     if (reanchor) { anchorWaitLine(); }
     hideEmpty();
     if (wasStuck) { pruneLog(); }
-    if (!wasStuck && !refreshStick()) {
-      // arrived while the user is reading higher up: count it on the pill
-      state.unseen.rows++;
-      if (isCriticalNode(node)) { state.unseen.critical++; }
-      updateJumpBadge();
-    }
+    if (!wasStuck) { noteUnseen(isCriticalNode(node)); }
     scrollToBottom(wasStuck);
+  }
+  // something arrived while the user is reading higher up: count it on the
+  // pill. Also for rows that land inside a worker card or a read group
+  // (chat.js); replayed history is not news.
+  function noteUnseen(critical) {
+    if (agReplaySlot || refreshStick()) { return; }
+    state.unseen.rows++;
+    if (critical) { state.unseen.critical++; }
+    updateJumpBadge();
   }
   // ---- bounded transcript ----
   // A long unattended run streams thousands of rows. Kept in the DOM, every
@@ -1577,9 +1759,8 @@
     var ref = logMarker.nextSibling;
     var y = ref ? ref.getBoundingClientRect().top : 0;
     log.insertBefore(frag, ref);
-    stick = false;           // reading back: no pruning until the bottom again
-    stickAt = Date.now();
-    if (ref) { log.scrollTop += ref.getBoundingClientRect().top - y; }
+    releaseStick();          // reading back: no pruning until the bottom again
+    if (ref) { moveLog(ref.getBoundingClientRect().top - y); }
     paintLogMarker();
   }
   // resetChatView emptied the log: the stash belonged to the old chat
@@ -1705,6 +1886,7 @@
     if (b) { if (window.showWaiting) { window.showWaiting(); } }
     else if (window.hideWaiting) { window.hideWaiting(); }
     renderWorkers();   // strip visibility follows the run
+    if (typeof paintAgentStates === 'function') { paintAgentStates(); }   // card state words too
     if (typeof renderPlan === 'function') { renderPlan(); }   // run ended: fold the plan
   }
 

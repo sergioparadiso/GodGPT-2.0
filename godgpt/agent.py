@@ -31,6 +31,7 @@ from .tools import CALL_ID, CORE_TOOLS as _CORE_TOOLS, Tool, default_registry
 # random tag plus a process-wide counter, e.g. 'p3fa9_17'.
 _PCALL_TAG = os.urandom(2).hex()
 _PCALL_SEQ = itertools.count(1)
+_PCALL_ID = re.compile(r"p[0-9a-f]{4}_\d+")     # an id made that way, by any process
 
 # Exact texts the model and the user see — kept in one place.
 PLAN_MSG = ("PLAN MODE is on: this session is read-only, write/shell/media "
@@ -43,6 +44,14 @@ NUDGE_MSG = ("(system note) several steps in without a todo plan — for multi-s
              "jobs post the plan with the todo tool now; ignore if single-step.")
 WARN_MSG = ("(system note) one tool block in your last message could not be parsed "
             "and was skipped; if it mattered, send it again as strict JSON.")
+# Appended to the history when plan mode changes, never put in the system prompt:
+# that would make the server read everything again, and a resumed Claude session
+# keeps the system prompt it started with (it never heard that plan mode ended).
+PLAN_NOTE = "(system note) PLAN MODE is "
+PLAN_ON = (PLAN_NOTE + "ON: only read-only tools work; gather facts and finish with a "
+           "concrete step-by-step plan (files, changes, risks) for the user to approve.")
+PLAN_OFF = PLAN_NOTE + "OFF: all tools work again; you may make changes."
+MEM_NOTE = "(system note) Project memory changed:"
 COMPACT_SYSTEM = ("Compress an agent transcript to terse bullets: decisions, files "
                   "touched (paths), facts learned, unfinished tasks. Under 220 words. "
                   "No preamble.")
@@ -548,6 +557,44 @@ def tool_call_full(msgs, cid, mi=None, cap: int = 2_000_000):
             "result": res[:cap], "len": len(res), "done": at is not None}
 
 
+def _prose(text: str, known) -> str:
+    """A text-mode reply as the user should read it: without its tool blocks,
+    the ones that did not parse included."""
+    s = llm.extract_tool_calls(text, known=known)[2]
+    bad = [whole for _, whole, _ in llm._tool_fences(s)]
+    bad += [m.group(0) for m in llm._CALL_TAG.finditer(s)]
+    for whole in bad:
+        s = s.replace(whole, "", 1)
+    return s.strip()
+
+
+def shown_text(m: dict, nxt: dict | None = None) -> str:
+    """A message's text for display. The saved content stays raw (the model gets
+    it back byte for byte); an assistant step loses its tool blocks here if its
+    calls were read out of the text (_PCALL_ID), or if none parsed: then `nxt`,
+    the message after it, is CORRECTION_MSG. serve_cmds._row_marks counts rows
+    with this too."""
+    txt = llm._text_of(m.get("content"))
+    if m.get("role") != "assistant":
+        return txt
+    calls = [t for t in m.get("tool_calls") or [] if isinstance(t, dict)]
+    if any(_PCALL_ID.fullmatch(str(t.get("id") or "")) for t in calls):
+        return _prose(txt, {str(t.get("name") or "") for t in calls})
+    if (not calls and nxt and nxt.get("role") == "user"
+            and nxt.get("content") == prompt.CORRECTION_MSG):
+        return _prose(txt, ())
+    return txt
+
+
+def last_reply(agent):
+    """The agent's newest assistant message, or None. Until its step ends it is
+    in no session file yet."""
+    for m in reversed(list(getattr(agent, "msgs", None) or [])):
+        if m.get("role") == "assistant":
+            return m
+    return None
+
+
 def history_view(cfg, limit: int = 240, name: str = ""):
     """(rows, total_messages): the saved history as chat rows for the webview,
     in the same shape Agent.transcript() gives the graph UI. `name` previews
@@ -589,7 +636,7 @@ def history_view(cfg, limit: int = 240, name: str = ""):
                          "result": res[:160], "id": m.get("tool_call_id") or "",
                          "mi": mi, "len": len(res)})
         elif role == "assistant" and m.get("tool_calls"):
-            txt = llm._text_of(content)
+            txt = shown_text(m)
             if txt.strip():
                 _row = {"role": "assistant", "text": txt, "ts": ts}
                 if m.get("model"):
@@ -605,7 +652,7 @@ def history_view(cfg, limit: int = 240, name: str = ""):
                                         a if isinstance(a, dict) and len(json.dumps(a, default=str)) <= 6000
                                         else _small_args(t.get("args")), ts)
         else:
-            txt = llm._text_of(content)
+            txt = shown_text(m, msgs[mi + 1] if mi + 1 < len(msgs) else None)
             if txt.strip():
                 row = {"role": role, "text": txt, "ts": ts}
                 if role == "assistant" and m.get("model"):
@@ -993,11 +1040,14 @@ class Ctx:
                 key = (ep.model, ep.provider)
                 if key not in cache:
                     cache[key] = llm.build_provider(ep, self.cfg)
+                    self._log_claude(cache[key], role)
                     keep = getattr(cache[key], "attach_store", None)
                     if callable(keep) and not getattr(owner, "worker", True):
                         keep(session_path(self), self.root)     # survives a restart
                 return self._stamp(cache[key])
-            return self._stamp(llm.build_provider(ep, self.cfg))
+            prov = llm.build_provider(ep, self.cfg)
+            self._log_claude(prov, role)
+            return self._stamp(prov)
         # api_key: a profile's key is resolved at use time, so a changed one
         # must not keep answering from a provider built with the old key
         # (the free pool's window moves with its presets: not a new provider)
@@ -1011,6 +1061,12 @@ class Ctx:
                     prov = llm.build_provider(ep, self.cfg)
                     self._provs[key] = prov
         return self._stamp(prov)
+
+    def _log_claude(self, prov, role: str) -> None:
+        """claude-cli calls of this project are logged to .godgpt/claude-usage.jsonl."""
+        if hasattr(prov, "usage_log"):
+            prov.usage_log = Path(self.root) / ".godgpt" / "claude-usage.jsonl"
+            prov.usage_who = {"chat": getattr(self, "session_name", "") or "main", "role": role}
 
     def endpoint_of(self, role: str, model=None):
         """The Endpoint a role + per-job model pick resolves to (provider_for
@@ -1346,6 +1402,9 @@ class Agent:
         self._inbox: list = []                        # human "say" messages, drained each step
         self.pre_step = None                          # serve: callable run at every step boundary (mid-run /compact)
         self._hist_chars = 0                          # running char total of msgs (est_tokens)
+        self._mem_block = ""                          # project memory in the system prompt (_sync_memory)
+        self._mem_known = None                        # memory rows that existed when it was read
+        self._mem_shown: set = set()                  # rows the model has seen
         self._persisted_n = 0                         # messages already on disk (append fast path)
         self._persisted_size = -1                     # file size after our last write (-1 = unknown)
         self._corrections = 0                         # re-asks after parse errors this turn
@@ -1425,6 +1484,11 @@ class Agent:
             added.append(t.name)
         if added:
             self._lazy = {n: t for n, t in self._lazy.items() if n not in own}
+            if not self.worker:
+                # the new schema changes the start of the next request anyway:
+                # update the hidden-tools list now, or the next turn changes it again
+                self.system = prompt.build_system(self.ctx, self.tools,
+                                                  extra=self._extra_system, lazy=self._lazy)
         return added
 
     def model_name(self) -> str:
@@ -1535,7 +1599,8 @@ class Agent:
         out, pending = [], {}
         # iterate a snapshot: the agent thread _pushes to self.msgs while the
         # hub's tree() calls this from the UI thread (RuntimeError otherwise)
-        for m in list(self.msgs):
+        msgs = list(self.msgs)
+        for i, m in enumerate(msgs):
             role, content = m.get("role"), m.get("content")
             if role == "tool":
                 name = m.get("name") or ""
@@ -1543,13 +1608,13 @@ class Agent:
                 out.append({"role": "tool", "name": pa[0] or name, "args": pa[1],
                             "result": llm._text_of(content)[:300]})
             elif role == "assistant" and m.get("tool_calls"):
-                txt = llm._text_of(content)
+                txt = shown_text(m)
                 if txt.strip():
                     out.append({"role": "assistant", "text": txt})
                 for t in m["tool_calls"]:
                     pending[t.get("id")] = (t.get("name") or "", _small_args(t.get("args")))
             else:
-                txt = llm._text_of(content)
+                txt = shown_text(m, msgs[i + 1] if i + 1 < len(msgs) else None)
                 if txt.strip():
                     out.append({"role": role, "text": txt})
         for tc_id, (name, args) in pending.items():     # calls still in flight
@@ -1584,6 +1649,7 @@ class Agent:
         char total and force the next persist to rewrite the file in full."""
         self._hist_chars = sum(_msg_chars(m) for m in self.msgs)
         self._persisted_n = 0
+        self._mem_known = None          # everything is sent again: read memory afresh
 
     def _persist(self) -> None:
         """Snapshot the main history for restart-resume. Workers are
@@ -1649,6 +1715,50 @@ class Agent:
         out = [(k, est(v)) for k, v in buckets.items() if v]
         out.sort(key=lambda t: -t[1])
         return out
+
+    # -- prompt prefix ----------------------------------------------------------
+    def _sync_memory(self) -> None:
+        """Project memory is read into the system prompt once per conversation (and
+        again after the history was rewritten). Later changes are appended as a
+        note: a changed system prompt makes the server read the whole history
+        again, and one recall was enough to reorder the block."""
+        if self.worker or not getattr(self.ctx.cfg, "self_improve", True):
+            self._mem_block, self._mem_known = "", None
+            return
+        try:
+            from .memory import get_memory
+            mem = get_memory(self.ctx)
+            block, rows = mem.inject_block(), mem.rows()
+            top = {r for r in rows if "\n" + r in block}
+            if self._mem_known is None:
+                self._mem_block, self._mem_known, self._mem_shown = block, rows, top
+                return
+            new = sorted(top - self._mem_known)
+            gone = sorted(self._mem_shown - rows)
+            self._mem_known = self._mem_known | rows
+            self._mem_shown = (self._mem_shown | set(new)) - set(gone)
+            if new:         # what this chat saved itself is already in its history
+                own = "\n".join(str(v) for m in self.msgs for tc in m.get("tool_calls") or []
+                                if tc.get("name") == "remember" and isinstance(tc.get("args"), dict)
+                                for v in tc["args"].values())
+                new = [r for r in new if r.partition("] ")[2] not in own]
+            if new or gone:
+                self._push({"role": "user", "content": "\n".join(
+                    [MEM_NOTE] + new + ["removed: " + r for r in gone])})
+        except Exception:
+            pass                        # memory is a bonus; never break a run
+
+    def _sync_plan(self) -> None:
+        """Tell the model when plan mode was switched. The last note in the history
+        is the state it knows, so a restart or a compaction needs no extra care."""
+        on, last = bool(getattr(self.ctx, "plan_mode", False)), ""
+        for m in reversed(self.msgs):
+            c = m.get("content")
+            if m.get("role") == "user" and isinstance(c, str) and c.startswith(PLAN_NOTE):
+                last = c
+                break
+        if on != last.startswith(PLAN_NOTE + "ON"):
+            self._push({"role": "user", "content": PLAN_ON if on else PLAN_OFF})
 
     # -- the loop ---------------------------------------------------------------
     def run(self, user_text: str, media: list | None = None) -> str:
@@ -1726,9 +1836,6 @@ class Agent:
         presence.on_start(self)    # who else is working right now
         if self._inst is not None and not self.worker and not self._inst.get("label"):
             self.ctx.hub.update(self.id, label=" ".join(str(user_text).split())[:100])
-        # Memory is read once per turn: the system prompt stays byte-stable
-        # while the model works, so provider-side prompt caching still helps.
-        self._mem_block = ""
         if not self.worker:
             # job notices (jobs.notify_done) need the main agent whether or
             # not memory injection is on or succeeds
@@ -1738,12 +1845,7 @@ class Agent:
             self.system = prompt.build_system(self.ctx, self.tools,
                                               extra=self._extra_system,
                                               lazy=self._lazy)
-        if not self.worker and getattr(self.ctx.cfg, "self_improve", True):
-            try:
-                from .memory import get_memory
-                self._mem_block = get_memory(self.ctx).inject_block()
-            except Exception:
-                self._mem_block = ""
+        self._sync_memory()
 
         for step in range(self.max_steps):
             if self.interrupt.is_set():
@@ -1757,6 +1859,9 @@ class Agent:
             self._tick(step + 1)
             self._pre_step_hook()   # serve: a /compact asked for mid-run folds history HERE
             self._maybe_compact()
+            if self._mem_known is None:
+                self._sync_memory()     # just compacted: the prompt is new anyway
+            self._sync_plan()
             provider = self.ctx.provider_for(self.role, owner=self, model=self.model)
             # snapshot the tool mode ONCE per step: parallel workers share the
             # cached provider and another thread may flip .native mid-step
@@ -1787,10 +1892,6 @@ class Agent:
                     except Exception:
                         pass
             sys_txt = self.system
-            if getattr(self.ctx, "plan_mode", False):
-                sys_txt += "\n\nPLAN MODE is ON: only read-only tools work; " \
-                           "gather facts and finish with a concrete step-by-step " \
-                           "plan (files, changes, risks) for the user to approve."
             if getattr(self, "_mem_block", ""):
                 sys_txt += "\n\n" + self._mem_block
             sys_msg = {"role": "system",
@@ -1818,12 +1919,14 @@ class Agent:
             # already streamed would duplicate output, so model fallback below
             # only fires while this stays False.
             streamed = [False]
+            shown = []              # the answer text it streamed
             self._think = []        # a retried step starts its thinking afresh
             if on_delta is not None:
                 _od = on_delta
 
-                def on_delta(t, _f=streamed, _cb=_od):
+                def on_delta(t, _f=streamed, _cb=_od, _s=shown):
                     _f[0] = True
+                    _s.append(str(t or ""))
                     _cb(t)
             if on_reasoning is not None:
                 # reasoning counts as "showed the user something": a retry
@@ -2031,6 +2134,22 @@ class Agent:
             # thinking that was not streamed (prompt mode): the reply has it
             if not self._think and getattr(reply, "reasoning", ""):
                 self._think = [str(reply.reasoning)]
+            # Prompt mode parses blocks out of the text; native mode tries too —
+            # a model that writes blocks over a native connection is telling us
+            # its tool calling is broken, so we follow it into prompt mode.
+            found, errs = [], []
+            if not reply.tool_calls:
+                found, errs, _ = llm.extract_tool_calls(
+                    reply.text, known={t.name for t in self.tools})
+            # before usage/speed/tool_start: the order a native step has
+            has_calls = bool(reply.tool_calls or found)
+            failed = (not has_calls and bool(errs or reply.parse_errors)
+                      and self._corrections < 3)
+            if not streamed[0]:
+                self._show_unstreamed(reply, has_calls or failed, failed)
+            elif not shown_all and (has_calls or failed):
+                # cut off, then asked again silently: the rest was not shown
+                self._show_retry(reply, "".join(shown), failed)
             if reply.prompt_tokens > 0:
                 self._last_prompt_tokens = reply.prompt_tokens
                 # what compaction can never remove (system prompt, tool schemas,
@@ -2067,11 +2186,6 @@ class Agent:
             # calls carry the flag; prompt-mode ones add below)
             repairs = sum(1 for c in reply.tool_calls if getattr(c, "repaired", False))
             if not calls:
-                # Prompt mode parses blocks out of the text; native mode tries too —
-                # a model that writes blocks over a native connection is telling us
-                # its tool calling is broken, so we follow it into prompt mode.
-                found, errs, _ = llm.extract_tool_calls(
-                    reply.text, known={t.name for t in self.tools})
                 parse_errors.extend(errs)
                 if found:
                     # only tool_mode=auto may fall back: a provider configured
@@ -2100,6 +2214,16 @@ class Agent:
                     self._note_event("correction_turns")
                     self._push({"role": "assistant", "content": reply.text})
                     self._push({"role": "user", "content": prompt.CORRECTION_MSG})
+                    # no tool_start follows: end the step for a reload here, or
+                    # its text is in neither the file nor `live` once the next
+                    # step is over. This order: see serve.history_payload
+                    over = None if self.worker else getattr(self.ctx.ui, "step_over", None)
+                    if over is not None:
+                        over()
+                    try:
+                        self._persist()
+                    except Exception:
+                        pass
                     self.ctx.ui.note(f"unparsable tool call, asking again ({self._corrections}/3)")
                     continue
                 text = reply.text if reply.text.strip() else "(no response)"
@@ -2278,6 +2402,40 @@ class Agent:
             # non-blocking, so emitting from a parallel-read thread is safe.
             self._emit_plan()
         return result, ok
+
+    def _show_unstreamed(self, reply, goes_on: bool, failed: bool = False) -> None:
+        """A reply that streamed nothing (text mode): send its thinking, and if
+        the run goes on after it also its prose. A last answer goes out through
+        ui.final instead. failed: no tool_start follows to end the paragraph."""
+        think = str(getattr(reply, "reasoning", "") or "")
+        cb = getattr(self.ctx.ui, "reasoning", None)
+        if cb is not None and think.strip():
+            for i in range(0, len(think), 4000):     # ServeUI cuts an event at 4000
+                cb(think[i:i + 4000])
+        if not goes_on:
+            return
+        text = (reply.text.strip() if reply.tool_calls
+                else _prose(reply.text, {t.name for t in self.tools}))
+        cb = getattr(self.ctx.ui, "delta", None)
+        if cb is not None and text:
+            cb(text + ("\n\n" if failed else ""))
+
+    def _show_retry(self, reply, shown: str, failed: bool) -> None:
+        """A reply cut off after `shown` was asked for again without streaming,
+        and the run goes on after it: send the part of its prose the user has
+        not seen, or all of it as a new paragraph if it is worded differently."""
+        text = (reply.text.rstrip() if reply.tool_calls
+                else _prose(reply.text, {t.name for t in self.tools}))
+        if text.startswith(shown):
+            rest = text[len(shown):]
+        elif shown.startswith(text):
+            rest = ""
+        else:
+            rest = "\n\n" + text.strip()
+        rest += "\n\n" if failed else ""
+        cb = getattr(self.ctx.ui, "delta", None)
+        if cb is not None and rest:
+            cb(rest)
 
     def _exec_calls(self, calls: list) -> list:
         """Run this turn's calls and return [(call, result, ok)] in call order.

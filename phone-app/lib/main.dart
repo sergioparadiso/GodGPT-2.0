@@ -4,6 +4,7 @@ import 'home/home_screen.dart';
 import 'llm/phone_llm.dart';
 import 'net/device_registry.dart';
 import 'net/pc_store.dart';
+import 'theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -22,12 +23,11 @@ class GodGptApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    const seed = Colors.indigo;
     return MaterialApp(
       title: 'GodGPT',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(colorSchemeSeed: seed, brightness: Brightness.light),
-      darkTheme: ThemeData(colorSchemeSeed: seed, brightness: Brightness.dark),
+      theme: ggTheme(Brightness.light),
+      darkTheme: ggTheme(Brightness.dark),
       themeMode: ThemeMode.system,
       home: const HomeScreen(),
     );

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../net/api_client.dart' show ApiException;
 import 'chat_api.dart' show McpServer, thinkLabel, thinkLevels;
+import '../theme.dart';
 import 'chat_controller.dart';
 import 'chat_models.dart' show jInt, jStr;
 import 'chat_widgets.dart' show ErrorRow, openLink;
@@ -763,7 +764,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
               size: 16,
               color: s.lastError.isNotEmpty
                   ? cs.error
-                  : (s.running ? Colors.green : cs.onSurfaceVariant),
+                  : (s.running
+                      ? GgColors.of(context).ok
+                      : cs.onSurfaceVariant),
             ),
             title: Text(s.name),
             subtitle: Text(

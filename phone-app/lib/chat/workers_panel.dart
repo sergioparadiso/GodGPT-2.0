@@ -2,9 +2,12 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../theme.dart';
 import 'chat_controller.dart';
 import 'chat_models.dart';
 import 'chat_widgets.dart';
+import 'hold_position.dart';
+import 'row_guard.dart';
 
 /// '1m02' / '2h03' from milliseconds (mobile.py wsAgo).
 String workerAgo(int ms) {
@@ -21,13 +24,31 @@ String fmtElapsedSec(num sec) {
   return '${s ~/ 60}:${(s % 60).toString().padLeft(2, '0')}';
 }
 
-/// End-state glyph: ✓ ok, ✗ failed, ⏱ timeout, · neutral (mobile.py wkEnd).
-String workerEndGlyph(WorkerState w) => switch (w.status) {
-      'done' => '✓',
-      'timeout' => '⏱',
-      'stopped' || 'error' || 'limit' => '✗',
-      _ => '·',
-    };
+/// How a worker's state looks everywhere: one colour, one word, one icon.
+typedef WorkerLook = ({Color color, String label, IconData icon});
+
+WorkerLook workerLook(BuildContext context, WorkerState w) {
+  final gg = GgColors.of(context);
+  if (workerLive(w)) {
+    return (color: gg.run, label: 'running', icon: Icons.play_arrow);
+  }
+  return switch (w.status) {
+    'done' => (color: gg.ok, label: 'done', icon: Icons.check),
+    'timeout' => (color: gg.wait, label: 'timeout', icon: Icons.schedule),
+    'limit' => (color: gg.wait, label: 'limit', icon: Icons.hourglass_bottom),
+    'stopped' => (
+        color: gg.idle,
+        label: 'stopped',
+        icon: Icons.stop_circle_outlined
+      ),
+    'error' => (color: gg.fail, label: 'failed', icon: Icons.error_outline),
+    _ => (
+        color: gg.idle,
+        label: w.status,
+        icon: Icons.radio_button_unchecked
+      ),
+  };
+}
 
 bool workerLive(WorkerState w) =>
     w.status.isEmpty || w.status == 'running' || w.status == 'starting';
@@ -40,16 +61,42 @@ String _tag(WorkerState w) => w.batchTag.isEmpty || w.batchTag.startsWith('B')
     ? w.batchTag
     : 'B${w.batchTag}';
 
+String _toolCount(WorkerState w) =>
+    '${w.tools.length} tool${w.tools.length == 1 ? '' : 's'}';
+
 Widget _stateIcon(BuildContext context, WorkerState w) {
-  if (workerLive(w)) {
-    return const SizedBox(
-        width: 12,
-        height: 12,
-        child: CircularProgressIndicator(strokeWidth: 2));
-  }
-  final cs = Theme.of(context).colorScheme;
-  return Text(workerEndGlyph(w),
-      style: TextStyle(color: w.status == 'done' ? Colors.green : cs.error));
+  final look = workerLook(context, w);
+  return SizedBox(
+    width: 16,
+    child: Center(
+      child: workerLive(w)
+          ? SizedBox(
+              width: 12,
+              height: 12,
+              child:
+                  CircularProgressIndicator(strokeWidth: 2, color: look.color))
+          : Icon(look.icon, size: 16, color: look.color),
+    ),
+  );
+}
+
+/// The state as a word, for readers who cannot tell the colours apart.
+Widget _stateWord(BuildContext context, WorkerState w) {
+  final look = workerLook(context, w);
+  return Text(look.label,
+      style: Theme.of(context)
+          .textTheme
+          .bodySmall
+          ?.copyWith(color: look.color, fontWeight: FontWeight.w600));
+}
+
+/// Ticking while the worker runs, its total time once it ended.
+Widget? _age(WorkerState w, TextStyle? style) {
+  if (w.t0 <= 0) return null;
+  if (workerLive(w)) return _LiveAge(t0: w.t0, style: style);
+  return w.endedAt > w.t0
+      ? Text(workerAgo(w.endedAt - w.t0), style: style)
+      : null;
 }
 
 /// A live worker's age, ticking once a second on its own.
@@ -85,121 +132,401 @@ class _LiveAgeState extends State<_LiveAge> {
       style: widget.style);
 }
 
-/// One worker card (D19, mobile.py:1118-1164, 1467-1532): #id + role, task and
-/// live doing line; open it for the nested tool rows and the final report.
+/// One worker card (D19, mobile.py:1118-1164, 1467-1532): #id + role, state,
+/// task and live doing line. Its size does not depend on the tools or the
+/// report: a tap shows those in the [WorkerSheet].
 class WorkerCard extends StatelessWidget {
-  const WorkerCard({
-    super.key,
-    required this.w,
-    required this.ctl,
-    required this.open,
-    required this.onToggle,
-    this.gears = false,
-  });
+  const WorkerCard({super.key, required this.w, required this.onOpen});
   final WorkerState w;
-  final ChatController ctl;
-  final bool open;
-  final VoidCallback onToggle;
-  final bool gears;
+  final VoidCallback onOpen;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final cs = theme.colorScheme;
-    final small =
-        theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant);
-    final live = workerLive(w);
+    final gg = GgColors.of(context);
+    final small = theme.textTheme.bodySmall?.copyWith(color: gg.idle);
     final tag = _tag(w);
-    final meta = w.tools.isEmpty
-        ? ''
-        : '${w.tools.length} tool${w.tools.length == 1 ? '' : 's'}';
     // the card is stateless and rebuilds only with the transcript: the age
     // ticks in its own widget, or every live card froze at one value
-    final ticking = live && w.t0 > 0;
+    final age = _age(w, small);
     return Card(
       margin: EdgeInsets.fromLTRB(14.0 * w.depth.clamp(0, 4), 4, 0, 4),
-      color: cs.surfaceContainer,
+      color: gg.surf1,
       clipBehavior: Clip.antiAlias,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          InkWell(
-            onTap: onToggle,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+      child: InkWell(
+        onTap: onOpen,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: Gg.hit),
+          decoration: BoxDecoration(
+              border: Border(
+                  left: BorderSide(
+                      color: workerLook(context, w).color, width: 3))),
+          padding: const EdgeInsets.fromLTRB(8, Gg.s2, 8, Gg.s2),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Row(
                 children: [
-                  Row(
-                    children: [
-                      _stateIcon(context, w),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                            '${tag.isEmpty ? '' : '$tag '}${_name(w)}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.titleSmall),
-                      ),
-                      if (meta.isNotEmpty)
-                        Text(ticking ? '$meta · ' : meta, style: small),
-                      if (ticking) _LiveAge(t0: w.t0, style: small),
-                      Icon(open ? Icons.expand_less : Icons.expand_more,
-                          size: 18),
-                    ],
-                  ),
-                  if (w.label.isNotEmpty)
-                    Text(w.label,
-                        maxLines: open ? null : 1,
-                        overflow: open ? null : TextOverflow.ellipsis,
-                        style: small),
-                  if (w.doing.isNotEmpty)
-                    Text(w.doing,
-                        maxLines: 2,
+                  _stateIcon(context, w),
+                  const SizedBox(width: Gg.s2),
+                  Expanded(
+                    child: Text('${tag.isEmpty ? '' : '$tag '}${_name(w)}',
+                        maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: small?.copyWith(fontStyle: FontStyle.italic)),
+                        style: theme.textTheme.titleSmall),
+                  ),
+                  Icon(Icons.chevron_right, size: 18, color: gg.idle),
                 ],
               ),
-            ),
-          ),
-          if (open)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
+              Wrap(
                 children: [
-                  for (final t in w.tools)
-                    ToolCard(
-                        key: ObjectKey(t),
-                        item: t,
-                        ctl: ctl,
-                        gears: gears,
-                        inWorker: true),
-                  if (w.report.isNotEmpty) ...[
-                    const SizedBox(height: 6),
-                    Text('report', style: small),
-                    MarkdownText(w.report),
-                  ],
+                  _stateWord(context, w),
+                  if (age != null) ...[Text(' · ', style: small), age],
+                  if (w.tools.isNotEmpty)
+                    Text(' · ${_toolCount(w)}', style: small),
                 ],
               ),
+              if (w.label.isNotEmpty)
+                Text(w.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: small),
+              if (w.doing.isNotEmpty && workerLive(w))
+                Text(w.doing,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: small?.copyWith(fontStyle: FontStyle.italic)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Everything one worker did, nearly full screen over the chat: the header
+/// stays put above its tool calls and report. The transcript below does not
+/// move, so closing the sheet returns to the same place.
+class WorkerSheet extends StatefulWidget {
+  const WorkerSheet({
+    super.key,
+    required this.worker,
+    required this.ctl,
+    required this.hasCard,
+    required this.onShow,
+    this.gears = false,
+  });
+  final WorkerState worker;
+  final ChatController ctl;
+
+  /// Whether the transcript has a card for this worker right now.
+  final bool Function(WorkerState w) hasCard;
+
+  /// Scrolls the transcript to the worker's card, after the sheet closed.
+  final void Function(WorkerState w) onShow;
+  final bool gears;
+
+  static Future<void> open(
+    BuildContext context, {
+    required WorkerState worker,
+    required ChatController ctl,
+    required bool Function(WorkerState w) hasCard,
+    required void Function(WorkerState w) onShow,
+    bool gears = false,
+  }) {
+    FocusManager.instance.primaryFocus?.unfocus();
+    return showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      clipBehavior: Clip.antiAlias,
+      builder: (context) => SizedBox(
+        height: MediaQuery.sizeOf(context).height * 0.94,
+        child: WorkerSheet(
+          worker: worker,
+          ctl: ctl,
+          hasCard: hasCard,
+          onShow: onShow,
+          gears: gears,
+        ),
+      ),
+    );
+  }
+
+  @override
+  State<WorkerSheet> createState() => _WorkerSheetState();
+}
+
+class _WorkerSheetState extends State<WorkerSheet> {
+  final ScrollController _scroll = ScrollController();
+  final GlobalKey _reportKey = GlobalKey();
+  late WorkerState _w = widget.worker;
+
+  /// Follow new output: only while the reader is at the end.
+  late bool _stick;
+  late bool _hadReport;
+
+  @override
+  void initState() {
+    super.initState();
+    _hadReport = _w.report.isNotEmpty;
+    _stick = !_hadReport;
+    if (_hadReport) {
+      unawaited(_toReport());
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _follow());
+    }
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  /// A history reload replaces every [WorkerState]: take the one with the same
+  /// key. False when the chat no longer lists this worker; its last known
+  /// state then stays on screen.
+  bool _refresh() {
+    final all = widget.ctl.workersOrdered;
+    for (final w in all) {
+      if (w.key == _w.key) {
+        _w = w;
+        return true;
+      }
+    }
+    // One of the two may still be known by its hub id only.
+    for (final w in all) {
+      if (w.id == _w.id && (w.key == '${w.id}' || _w.key == '${_w.id}')) {
+        _w = w;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void _follow() {
+    if (!mounted || !_stick || !_scroll.hasClients) return;
+    final pos = _scroll.position;
+    // Never take the list out of the reader's hand.
+    if (pos.isScrollingNotifier.value || pos.extentAfter <= 0) return;
+    _scroll.jumpTo(pos.maxScrollExtent);
+  }
+
+  bool _onScroll(ScrollNotification n) {
+    if (n.depth != 0) return false; // a scrollable box inside a tool call
+    if (n is ScrollUpdateNotification || n is ScrollEndNotification) {
+      _stick = n.metrics.extentAfter < 24;
+    }
+    return false;
+  }
+
+  /// Puts the top of the report at the top. It is the last row, so it may not
+  /// be built yet.
+  Future<void> _toReport() async {
+    _stick = false;
+    for (var i = 0; i < 20; i++) {
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted || !_scroll.hasClients) return;
+      final at = _reportKey.currentContext;
+      if (at != null && at.mounted) {
+        await Scrollable.ensureVisible(at);
+        return;
+      }
+      _scroll.jumpTo(_scroll.position.maxScrollExtent);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+        listenable: widget.ctl,
+        builder: (context, _) {
+          final listed = _refresh();
+          final w = _w;
+          if (!_hadReport && w.report.isNotEmpty) {
+            _hadReport = true;
+            if (_stick) unawaited(_toReport());
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _header(context, w, listed),
+              Expanded(child: _list(context, w)),
+            ],
+          );
+        },
+      );
+
+  Widget _header(BuildContext context, WorkerState w, bool listed) {
+    final theme = Theme.of(context);
+    final gg = GgColors.of(context);
+    final small = theme.textTheme.bodySmall?.copyWith(color: gg.idle);
+    final age = _age(w, small);
+    final card = listed && widget.hasCard(w);
+    return Container(
+      decoration: BoxDecoration(
+        color: gg.surf1,
+        border: Border(
+          left: BorderSide(color: workerLook(context, w).color, width: 3),
+          bottom: BorderSide(color: gg.line),
+        ),
+      ),
+      padding: const EdgeInsets.fromLTRB(Gg.s3, Gg.s1, Gg.s1, Gg.s1),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              _stateIcon(context, w),
+              const SizedBox(width: Gg.s2),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(_name(w),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.titleMedium),
+                    Wrap(
+                      children: [
+                        _stateWord(context, w),
+                        if (age != null) ...[Text(' · ', style: small), age],
+                        Text(' · ${_toolCount(w)}', style: small),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: 'Close',
+                icon: const Icon(Icons.close),
+                onPressed: () => Navigator.of(context).pop(),
+              ),
+            ],
+          ),
+          if (!listed)
+            Text('No longer listed in this chat: last known state.',
+                style: small),
+          if (card || w.report.isNotEmpty)
+            Wrap(
+              children: [
+                if (card)
+                  TextButton(
+                    onPressed: () {
+                      Navigator.of(context).pop();
+                      widget.onShow(w);
+                    },
+                    child: const Text('Show in chat'),
+                  ),
+                if (w.report.isNotEmpty)
+                  TextButton(
+                    onPressed: () => unawaited(_toReport()),
+                    child: const Text('Go to report'),
+                  ),
+              ],
             ),
         ],
+      ),
+    );
+  }
+
+  Widget _list(BuildContext context, WorkerState w) {
+    final small = Theme.of(context)
+        .textTheme
+        .bodySmall
+        ?.copyWith(color: GgColors.of(context).idle);
+    return HoldPosition(
+      // This list is not reversed, so a header stays put by itself. Opening a
+      // row is reading: stop following.
+      hold: (_, change) {
+        _stick = false;
+        change();
+      },
+      child: NotificationListener<ScrollMetricsNotification>(
+        onNotification: (n) {
+          if (n.depth == 0) _follow();
+          return false;
+        },
+        child: NotificationListener<ScrollNotification>(
+          onNotification: _onScroll,
+          child: ListView.builder(
+            controller: _scroll,
+            padding: const EdgeInsets.all(Gg.s3),
+            itemCount: w.tools.length + 2,
+            itemBuilder: (context, i) {
+              if (i == 0) {
+                return w.label.isEmpty
+                    ? const SizedBox.shrink()
+                    : Padding(
+                        padding: const EdgeInsets.only(bottom: Gg.s2),
+                        child: SelectableText(w.label, style: small),
+                      );
+              }
+              if (i <= w.tools.length) {
+                final t = w.tools[i - 1];
+                return RowGuard(
+                  key: ObjectKey(t),
+                  what: 'a tool call',
+                  resetToken: t.running,
+                  builder: (_) => ToolCard(
+                      item: t,
+                      ctl: widget.ctl,
+                      gears: widget.gears,
+                      inWorker: true),
+                );
+              }
+              return _tail(w, small);
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// The report, or what the worker is doing until there is one.
+  Widget _tail(WorkerState w, TextStyle? small) {
+    if (w.report.isEmpty) {
+      final live = workerLive(w);
+      return Padding(
+        padding: const EdgeInsets.only(top: Gg.s2),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (w.doing.isNotEmpty)
+              Text(w.doing,
+                  style: small?.copyWith(fontStyle: FontStyle.italic)),
+            if (!live) Text('This worker left no report.', style: small),
+          ],
+        ),
+      );
+    }
+    return RowGuard(
+      key: _reportKey,
+      what: 'the report',
+      resetToken: w.report.length,
+      builder: (_) => Padding(
+        padding: const EdgeInsets.only(top: Gg.s2),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [Text('report', style: small), MarkdownText(w.report)],
+        ),
       ),
     );
   }
 }
 
 /// Pinned worker strip (D20-D22, mobile.py:1165-1277, 1278-1453): tree-ordered
-/// rows with spinner/state, name, doing, age and batch tag; tap a row to jump
-/// to its card. Batch progress head ('⚡ 5/8 · 1 failed (1 timeout) · 1:12' +
+/// rows with spinner/state, name, doing, age and batch tag; tap a row to open
+/// its sheet. Batch progress head ('⚡ 5/8 · 1 failed (1 timeout) · 1:12' +
 /// bar), kept 60 s after the batch ends. Opens and closes by itself at run
 /// edges; a user tap wins for the rest of the run.
 class WorkerStrip extends StatefulWidget {
-  const WorkerStrip({super.key, required this.ctl, required this.onJump});
+  const WorkerStrip({super.key, required this.ctl, required this.onOpen});
   final ChatController ctl;
 
-  /// Scrolls the transcript to this worker's card.
-  final void Function(WorkerState w) onJump;
+  /// Shows this worker's [WorkerSheet].
+  final void Function(WorkerState w) onOpen;
 
   @override
   State<WorkerStrip> createState() => _WorkerStripState();
@@ -300,7 +627,7 @@ class _WorkerStripState extends State<WorkerStrip> {
     }
     return Card(
       margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-      color: cs.surfaceContainerHigh,
+      color: GgColors.of(context).surf1,
       clipBehavior: Clip.antiAlias,
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -312,7 +639,7 @@ class _WorkerStripState extends State<WorkerStrip> {
               _userToggled = true;
             }),
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -334,10 +661,15 @@ class _WorkerStripState extends State<WorkerStrip> {
                         ),
                       ),
                       if (workers.isNotEmpty)
-                        Text(
-                          '${workers.length} worker${workers.length == 1 ? '' : 's'}'
-                          '${_open ? '' : ' · tap to show'}',
-                          style: small,
+                        Expanded(
+                          child: Text(
+                            '${workers.length} worker${workers.length == 1 ? '' : 's'}'
+                            '${_open ? '' : ' · tap to show'}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.end,
+                            style: small,
+                          ),
                         ),
                     ],
                   ),
@@ -348,7 +680,9 @@ class _WorkerStripState extends State<WorkerStrip> {
                       child: LinearProgressIndicator(
                         value: barFrac,
                         minHeight: 3,
-                        color: barBad ? cs.error : Colors.green,
+                        color: barBad
+                            ? GgColors.of(context).fail
+                            : GgColors.of(context).ok,
                         backgroundColor: cs.surfaceContainerHighest,
                       ),
                     ),
@@ -383,32 +717,52 @@ class _WorkerStripState extends State<WorkerStrip> {
   Widget _row(BuildContext context, WorkerState w, int now, TextStyle? small) {
     final tag = _tag(w);
     return InkWell(
-      onTap: () => widget.onJump(w),
-      child: Padding(
-        padding:
-            EdgeInsets.fromLTRB(12.0 + 14 * w.depth.clamp(0, 4), 6, 12, 6),
-        child: Row(
-          children: [
-            SizedBox(
-                width: 16, child: Center(child: _stateIcon(context, w))),
-            const SizedBox(width: 6),
-            Expanded(
-              child: Text('${tag.isEmpty ? '' : '$tag '}${_name(w)}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.bodySmall),
-            ),
-            const SizedBox(width: 6),
-            Expanded(
-              flex: 2,
-              child: Text(w.doing.isNotEmpty ? w.doing : w.label,
-                  maxLines: 1, overflow: TextOverflow.ellipsis, style: small),
-            ),
-            if (workerLive(w) && w.t0 > 0) ...[
+      onTap: () => widget.onOpen(w),
+      child: Container(
+        constraints: const BoxConstraints(minHeight: Gg.hitDense),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        // The name cell (indent included) has the same width in every row, so
+        // the activity texts start in one column whatever the state's width.
+        child: LayoutBuilder(
+          builder: (context, box) => Row(
+            children: [
+              SizedBox(
+                width: box.maxWidth * 0.38,
+                child: Row(
+                  children: [
+                    SizedBox(width: 14.0 * w.depth.clamp(0, 4)),
+                    _stateIcon(context, w),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text('${tag.isEmpty ? '' : '$tag '}${_name(w)}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.bodySmall),
+                    ),
+                  ],
+                ),
+              ),
               const SizedBox(width: 6),
-              Text(workerAgo(now - w.t0), style: small),
+              Expanded(
+                child: Text(w.doing.isNotEmpty ? w.doing : w.label,
+                    maxLines: 1, overflow: TextOverflow.ellipsis, style: small),
+              ),
+              const SizedBox(width: 6),
+              // With large text the age goes under the state word.
+              ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: box.maxWidth * 0.4),
+                child: Wrap(
+                  alignment: WrapAlignment.end,
+                  spacing: 6,
+                  children: [
+                    _stateWord(context, w),
+                    if (workerLive(w) && w.t0 > 0)
+                      Text(workerAgo(now - w.t0), style: small),
+                  ],
+                ),
+              ),
             ],
-          ],
+          ),
         ),
       ),
     );

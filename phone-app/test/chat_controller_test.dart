@@ -582,6 +582,59 @@ void main() {
     expect(c.batches.single.timeouts, 1);
   });
 
+  test('a reload keeps worker keys, places and open tool calls', () async {
+    Map<String, dynamic> log(int seq, int after, String ev, int id, Map d) => {
+          'seq': seq,
+          'after': after,
+          'ts': 1000 + seq,
+          'ev': ev,
+          'd': {
+            ...d,
+            'agent': {'id': id, 'uid': 'u$id', 'job': 'builder'},
+          },
+        };
+    Map<String, dynamic> task(String id) =>
+        {'role': 'tool', 'name': 'task', 'id': id, 'ok': true, 'result': 'r'};
+    final pc = idlePc([
+      {
+        'ok': true,
+        'seq': 'e9:100',
+        'rows': [
+          {'role': 'user', 'text': 'go'},
+          task('t1'),
+          {'role': 'assistant', 'text': 'next'},
+          task('t2'),
+          {'role': 'assistant', 'text': 'end'},
+        ],
+        'workers': [
+          log(1, 1, 'tool_start', 1, {'name': 'grep', 'id': 'g1'}),
+          log(5, 1, 'agent_final', 1, {'text': 'one'}),
+          log(6, 3, 'agent_final', 2, {'text': 'two'}),
+        ],
+      },
+    ]);
+    final c = await open(pc);
+
+    void placed() {
+      final [a, b] = c.workersOrdered;
+      expect([a.key, b.key], ['u1', 'u2']);
+      expect([a.homeKey, b.homeKey], [c.items[1].key, c.items[3].key]);
+      expect(a.endedAt - a.t0, 4000);
+    }
+
+    placed();
+    final before = c.workersOrdered.first;
+    before.tools.single.expanded = true;
+    (c.items[1] as ToolItem).expanded = true;
+
+    await pc.push('resync', {'reason': 'test'});
+    await _until(() => !identical(c.workersOrdered.first, before));
+    placed();
+    expect(c.workersOrdered.first.tools.single.expanded, isTrue);
+    expect((c.items[1] as ToolItem).expanded, isTrue);
+    expect((c.items[3] as ToolItem).expanded, isFalse);
+  });
+
   test('draft, diff, speed, progress and the run summary', () async {
     final pc = idlePc();
     final c = await open(pc);
