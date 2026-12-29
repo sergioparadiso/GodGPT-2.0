@@ -123,7 +123,9 @@ _Ctl _chat({required bool approval}) {
         status: 'running',
         t0: now - 72000,
         homeKey: task.key,
-        tools: [
+        log: [
+          AssistantItem(
+              text: 'I will look for every place that uses `limit_s` first.'),
           ToolItem(
               name: 'search_text',
               args: {'pattern': 'limit_s'},
@@ -131,6 +133,12 @@ _Ctl _chat({required bool approval}) {
               result: 'src/auth.py:12'),
           ToolItem(
               name: 'read_file', args: {'path': 'src/auth.py'}, ok: true),
+          AssistantItem(
+              text: 'Found it. The check mixes **seconds** and '
+                  '**milliseconds**:\n\n'
+                  '- `now_ms` is in milliseconds\n'
+                  '- `limit_s` is in seconds\n\n'
+                  'I will convert the limit.'),
           ToolItem(
               name: 'edit_file',
               args: {'path': 'src/auth.py'},
@@ -145,9 +153,12 @@ _Ctl _chat({required bool approval}) {
         t0: now - 70000,
         endedAt: now - 20000,
         homeKey: task.key,
-        tools: [
+        log: [
+          AssistantItem(text: 'I read the token code, then run the tests.'),
           ToolItem(
               name: 'read_file', args: {'path': 'src/token.py'}, ok: true),
+          AssistantItem(
+              text: '`src/token.py` looks fine. Next, the **test run**.'),
           ToolItem(
               name: 'run_command',
               args: {'command': 'pytest -q'},

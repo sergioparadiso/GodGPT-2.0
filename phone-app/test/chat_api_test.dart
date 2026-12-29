@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -296,6 +297,54 @@ void main() {
       OutMedia(name: 'a.png', mime: 'image/png', data: Uint8List(4)),
     ]);
     expect(r.queued, isFalse);
+  });
+
+  test('history: slow is fine while data comes, a stall is not', () async {
+    var mode = '';
+    final slow = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    slow.listen((req) async {
+      if (mode == 'silent') return;
+      final res = req.response..bufferOutput = false;
+      try {
+        res.write('{"ok": true, "seq": "e1:5", ');
+        await res.flush();
+        if (mode == 'stall') return;
+        for (var i = 0; i < 10; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+          res.write(' ');
+          await res.flush();
+        }
+        res.write('"rows": []}');
+        await res.close();
+      } catch (_) {
+        // the client gave up
+      }
+    });
+    ChatApi client([Duration total = const Duration(seconds: 30)]) {
+      final a = ChatApi(
+        base: () => Uri.parse('http://127.0.0.1:${slow.port}'),
+        token: () => 'tok',
+        clientFactory: HttpClient.new,
+        requestTimeout: const Duration(milliseconds: 500),
+        downloadTimeout: total,
+      );
+      addTearDown(a.close);
+      return a;
+    }
+
+    addTearDown(() => slow.close(force: true));
+    expect((await client().history('main')).seq, 'e1:5');
+    await expectLater(
+        client(const Duration(milliseconds: 200)).history('main'),
+        throwsA(isA<SlowDownloadException>()));
+    mode = 'stall';
+    await expectLater(client().history('main'),
+        throwsA(isA<SlowDownloadException>()));
+    mode = 'silent';
+    await expectLater(
+        client().history('main'),
+        throwsA(allOf(isA<TimeoutException>(),
+            isNot(isA<SlowDownloadException>()))));
   });
 
   test('config, saveConfig and useProfile', () async {

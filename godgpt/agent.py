@@ -2246,19 +2246,8 @@ class Agent:
             self._push(_am)
 
             # ---- execute the calls: reads in parallel, writes in order ----
-            results = self._exec_calls(calls)
-            for c, result, ok in results:
-                tc = llm.ToolCall(id=c["id"], name=c["name"], args=c["args"])
-                self._tool_calls_done += 1
-                self.tools_this_turn += 1
-                self.ctx.ui.tool_end(tc, result, ok)
-                result = _trunc(result, _result_limit(self.ctx.cfg, c["name"]))
-                self._push({"role": "tool", "tool_call_id": c["id"],
-                                  "name": c["name"], "content": result})
-                if c["name"] == "todo":
-                    self._used_todo = True
-                    # plan event already fired inside _run_one the moment the
-                    # checklist changed — no second emit here
+            # (each one is stored and its row closed as it ends: _settle_call)
+            results = self._exec_calls(calls, self._settle_call)
             # attachments AFTER all tool results: a user message interleaved
             # between two results of one batch breaks the tool-call/result
             # contiguity strict providers (Anthropic, vLLM) require
@@ -2437,8 +2426,25 @@ class Agent:
         if cb is not None and rest:
             cb(rest)
 
-    def _exec_calls(self, calls: list) -> list:
+    def _settle_call(self, c: dict, result: str, ok: bool) -> None:
+        """One call of the batch ended: store its result, then close its row.
+        In that order: a client may fetch the full result the moment the row
+        closes, and providers that reuse ids per step (c0, c1, ...) would get
+        an older call's result if this one were not in msgs yet."""
+        self._tool_calls_done += 1
+        self.tools_this_turn += 1
+        self._push({"role": "tool", "tool_call_id": c["id"], "name": c["name"],
+                    "content": _trunc(result, _result_limit(self.ctx.cfg, c["name"]))})
+        if c["name"] == "todo":
+            self._used_todo = True      # the plan event already fired in _run_one
+        self.ctx.ui.tool_end(llm.ToolCall(id=c["id"], name=c["name"], args=c["args"]),
+                             result, ok)
+
+    def _exec_calls(self, calls: list, on_done=None) -> list:
         """Run this turn's calls and return [(call, result, ok)] in call order.
+        on_done(call, result, ok) fires on this thread, in call order, as soon
+        as a call and those before it have ended: a quick read must not look
+        busy until a slow command after it returns.
 
         Independent read-only calls fan out onto threads — a codebase survey
         that wants five files stops being five round trips. Anything that can
@@ -2466,12 +2472,15 @@ class Agent:
             out = []
             for c in calls:
                 if self.interrupt.is_set():
-                    out.append((c, "[stopped by user]", False))
-                    continue
-                out.append((c,) + self._run_one(c))
+                    row = (c, "[stopped by user]", False)
+                else:
+                    row = (c,) + self._run_one(c)
+                out.append(row)
+                if on_done is not None:
+                    on_done(*row)
             return out
 
-        from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor
+        from concurrent.futures import ThreadPoolExecutor
         from concurrent.futures import wait as _fwait
         pool = ThreadPoolExecutor(max_workers=min(4, len(calls)),
                                   thread_name_prefix="godgpt-tool")
@@ -2482,21 +2491,23 @@ class Agent:
             # f.result(). Queued futures are cancelled; ones already running
             # keep running (their tools see the interrupt) but their results
             # are replaced with the serial path's "[stopped by user]".
-            pending = set(futs)
-            while pending and not self.interrupt.is_set():
-                _, pending = _fwait(pending, timeout=0.2,
-                                    return_when=FIRST_COMPLETED)
-            for f in pending:
-                f.cancel()
+            out = []
+            for c, f in zip(calls, futs):
+                while not f.done() and not self.interrupt.is_set():
+                    _fwait([f], timeout=0.2)
+                if self.interrupt.is_set():
+                    for g in futs:
+                        g.cancel()      # no-op on running and finished ones
+                if f.done() and not f.cancelled():
+                    row = (c,) + f.result()
+                else:
+                    row = (c, "[stopped by user]", False)
+                out.append(row)
+                if on_done is not None:
+                    on_done(*row)
+            return out
         finally:
             pool.shutdown(wait=False)   # never block the loop on stragglers
-        out = []
-        for c, f in zip(calls, futs):
-            if f.done() and not f.cancelled():
-                out.append((c,) + f.result())
-            else:
-                out.append((c, "[stopped by user]", False))
-        return out
 
     # -- failure-loop breaker ------------------------------------------------------
     def _loop_note(self, results: list) -> str:

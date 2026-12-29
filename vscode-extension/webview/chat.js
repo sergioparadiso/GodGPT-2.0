@@ -259,7 +259,7 @@
         var txt = s < 60 ? s + 's' : Math.floor(s / 60) + 'm' + ('0' + (s % 60)).slice(-2);
         var sp = r.querySelector('.telapsed');
         if (sp) { sp.textContent = txt; }
-        if (r._callId && !r._bgBtn && s >= 8) { addBgButton(r); }
+        if (r._callId && !r._bgBtn && s >= 8) { keepCard(r, function () { addBgButton(r); }); }
       });
       busyStatus();   // header keeps pace with the ticking rows
     }, 1000);
@@ -289,6 +289,20 @@
     });
     var tel = r.querySelector('.telapsed');
     if (tel && tel.nextSibling) { r.insertBefore(b, tel.nextSibling); } else { r.appendChild(b); }
+  }
+
+  // fn changes the height of a tool row: an open worker card below it that is
+  // on screen stays where the reader has it (following the end: nothing to keep)
+  function keepCard(rowEl, fn) {
+    // rebuilding workers' history: the log scrolls to its end after it, and a
+    // layout per replayed call was most of the replay's time
+    if (agReplaySlot) { fn(); return; }
+    var at = null, box = log.getBoundingClientRect();
+    for (var n = refreshStick() ? null : rowEl.nextElementSibling; n && n.__g; n = n.nextElementSibling) {
+      var r = n.getBoundingClientRect();
+      if (n.classList.contains('open') && r.bottom > box.top && r.top < box.bottom) { at = agReadRow(n.__g) || n.__g.head; break; }
+    }
+    if (at) { keepPlace(at, fn); } else { fn(); }
   }
 
   // the main agent stopped talking/thinking and is calling a tool
@@ -430,7 +444,10 @@
     var sum = rowEl.querySelector('details.tres > summary');
     var ng = 0, sib = rowEl.nextElementSibling;
     while (sib && sib.classList && sib.classList.contains('aggroup')) { ng++; sib = sib.nextElementSibling; }
-    if (sum && ng) { sum.textContent = 'raw report text (' + ng + ' worker group' + (ng === 1 ? '' : 's') + ' below)'; }
+    if (sum && ng) {
+      sum.textContent = (ng === 1 ? 'full report: in the worker card below' : 'full reports: in the ' + ng + ' worker cards below') +
+        ' (here: raw text, may be shortened)';
+    }
   }
   // how a finished call looks: mark, friendly line, folded result. Shared by
   // the live tool_end and the history replay (history.js), so a reload never
@@ -588,15 +605,17 @@
         }
       }
     }
-    var tel = entry.el.querySelector('.telapsed');
-    if (tel) { tel.remove(); }   // finished: the result duration speaks for itself
-    var bgb = entry.el.querySelector('.tbgbtn');
-    if (bgb) { bgb.remove(); }   // nothing left to background
-    // live streamed output was a preview only: the full result renders below
-    Array.prototype.forEach.call(entry.el.querySelectorAll('pre.tlive'), function (p) {
-      p.parentNode.removeChild(p);
+    keepCard(entry.el, function () {
+      var tel = entry.el.querySelector('.telapsed');
+      if (tel) { tel.remove(); }   // finished: the result duration speaks for itself
+      var bgb = entry.el.querySelector('.tbgbtn');
+      if (bgb) { bgb.remove(); }   // nothing left to background
+      // live streamed output was a preview only: the full result renders below
+      Array.prototype.forEach.call(entry.el.querySelectorAll('pre.tlive'), function (p) {
+        p.parentNode.removeChild(p);
+      });
+      toolOutcome(entry.el, name, entry.args, !!ok, String(result || ''));
     });
-    toolOutcome(entry.el, name, entry.args, !!ok, String(result || ''));
     // read_image: the bytes ride to the MODEL via ctx.pending_attachments, not
     // through the tool_end event (serve.py sends name/ok/result only), so today
     // there is nothing to thumbnail beyond the path in the row. If the server
@@ -634,7 +653,7 @@
   // Every worker event carries agent {id, role, label, parent} (core.js
   // agentOf). A worker gets a coloured badge and ONE .aggroup per delegation
   // under the task row that spawned it: its tool rows, reads, info lines,
-  // diffs and (gears-only) words go in there; main's bubble is never touched.
+  // diffs and words go in there; main's bubble is never touched.
   // Focus mode shows only the group's head line; Gears expands it.
   // Hue: non-semantic theme colours only — red/green/yellow/orange already
   // mean bad/ok/warning. Ordered so neighbours differ most: the first workers
@@ -789,6 +808,12 @@
 
   function agGroups() { return state.agGroups || (state.agGroups = {}); }
   function setAgGroupOpen(w, open) {   // w = the .aggroup node
+    // replayed texts not rendered yet (agTextShow): now, while still hidden
+    if (open && w.__g) {
+      Array.prototype.forEach.call(w.__g.body.querySelectorAll('.agtext, .aggrestext'), function (b) {
+        if (b.__todo) { agTextPaint(b); }
+      });
+    }
     w.classList.toggle('open', !!open);
     var t = w.querySelector('.aggtoggle'), c = w.querySelector('.aggchev');
     if (t) { t.setAttribute('aria-expanded', open ? 'true' : 'false'); }
@@ -940,7 +965,7 @@
           // t1: outcome, text and time of its agent_final
           live: !agReplaySlot, ok: null, fin: '',
           t0: (agReplaySlot && agReplaySlot.ts * 1000) || Date.now(), t1: 0,
-          n: 0, fails: 0, readGroup: null, text: null, think: null, done: false };
+          n: 0, fails: 0, readGroup: null, blank: '', done: false };
     wrap.__g = g;
     tog.setAttribute('aria-expanded', state.gears ? 'true' : 'false');
     // the whole head line is the toggle (the badge keeps its own click). The
@@ -1012,21 +1037,118 @@
     for (n = rowEl.nextElementSibling; n && n.classList.contains('aggroup'); n = n.nextElementSibling) { agLinkGroup(n); }
   }
 
-  // a worker's streamed words / reasoning: gears-only block in its group
-  var AG_TEXT_CAP = 4000;
-  function agentText(ag, t, reasoning) {
-    if (!t) { return; }
-    var g = ensureAgentGroup(ag);
-    var k = reasoning ? 'think' : 'text';
-    if (!g[k] || g[k] !== g.body.lastChild) {
-      g[k] = el('div', 'agtext' + (reasoning ? ' agthink' : ''), '');
-      g.body.appendChild(g[k]);
-      g.readGroup = null;
+  // A worker's words: one .agtext block per stretch between its rows, always
+  // shown in an open card. Its reasoning (.agthink) is gears-only.
+  var AG_TEXT_CAP = 100000;   // chars of one block; the rest is counted, not shown
+  var AG_THINK_CAP = 4000;    // reasoning keeps its tail
+  // the newest row of a card, hidden reasoning aside: it never splits a text
+  function agLastRow(g) {
+    var n = g.body.lastChild;
+    while (n && n.classList && n.classList.contains('agthink')) { n = n.previousSibling; }
+    return n;
+  }
+  // node.__raw (markdown source) -> node; .agmd = rendered, else plain text
+  function agTextPaint(b) {
+    var md = !!window.mdRender;
+    b.__todo = false;
+    // true: a worker may repeat text from a hostile page, no remote image loads
+    if (md) { try { window.mdRender(b.__raw, b, true); } catch (e) { md = false; } }
+    if (!md) { b.textContent = b.__raw; }
+    b.classList.toggle('agmd', md);
+    if (b.__cut) { b.appendChild(el('div', 'agtextcut', agCutNote(b.__cut))); }
+  }
+  function agCutNote(n) { return '… ' + n + ' more characters not shown'; }
+  // characters missing from t when the server says it had len (it counts code points)
+  function agLost(t, len) {
+    len = Number(len) || 0;
+    return len > 0 ? Math.max(0, len - Array.from(t).length) : 0;
+  }
+  // Replay into a closed card: the markdown waits until the card is opened
+  // (setAgGroupOpen) or until a small slice of idle time gets to it, so a chat
+  // with many long reports does not freeze the page. Hidden: no row moves.
+  var agLater = [], agLaterTimer = 0;
+  function agTextShow(g, b) {
+    if (!agReplaySlot || g.wrap.classList.contains('open')) { agTextPaint(b); return; }
+    b.textContent = b.__raw;
+    b.classList.remove('agmd');
+    if (!b.__todo) { b.__todo = true; agLater.push(b); }
+    if (!agLaterTimer) { agLaterTimer = setTimeout(agLaterPass, 500); }
+  }
+  function agLaterPass() {
+    var t0 = performance.now();
+    agLaterTimer = 0;
+    while (agLater.length && performance.now() - t0 < 8) {
+      var b = agLater.shift();
+      if (b.__todo && b.isConnected) { agTextPaint(b); }   // else: painted, or not in the log (opening it paints)
     }
-    var txt = g[k].textContent + String(t);
-    if (txt.length > AG_TEXT_CAP) { txt = '…' + txt.slice(txt.length - AG_TEXT_CAP + 1); }
-    g[k].textContent = txt;
-    agActivity(g, reasoning ? '💭 thinking…' : '✍ writing…');
+    if (agLater.length) { agLaterTimer = setTimeout(agLaterPass, 30); }
+  }
+  // Live text is rendered in passes, not per token: one timer for all cards,
+  // and a pass that took long pushes the next one back (about 5% of the time).
+  var agTextQ = [], agTextTimer = 0, agTextWait = 400;
+  function agTextPass() {
+    var q = agTextQ, t0 = performance.now();
+    agTextQ = [];
+    agTextTimer = 0;
+    q.forEach(agTextPaint);
+    agTextWait = Math.max(400, 20 * (performance.now() - t0));
+    scrollToBottom();
+  }
+  // the start of a message as one plain line, for the card's head
+  function agTextLine(raw) {
+    return raw.slice(0, 300).replace(/^\s*(#{1,6}|>|[-*+])\s+/gm, '').replace(/\*\*|`+/g, '');
+  }
+  // len: the text's real size when the server cut it for the replay (0 = whole)
+  function agentText(ag, t, reasoning, len) {
+    if (!t) { return; }
+    t = String(t);
+    var g = ensureAgentGroup(ag), b = agLastRow(g);
+    // the last row is a text block: it goes on (unless its end is missing)
+    var open = !!b && b.__raw !== undefined && !b.__short;
+    if (reasoning) {
+      // inside an open read group, so it does not end the group either: the
+      // server logs no reasoning, and a reload must group the reads the same
+      var host = g.readGroup ? g.readGroup.body : g.body, k = host.lastChild;
+      if (!k || !k.classList.contains('agthink')) {
+        k = el('div', 'agtext agthink', '');
+        host.appendChild(k);
+      }
+      var s = k.textContent + t;
+      if (s.length > AG_THINK_CAP) { s = '…' + s.slice(s.length - AG_THINK_CAP + 1); }
+      k.textContent = s;
+      if (!open) { agActivity(g, '💭 thinking…'); }   // a message on the head stays
+      scrollToBottom();
+      return;
+    }
+    // a saved text that is not whole ends with a note of the server's own
+    // (serve.py _wtext_more): it becomes our one note
+    var own = agReplaySlot ? /\n\n\[… (\d+) more characters, not (kept|loaded)\]$/.exec(t) : null;
+    var lost = own ? Number(own[1]) : agLost(t, len);
+    if (own) { t = t.slice(0, own.index); }
+    t = g.blank + t;
+    g.blank = '';
+    if (!open) {
+      if (!t.trim()) { g.blank = t; return; }   // blank text opens no block
+      b = el('div', 'agtext', '');
+      b.__raw = '';
+      b.__cut = 0;
+      g.readGroup = null;
+      g.body.appendChild(b);
+      noteUnseen(false);
+    }
+    var add = t.slice(0, AG_TEXT_CAP - b.__raw.length);
+    b.__raw += add;
+    b.__cut += t.length - add.length + lost;
+    if (lost && (!own || own[2] === 'loaded')) { b.__short = true; }   // cut for this reply only
+    if (agReplaySlot) { agTextShow(g, b); }
+    else {
+      if (!b.classList.contains('agmd')) { b.textContent = b.__raw.trim(); }   // until the first pass
+      var note = add ? null : b.querySelector('.agtextcut');
+      if (note) { note.textContent = agCutNote(b.__cut); }
+      else if (agTextQ.indexOf(b) < 0) { agTextQ.push(b); }
+      if (agTextQ.length && !agTextTimer) { agTextTimer = setTimeout(agTextPass, agTextWait); }
+    }
+    agActivity(g, '✍ ' + agTextLine(b.__raw));
     scrollToBottom();
   }
 
@@ -1052,10 +1174,11 @@
 
   // agent_final: ✓/✖ + one-line excerpt on the head, full text one click away.
   // The group closes; the next delegation of the same worker opens a new one.
-  function agentFinal(ag, text, ok, model) {
+  // len: the report's real size when the server cut the text (0 = whole)
+  function agentFinal(ag, text, ok, model, len) {
     var g = ensureAgentGroup(ag);
     var t = String(text || '');
-    var one = t.replace(/\s+/g, ' ').trim();
+    var one = agTextLine(t).replace(/\s+/g, ' ').trim();
     if (one.length > 100) { one = one.slice(0, 100) + '…'; }
     var headText = (ok ? '✓ ' : '✖ ') + (one || (ok ? 'done' : 'failed'));
     if (model) { headText += ' · ' + model; }
@@ -1069,13 +1192,30 @@
       // the full result leads the body: one click on the head shows it (no
       // extra '▸ result' line under the head)
       var res = el('div', 'aggrestext' + (ok ? '' : ' bad'), t);
+      var more = agLost(t, len);
+      if (ok) { res.__raw = t; res.__cut = more; agTextShow(g, res); }   // an error text stays as it came
+      else if (more) { res.appendChild(el('div', 'agtextcut', agCutNote(more))); }
       res.setAttribute('role', 'note');
       res.setAttribute('aria-label', ok ? 'result' : 'result (failed)');
+      // the answer was streamed too: that last block goes when the result holds
+      // it, or is its cut start (serve.py _same_report: the saved log's rule).
+      // A failed worker's result is an error text: only the very same text goes.
+      var last = agLastRow(g), flat = function (s) { return String(s || '').replace(/\s+/g, ' ').trim(); };
+      var said = last && last.__raw ? flat(last.__raw) : '', whole = flat(t);
+      var same = ok ? whole.indexOf(said) >= 0 || (more && whole && said.indexOf(whole) === 0) : said === whole;
+      var dup = said && !last.__short && same ? last : null;
       // it goes in above the steps: someone reading those in the open card
       // keeps their line
-      var lead = function () { g.body.insertBefore(res, g.body.firstChild); };
+      var lead = function () {
+        g.body.insertBefore(res, g.body.firstChild);
+        if (dup) { g.body.removeChild(dup); }
+      };
       var at = agReplaySlot || refreshStick() ? null : agReadRow(g);
-      if (at) { keepPlace(at, lead); } else { lead(); }
+      if (at && at === dup) {   // reading that very text: follow it to the top
+        var y = dup.getBoundingClientRect().top;
+        lead();
+        moveLog(res.getBoundingClientRect().top - y);
+      } else if (at) { keepPlace(at, lead); } else { lead(); }
       g.tog.title = 'show / hide this worker\u2019s result and steps (Gears shows them all)';
     }
     agPaintHead(g);

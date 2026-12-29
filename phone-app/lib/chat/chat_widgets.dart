@@ -477,8 +477,12 @@ class _ThinkingBlockState extends State<ThinkingBlock> {
 /// Assistant markdown with per-code-block headers (D2, mobile.py:529-532,
 /// 726-737): language label + Copy. Links open via url_launcher (http/https).
 class MarkdownText extends StatelessWidget {
-  const MarkdownText(this.data, {super.key});
+  const MarkdownText(this.data, {super.key, this.loadImages = true});
   final String data;
+
+  /// False for text that may repeat a hostile page or file (workers): images
+  /// are then links, because loading one already sends a request.
+  final bool loadImages;
 
   @override
   Widget build(BuildContext context) {
@@ -508,6 +512,16 @@ class MarkdownText extends StatelessWidget {
           unawaited(openLink(context, href));
         }
       },
+      imageBuilder: loadImages
+          ? null
+          : (uri, title, alt) => InkWell(
+                onTap: () => unawaited(openLink(context, '$uri')),
+                child: Text(
+                    '🖼 ${alt != null && alt.trim().isNotEmpty ? alt : uri.scheme == 'data' ? 'image' : uri}',
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: sheet.a),
+              ),
       builders: {
         'pre': _CodeBlockBuilder(),
       },

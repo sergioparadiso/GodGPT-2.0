@@ -1647,6 +1647,9 @@
       resetUnseen();
       return;
     }
+    // workers' history being rebuilt: loadHistory scrolls once at its end, no
+    // layout read per replayed event (see keepCard in chat.js)
+    if (agReplaySlot) { return; }
     if (refreshStick()) {
       // one layout read per frame, however many rows land in it: reading
       // scrollHeight after every push forced a full layout of the log each time
@@ -2378,7 +2381,7 @@
       case 'agent_final':
         // a worker's closing answer: its group head, never main's bubble
         if (!ag) { return; }
-        agentFinal(ag, d.text || '', d.ok !== false, d.model);
+        agentFinal(ag, d.text || '', d.ok !== false, d.model, d.len);
         cons(tag + (d.ok !== false ? '✔ finished: ' : '✖ failed: ') +
           String(d.text || '').replace(/\s+/g, ' ').slice(0, 200), d.ok !== false ? 'ok' : 'bad');
         return;

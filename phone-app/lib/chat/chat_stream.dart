@@ -30,6 +30,9 @@ enum ChatEventType {
   speed('speed'),
   done('done'),
   agentFinal('agent_final'),
+
+  /// Only in the saved worker log: one message a worker wrote.
+  agentText('agent_text'),
   approvalReq('approval_req'),
   approvalClosed('approval_closed'),
   askReq('ask_req'),

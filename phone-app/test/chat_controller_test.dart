@@ -28,6 +28,9 @@ class _FakePc {
   final List<String?> runOrigins = [];
   final List<HttpResponse> openStreams = [];
   int historyCalls = 0;
+
+  /// /api/history starts to answer and then stops.
+  bool stallHistory = false;
   int _seq = 100;
   final Map<String, dynamic> state = {
     'busy': false,
@@ -80,6 +83,12 @@ class _FakePc {
       final i =
           historyCalls < histories.length ? historyCalls : histories.length - 1;
       historyCalls++;
+      if (stallHistory) {
+        req.response.bufferOutput = false;
+        req.response.write('{"ok": true,');
+        await req.response.flush();
+        return; // the rest never comes
+      }
       await _json(req, histories[i]);
     } else if (path == '/api/state') {
       await _json(req, state);
@@ -133,12 +142,14 @@ ChatController _controller(
   _FakePc pc, {
   Duration pollEvery = const Duration(seconds: 4),
   Duration reconnectAfter = const Duration(seconds: 15),
+  Duration requestTimeout = kChatRequestTimeout,
 }) =>
     ChatController(
       api: ChatApi(
         base: () => pc.base,
         token: () => 'tok',
         clientFactory: HttpClient.new,
+        requestTimeout: requestTimeout,
       ),
       notifyEvery: const Duration(milliseconds: 5),
       pollEvery: pollEvery,
@@ -633,6 +644,344 @@ void main() {
     expect(c.workersOrdered.first.tools.single.expanded, isTrue);
     expect((c.items[1] as ToolItem).expanded, isTrue);
     expect((c.items[3] as ToolItem).expanded, isFalse);
+  });
+
+  group('worker messages', () {
+    const ag = {'id': 1, 'uid': 'u1', 'job': 'builder'};
+    List<String> log(WorkerState w) => [
+          for (final it in w.log)
+            switch (it) {
+              AssistantItem a => 'text:${a.text}',
+              ToolItem t => 'tool:${t.id}',
+              _ => '$it',
+            },
+        ];
+    Map<String, dynamic> history(List<(String, Map<String, dynamic>)> rows) => {
+          'ok': true,
+          'seq': 'e9:100',
+          'rows': <Object>[],
+          'workers': [
+            for (final (i, (ev, d)) in rows.indexed)
+              {
+                'seq': i + 1,
+                'after': 0,
+                'ts': 1000 + i,
+                'ev': ev,
+                'd': {...d, 'agent': ag},
+              },
+          ],
+        };
+    Future<void> tool(_FakePc pc, String id) async {
+      await pc.push('tool_start', {'name': 'grep', 'id': id, 'agent': ag});
+      await pc.push('tool_end',
+          {'name': 'grep', 'id': id, 'ok': true, 'result': '', 'agent': ag});
+    }
+
+    const want = ['text:I look first.', 'tool:a', 'text:Now the fix.', 'tool:b'];
+
+    test('live: texts and tools in order, the final only once', () async {
+      final pc = idlePc();
+      final c = await open(pc);
+      Future<void> say(String t) => pc.push('delta', {'text': t, 'agent': ag});
+      await say('I look ');
+      await say('first.');
+      await tool(pc, 'a');
+      await say('Now the ');
+      await say('fix.');
+      await tool(pc, 'b');
+      await say('All  good.\n');
+      await say('Bye.');
+      await _until(() =>
+          c.workersOrdered.isNotEmpty &&
+          log(c.workersOrdered.single).last.endsWith('Bye.'));
+      final w = c.workersOrdered.single;
+      expect(log(w), [...want, 'text:All  good.\nBye.']);
+      expect(w.doing, '✎ All good. Bye.');
+
+      // The tree's one-line result may come before the full report.
+      await pc.push('agents', {
+        'agents': [
+          {'id': 1, 'role': 'worker', 'status': 'done', 'result': 'All good.'},
+        ],
+      });
+      await pc.push(
+          'agent_final', {'text': '# R\nAll good. Bye.', 'agent': ag});
+      await _until(() => w.report.startsWith('# R'));
+      expect(log(w), want);
+      expect(w.tools.map((t) => t.id), ['a', 'b']);
+      expect(c.items, isEmpty);
+    });
+
+    test('a replay gives the same list', () async {
+      final pc = idlePc([
+        history([
+          ('agent_text', {'text': 'I look first.'}),
+          ('tool_start', {'name': 'grep', 'id': 'a'}),
+          ('tool_end', {'name': 'grep', 'id': 'a', 'ok': true}),
+          ('agent_text', {'text': 'Now the fix.'}),
+          ('tool_start', {'name': 'grep', 'id': 'b'}),
+          ('tool_end', {'name': 'grep', 'id': 'b', 'ok': true}),
+          ('agent_text', {'text': 'All good.'}),
+          ('agent_final', {'text': 'All good.\nBye.'}),
+        ]),
+      ]);
+      final c = await open(pc);
+      expect(log(c.workersOrdered.single), want);
+      expect(c.workersOrdered.single.report, 'All good.\nBye.');
+    });
+
+    test('a worker that fails keeps what it wrote', () async {
+      final pc = idlePc();
+      final c = await open(pc);
+      await pc.push('delta', {'text': 'Half an answer', 'agent': ag});
+      await pc.push('agent_final',
+          {'text': '[error: model gone]', 'ok': false, 'agent': ag});
+      await _until(() =>
+          c.workersOrdered.isNotEmpty &&
+          c.workersOrdered.single.status == 'error');
+      expect(log(c.workersOrdered.single), ['text:Half an answer']);
+      expect(c.workersOrdered.single.report, '[error: model gone]');
+    });
+
+    test('a reload keeps the open message and the uncut texts', () async {
+      final long = 'word ' * 600;
+      final pc = idlePc([
+        history([
+          ('info', {'text': '#1 builder started: go'}),
+        ]),
+        history([
+          ('info', {'text': '#1 builder started: go'}),
+          ('agent_text', {'text': long.substring(0, 2000)}),
+          ('tool_start', {'name': 'grep', 'id': 'a'}),
+          ('tool_end', {'name': 'grep', 'id': 'a', 'ok': true}),
+        ]),
+      ]);
+      final c = await open(pc);
+      await pc.push('delta', {'text': long, 'agent': ag});
+      await tool(pc, 'a');
+      await pc.push('delta', {'text': 'half', 'agent': ag});
+      await _until(() => c.workersOrdered.single.log.length == 3);
+      final before = c.workersOrdered.single;
+
+      await pc.push('resync', {'reason': 'test'});
+      await _until(() =>
+          c.workersOrdered.isNotEmpty &&
+          !identical(c.workersOrdered.single, before));
+      expect(log(c.workersOrdered.single), ['text:$long', 'tool:a', 'text:half']);
+    });
+
+    const started = ('info', {'text': '#1 builder started: go'});
+
+    /// Forces a history reload; returns once the new stream is open.
+    Future<void> reload(_FakePc pc, ChatController c) async {
+      final before = c.workersOrdered.single;
+      final streams = pc.openStreams.length;
+      await pc.push('resync', {'reason': 'test'});
+      await _until(() =>
+          c.workersOrdered.isNotEmpty &&
+          !identical(c.workersOrdered.single, before) &&
+          pc.openStreams.length > streams &&
+          c.conn == ConnState.online);
+    }
+
+    test('two reloads in the middle of a message keep one block', () async {
+      final pc = idlePc([
+        history([started]),
+        history([
+          started,
+          ('agent_text', {'text': 'AB', 'live': true}),
+        ]),
+        history([
+          started,
+          ('agent_text', {'text': 'ABCD', 'live': true}),
+        ]),
+      ]);
+      final c = await open(pc);
+      List<String> now() => log(c.workersOrdered.single);
+      Future<void> say(String t, String all) async {
+        await pc.push('delta', {'text': t, 'agent': ag});
+        await _until(() => now().join().endsWith(t));
+        expect(now(), ['text:$all']);
+      }
+
+      await say('AB', 'AB');
+      await reload(pc, c);
+      expect(now(), ['text:AB']);
+      await say('CD', 'ABCD');
+      await reload(pc, c);
+      expect(now(), ['text:ABCD']);
+      await say('EF', 'ABCDEF');
+
+      await pc.push('agent_final', {'text': 'ABCDEF', 'ok': true, 'agent': ag});
+      await _until(() => c.workersOrdered.single.report.isNotEmpty);
+      expect(now(), isEmpty);
+      expect(c.workersOrdered.single.report, 'ABCDEF');
+    });
+
+    test('a message that ended before the reload is not continued', () async {
+      final pc = idlePc([
+        history([started]),
+        history([
+          started,
+          ('agent_text', {'text': 'AB'}),
+          ('info', {'text': 'working'}),
+        ]),
+      ]);
+      final c = await open(pc);
+      List<String> now() => log(c.workersOrdered.single);
+      await pc.push('delta', {'text': 'AB', 'agent': ag});
+      await pc.push('info', {'text': 'working', 'agent': ag});
+      await _until(() => c.workersOrdered.single.doing == 'working');
+      expect(now(), ['text:AB']);
+      await reload(pc, c);
+      expect(now(), ['text:AB']);
+      await pc.push('delta', {'text': 'CD', 'agent': ag});
+      await _until(() => now().length == 2);
+      expect(now(), ['text:AB', 'text:CD']);
+      await pc.push('agent_final', {'text': 'CD', 'ok': true, 'agent': ag});
+      await _until(() => c.workersOrdered.single.report.isNotEmpty);
+      expect(now(), ['text:AB']);
+    });
+
+    test('a log that lost its oldest entry does not repeat the open message',
+        () async {
+      const tool = [
+        ('tool_start', {'name': 'grep', 'id': 'a'}),
+        ('tool_end', {'name': 'grep', 'id': 'a', 'ok': true}),
+      ];
+      final pc = idlePc([
+        history([
+          ('agent_text', {'text': 'old'}),
+          ...tool,
+        ]),
+        history([
+          ...tool,
+          ('agent_text', {'text': 'AB', 'live': true}),
+        ]),
+      ]);
+      final c = await open(pc);
+      await pc.push('delta', {'text': 'AB', 'agent': ag});
+      await _until(() => c.workersOrdered.single.log.length == 3);
+      await reload(pc, c);
+      expect(log(c.workersOrdered.single), ['tool:a', 'text:AB']);
+    });
+
+    test('texts cut by the PC: the longer one stays, else a count', () async {
+      final text = 'word ' * 1200, report = 'done ' * 1000;
+      final cut = history([
+        (
+          'agent_text',
+          {
+            'text': '${text.substring(0, 2000)}'
+                '\n\n[… 4000 more characters, not loaded]',
+            'len': 6000,
+            'cut': true,
+          }
+        ),
+        ('tool_start', {'name': 'grep', 'id': 'a'}),
+        ('tool_end', {'name': 'grep', 'id': 'a', 'ok': true}),
+        (
+          'agent_final',
+          {
+            'text': report.substring(0, 2000),
+            'len': 5000,
+            'cut': true,
+            'ok': true,
+          }
+        ),
+      ]);
+      final pc = idlePc([
+        history([
+          ('agent_text', {'text': text}),
+          ('tool_start', {'name': 'grep', 'id': 'a'}),
+          ('tool_end', {'name': 'grep', 'id': 'a', 'ok': true}),
+          ('agent_final', {'text': report, 'len': 5000, 'ok': true}),
+        ]),
+        cut,
+      ]);
+      final c = await open(pc);
+      await reload(pc, c);
+      var w = c.workersOrdered.single;
+      expect(log(w), ['text:$text', 'tool:a']);
+      expect((w.log.first as AssistantItem).missing, 0);
+      expect(w.report, report);
+      expect(w.reportMissing, 0);
+
+      w = (await open(idlePc([cut]))).workersOrdered.single;
+      expect(log(w), ['text:${text.substring(0, 2000)}', 'tool:a']);
+      expect((w.log.first as AssistantItem).missing, 4000);
+      expect(w.report, report.substring(0, 2000));
+      expect(w.reportMissing, 3000);
+    });
+
+    test('a report over the size limit: the streamed text completes it',
+        () async {
+      final long = 'word ' * 600;
+      final pc = idlePc();
+      final c = await open(pc);
+      await pc.push('delta', {'text': long, 'agent': ag});
+      await pc.push('agent_final', {
+        'text': long.substring(0, 2000),
+        'len': 3000,
+        'ok': true,
+        'agent': ag,
+      });
+      await _until(() =>
+          c.workersOrdered.isNotEmpty &&
+          c.workersOrdered.single.status == 'done');
+      final w = c.workersOrdered.single;
+      expect(log(w), isEmpty);
+      expect(w.report, long);
+      expect(w.reportMissing, 0);
+    });
+
+    test('a stopped worker loses its last text only when it is the final',
+        () async {
+      for (final (said, end, kept) in [
+        ('stopped', '[stopped by user]', ['text:stopped']),
+        ('All  good.\n', 'All good.', <String>[]),
+      ]) {
+        final pc = idlePc();
+        final c = await open(pc);
+        await pc.push('delta', {'text': said, 'agent': ag});
+        await pc.push('agent_final', {'text': end, 'ok': false, 'agent': ag});
+        await _until(() =>
+            c.workersOrdered.isNotEmpty &&
+            c.workersOrdered.single.report == end);
+        expect(log(c.workersOrdered.single), kept);
+      }
+    });
+  });
+
+  test('a transcript that stalls is not downloaded forever', () async {
+    final pc = idlePc()..stallHistory = true;
+    await pc.start();
+    final c =
+        _controller(pc, requestTimeout: const Duration(milliseconds: 300));
+    addTearDown(() async {
+      c.dispose();
+      await pc.stop();
+    });
+    await c.start();
+    await _until(() => c.loadStopped);
+    expect(pc.historyCalls, 3);
+    expect(c.conn, ConnState.offline);
+    expect(c.lastError, contains('too slow'));
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    expect(pc.historyCalls, 3);
+
+    c.onAppPaused();
+    c.onAppResumed(); // one more try
+    expect(c.loadStopped, isFalse);
+    await _until(() => c.loadStopped);
+    expect(pc.historyCalls, 4);
+
+    pc.stallHistory = false;
+    await c.reconnectNow();
+    await _until(() => c.conn == ConnState.online);
+    expect(c.loadStopped, isFalse);
+    expect(c.lastError, isEmpty);
+    expect(pc.historyCalls, 5);
   });
 
   test('draft, diff, speed, progress and the run summary', () async {

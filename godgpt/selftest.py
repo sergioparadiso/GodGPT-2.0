@@ -6990,6 +6990,42 @@ def parallel_batch_stop_returns_fast():
 
 
 @check
+def tool_row_closes_when_its_own_call_ends():
+    """A quick call followed by a slow one: the quick row closes while the slow
+    call still runs (serial and parallel batches), and its result is already in
+    the messages by then, so opening the row finds it."""
+    from .tools import Tool
+    for par in (False, True):
+        with tempfile.TemporaryDirectory() as td:
+            ctx = new_ctx(td, safety="yolo")
+            ctx.cfg.parallel_reads = par
+            closed = threading.Event()
+            ended, stored = [], []
+            schema = {"type": "object", "properties": {}}
+            ctx.registry.register(Tool("quick_read", "test", schema,
+                                       lambda a, c: "QUICK", level="read"))
+            ctx.registry.register(Tool(
+                "slow_read", "test", schema,
+                lambda a, c: "SLOW" if closed.wait(5) else "quick row still open",
+                level="read"))
+            ag = Agent(ctx, tool_names=["quick_read", "slow_read"])
+
+            def tool_end(call, result, ok):
+                ended.append(call.id)
+                stored.append(any(m.get("role") == "tool"
+                                  and m.get("tool_call_id") == call.id
+                                  for m in ag.msgs))
+                closed.set()
+
+            ctx.ui.tool_end = tool_end
+            out = ag._exec_calls([{"id": "q", "name": "quick_read", "args": {}},
+                                  {"id": "s", "name": "slow_read", "args": {}}],
+                                 ag._settle_call)
+            assert [r for _, r, _ in out] == ["QUICK", "SLOW"], (par, out)
+            assert ended == ["q", "s"] and all(stored), (par, ended, stored)
+
+
+@check
 def audio_transcription_hook():
     """media.transcribe_audio posts multipart to an OpenAI-compatible endpoint
     (mock server), returns the text, and degrades to None when unconfigured."""
@@ -9843,6 +9879,259 @@ def reload_finds_step_text_exactly_once():
             agent_mod.history_view = real
         assert [r["text"] for r in b["rows"] if r["role"] == "assistant"] == ["Step."], b
         assert b["live"]["text"] == "" and b["seq"] == ui.event_id(), b
+
+
+@check
+def worker_step_text_is_live():
+    """A worker's text between its tool calls is sent live, stamped with the
+    worker, before that step's tool_start and exactly once: text-tool and native
+    mode; plain workers, a background batch and a manager's own team. The saved
+    log has the same texts in the same order."""
+    from .jobs import wait_job
+    fence = "`" * 3
+
+    class Team(FakeProvider):
+        def __init__(self, native):
+            super().__init__()
+            self.native = native
+
+        def chat(self, msgs, tools=(), *, on_delta=None, on_reasoning=None, **kw):
+            n = sum(1 for m in msgs if m.get("role") == "tool") + 1
+            boss = "ROLE: manager" in str(msgs[0])
+            if n > (1 if boss else 2):
+                if on_delta:
+                    on_delta("REPORT")
+                return Reply(text="REPORT")
+            name, args = ("task", {"tasks": [{"prompt": "sub a"}, {"prompt": "sub b"}]}) if boss \
+                else ("list_dir", {"path": ".", "depth": n})
+            if not self.native:
+                assert on_delta is None
+                body = json.dumps({"name": name, "arguments": args})
+                return Reply(text=f"Step {n}.\n{fence}tool\n{body}\n{fence}", reasoning=f"think {n}")
+            on_reasoning(f"think {n}")
+            on_delta("Step ")
+            on_delta(f"{n}.")
+            return Reply(text=f"Step {n}.", reasoning=f"think {n}",
+                         tool_calls=[llm.ToolCall(id=f"c{n}", name=name, args=args)])
+
+    def run(native, args):
+        with tempfile.TemporaryDirectory() as td:
+            cfg, ui = make_cfg(), serve.ServeUI()
+            cfg.max_delegate_depth = 2
+            ctx = ui.ctx = new_ctx(td, cfg=cfg, ui=ui, safety="yolo")
+            ctx.provider_override["worker"] = Team(native)
+            Agent(ctx)
+            q = ui.subscribe()
+            _within(60, lambda: _task(args, ctx), ctx)
+            if args.get("background"):
+                assert wait_job(ctx, 1, 60) == "done"
+            live, saved, who = {}, {}, {}
+            while not q.empty():
+                n, d = q.get_nowait()
+                if n not in ("reasoning", "delta", "tool_start", "agent_final"):
+                    continue
+                ag = d["agent"]              # KeyError: a worker's text without its stamp
+                who[ag["uid"]] = ag
+                rows = live.setdefault(ag["uid"], [])
+                if n == "delta" and rows and rows[-1][0] == "delta":
+                    rows[-1] = (n, rows[-1][1] + d["text"])
+                else:
+                    rows.append((n, d.get("text")))
+            for e in ui.workers_log():
+                if e["ev"] in ("agent_text", "tool_start", "agent_final"):
+                    saved.setdefault(e["d"]["agent"]["uid"], []).append((e["ev"], e["d"].get("text")))
+            return live, saved, who
+
+    def want(native, steps):
+        live, saved = [], []
+        for n in range(1, steps + 1):
+            live += [("reasoning", f"think {n}"), ("delta", f"Step {n}."), ("tool_start", None)]
+            saved += [("agent_text", f"Step {n}."), ("tool_start", None)]
+        end = [("agent_final", "REPORT")]
+        return live + ([("delta", "REPORT")] if native else []) + end, saved + end
+
+    two = [{"prompt": "job a"}, {"prompt": "job b"}]
+    for native in (False, True):
+        for args, count in (({"tasks": two}, 2), ({"tasks": two, "background": True}, 2),
+                            ({"tasks": [{"prompt": "lead", "role": "manager"}]}, 3)):
+            live, saved, who = run(native, args)
+            assert len(live) == count, (native, args, who)
+            boss = [a for a in who.values() if a["role"] == "manager"]
+            assert len(boss) == (count == 3), who
+            for uid, rows in live.items():
+                mine = bool(boss) and uid == boss[0]["uid"]
+                assert (rows, saved[uid]) == want(native, 1 if mine else 2), (native, args, rows, saved[uid])
+                if boss and not mine:
+                    assert who[uid]["parent"] == boss[0]["id"], who
+
+
+@check
+def worker_text_survives_a_reload():
+    """The worker log keeps a worker's texts whole and in order; one still being
+    written is handed out with /api/history, once, and the stream continues it
+    from the snapshot's seq; a stopped worker's text stays; a report does not
+    show up twice; a longer text than the log keeps says so."""
+    from . import mobile
+    from .agent import persist_msgs
+    from .ui_stamp import StampUI
+    call = llm.ToolCall(id="c1", name="list_dir", args={"path": "."})
+
+    def worker(ui, i):
+        return StampUI(ui, {"id": i, "uid": f"u{i}", "role": "tester", "label": "x", "parent": None})
+
+    def log(ui, ctx, uid):
+        return [(e["ev"], e["d"].get("text"), bool(e["d"].get("live")))
+                for e in serve.history_payload(ui, ctx)["workers"] if e["d"]["agent"]["uid"] == uid]
+
+    with tempfile.TemporaryDirectory() as td:
+        ui = serve.ServeUI()
+        ctx = ui.ctx = new_ctx(td, ui=ui)
+        persist_msgs(ctx, [{"role": "user", "content": "go"}])
+        w1, w2, w3 = (worker(ui, i) for i in (1, 2, 3))
+        long = "word " * 1000 + "line\u2028break END"
+        w1.delta(long)
+        w1.tool_start(call)
+        w1.delta("half ")
+        w2.delta("other")
+        for _ in range(2):                       # asking twice writes nothing
+            b = serve.history_payload(ui, ctx)
+            assert [(e["ev"], e["d"].get("text"), e["d"].get("live")) for e in b["workers"]] == [
+                ("agent_text", long, None), ("tool_start", None, None),
+                ("agent_text", "half ", True), ("agent_text", "other", True)], b["workers"]
+            assert [e["seq"] for e in b["workers"]] == sorted({e["seq"] for e in b["workers"]})
+        assert len(ui.workers_log()) == 2, "text in progress is not in the log yet"
+        w1.delta("done.")
+        w1.tool_start(call)
+        _, back, resync, _ = ui.subscribe_since(b["seq"])
+        assert not resync and [(n, d.get("text")) for _, n, d in back] == [
+            ("delta", "done."), ("tool_start", None)], back
+        w1.delta("cut he")
+        w1.agent_closed("[stopped by user]")
+        texts = [("agent_text", long, False), ("tool_start", None, False),
+                 ("agent_text", "half done.", False), ("tool_start", None, False),
+                 ("agent_text", "cut he", False), ("agent_final", "[stopped by user]", False)]
+        assert log(ui, ctx, "u1") == texts, log(ui, ctx, "u1")
+        assert log(ui, ctx, "u2") == [("agent_text", "other", True)]
+        # a long report arrives and is kept whole, and is not a second text
+        report = "finding " * 800
+        w2.tool_start(call)
+        w2.delta(report)
+        w2.final(report, True)
+        assert [x[0] for x in log(ui, ctx, "u2")] == ["agent_text", "tool_start", "agent_final"]
+        assert ui.workers_log()[-1]["d"]["len"] == len(report)
+        assert log(ui, ctx, "u2")[-1][1] == report, "the saved report was cut"
+        assert [d["text"] for _, n, d in ui.subscribe_since(b["seq"])[1]
+                if n == "agent_final"][-1] == report, "the live report was cut"
+        # one past the limit is cut, says its real size, and is still one text
+        w4, huge = worker(ui, 4), "z" * (serve._WTEXT_CAP + 5)
+        w4.delta(huge)
+        w4.final(huge, True)
+        assert [x[0] for x in log(ui, ctx, "u4")] == ["agent_final"]
+        end = ui.workers_log()[-1]["d"]
+        assert end["text"] == huge[:serve._WTEXT_CAP] and end["len"] == len(huge)
+        w3.delta("y" * (serve._WTEXT_CAP - 1))
+        w3.delta("yz123")
+        w3.tool_start(call)
+        kept = log(ui, ctx, "u3")[0][1]
+        assert kept.startswith("y" * serve._WTEXT_CAP + "\n") and "4 more characters" in kept, kept[-60:]
+        # a restarted server reads the same from disk
+        ui2 = serve.ServeUI()
+        ui2.ctx = ctx
+        assert log(ui2, ctx, "u1") == texts, log(ui2, ctx, "u1")
+        # failed or stopped: a text that only occurs in the marker is kept, an
+        # equal one is still shown once; part of an ok report is not a second text
+        for i, said, end, ok, want in (
+                (5, "stopped", "[stopped by user]", False, ["agent_text", "agent_final"]),
+                (6, "ERROR:  no\nkey", "ERROR: no key", False, ["agent_final"]),
+                (7, "stopped", "It stopped here.", True, ["agent_final"])):
+            w = worker(ui, i)
+            w.delta(said)
+            w.agent_closed(end, ok=ok)
+            assert [x[0] for x in log(ui, ctx, f"u{i}")] == want, log(ui, ctx, f"u{i}")
+
+    # a reload at any moment: what it is given plus what the stream sends after
+    # its seq is the whole text, nothing lost, nothing twice
+    with tempfile.TemporaryDirectory() as td:
+        ui = serve.ServeUI()
+        ctx = ui.ctx = new_ctx(td, ui=ui)
+        persist_msgs(ctx, [{"role": "user", "content": "go"}])
+        w, shots = worker(ui, 1), []
+
+        def write():
+            for i in range(400):
+                w.delta(f"{i};")
+                if i % 7 == 0:
+                    w.tool_start(call)
+        t = threading.Thread(target=write, daemon=True)
+        t.start()
+        while t.is_alive():
+            shots.append(serve.history_payload(ui, ctx))
+        t.join()
+        whole = "".join(f"{i};" for i in range(400))
+        for b in shots:
+            had = "".join(e["d"]["text"] for e in b["workers"] if e["ev"] == "agent_text")
+            _, back, resync, _ = ui.subscribe_since(b["seq"])
+            assert not resync
+            assert had + "".join(d["text"] for _, n, d in back if n == "delta") == whole, b["seq"]
+
+    # the /m page draws them between the worker's tool rows, live and replayed
+    for s in ("} else if (ev === 'agent_text') {", "wkText(w, String(d.text || ''));",
+              "if (!d.live) { wkTextEnd(w); }", "w.tools.appendChild(w.tx);",
+              "setTimeout(function () { wkPaint(w); }, 400);", "if (w.tx) { wkPaint(w); }",
+              "(ok ? f.indexOf(a) >= 0 || a.indexOf(f) === 0 : a === f)"):
+        assert s in mobile.PAGE, s
+
+
+@check
+def history_workers_have_a_budget():
+    """/api/history sends about 2 MB of worker entries whole, newest first; older
+    texts and reports are cut and say so (`cut`, `len`, a visible note). The log
+    in memory and on disk stays whole, a text still being written too."""
+    from .agent import persist_msgs, session_path
+    from .ui_stamp import StampUI
+    call = llm.ToolCall(id="c1", name="list_dir", args={"path": "."})
+    with tempfile.TemporaryDirectory() as td:
+        ui = serve.ServeUI()
+        ctx = ui.ctx = new_ctx(td, ui=ui)
+        persist_msgs(ctx, [{"role": "user", "content": "go"}])
+        w1, w2 = (StampUI(ui, {"id": i, "uid": f"u{i}", "role": "tester", "label": "x", "parent": None})
+                  for i in (1, 2))
+        said = [f"{i} " + "x" * 90_000 for i in range(30)]
+        for t in said:
+            w1.delta(t)
+            w1.tool_start(call)
+        report, live = "r" * 60_000, "l" * 5000
+        w1.final(report, True)
+        w2.delta(live)
+
+        def sent():
+            got = serve.history_payload(ui, ctx)["workers"]
+            assert len(got) == 62, len(got)          # 30 texts, 30 tools, report, live
+            assert got[-1]["d"]["text"] == live and "cut" not in got[-1]["d"], "a live text was cut"
+            return got, [e["d"] for e in got if e["ev"] == "agent_text"][:-1], got[-2]["d"]
+
+        got, texts, end = sent()
+        size = len(json.dumps(got, ensure_ascii=False).encode("utf-8"))
+        assert 1_800_000 < size < 2_200_000, size
+        assert end["text"] == report and "cut" not in end
+        cut = [bool(d.get("cut")) for d in texts]
+        assert cut[0] and not cut[-1] and cut == sorted(cut, reverse=True), cut
+        for d, t in zip(texts, said):
+            if d.get("cut"):
+                assert d["len"] == len(t) and d["text"].startswith(t[:2000] + "\n"), d["text"][-80:]
+                assert f"[… {len(t) - 2000} more characters" in d["text"][2000:], d["text"][-80:]
+            else:
+                assert d["text"] == t
+        budget, serve._WRESP_BUDGET = serve._WRESP_BUDGET, 0
+        try:
+            _, texts, end = sent()
+        finally:
+            serve._WRESP_BUDGET = budget
+        assert all(d.get("cut") for d in texts)
+        assert (end["text"], end["len"], end["cut"], end["ok"]) == (report[:2000], 60_000, True, True), end["len"]
+        for log in (ui.workers_log(), serve.read_workers_log(serve.workers_sidecar(session_path(ctx)))):
+            assert [e["d"]["text"] for e in log if e["ev"] == "agent_text"] == said
+            assert log[-1]["d"]["text"] == report and not any("cut" in e["d"] for e in log)
 
 
 @check

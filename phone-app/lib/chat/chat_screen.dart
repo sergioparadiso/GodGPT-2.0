@@ -495,6 +495,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         ConnectionBanner(
           state: ctl.conn,
           message: ctl.lastError,
+          loadStopped: ctl.loadStopped,
           onRetry: () => unawaited(ctl.reconnectNow()),
           onBack: _back,
         ),

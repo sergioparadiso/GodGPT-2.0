@@ -3,6 +3,38 @@
 Notable changes per release. Earlier releases are described in the GitHub
 release notes and the git history.
 
+## 1.0.76 (2026-12-29)
+
+### Fixed
+
+- **Each tool row finishes when its own call finishes.** When the agent made
+  several calls in one step, every row kept loading until the slowest one
+  returned, and then all of them finished together. Now a quick read is ticked
+  off right away, also while a long command after it is still running. Works in
+  the extension, the phone app and the phone page; the app needs no update.
+
+## 1.0.75 (2026-12-26)
+
+### Changed
+
+- **Long chats with many workers load faster** after a reload in the extension.
+- **Remote images in a worker's text are shown as links.** Nothing is loaded from
+  the web until you click. The main chat is unchanged.
+
+### Fixed
+
+- **You can read what a worker writes between its tool calls.** The extension
+  showed it only with Gears on, the phone app showed only one line of it, and
+  the phone page did not show it as messages. Now it stands between the worker's
+  tool rows, live and after a reload.
+- **Worker reports are no longer cut at 2,000 characters.** They are shown in
+  full. In very large chats, old reports are shortened after a reload and say how
+  much is missing.
+- **The text of a worker that is still writing** is kept when you reload.
+- **Phone app:** a chat that is slow to load is no longer downloaded over and over.
+- **Numbered lists right after a bullet list keep their numbers**, and code in
+  narrow tables no longer breaks in the middle of a word.
+
 ## 1.0.74 (2026-12-25)
 
 ### Fixed

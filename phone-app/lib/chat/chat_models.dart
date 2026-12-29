@@ -124,6 +124,9 @@ class AssistantItem extends ChatItem {
   SpeedInfo? speed;
   int thoughtMs;
   String stats = '';
+
+  /// Worker messages: how many characters the PC left out of [text].
+  int missing = 0;
 }
 
 class ToolItem extends ChatItem {
@@ -244,6 +247,7 @@ class WorkerState {
     this.status = '',
     this.depth = 0,
     List<ToolItem>? tools,
+    List<ChatItem>? log,
     this.report = '',
     this.t0 = 0,
     this.batchTag = '',
@@ -251,7 +255,7 @@ class WorkerState {
     this.homeKey = 0,
     this.endedAt = 0,
     String key = '',
-  })  : tools = tools ?? [],
+  })  : log = log ?? <ChatItem>[...?tools],
         key = key.isEmpty ? '$id' : key;
 
   /// Names this worker across history reloads, which rebuild this object: the
@@ -267,9 +271,16 @@ class WorkerState {
   String status;
   int depth;
 
-  /// Growable.
-  final List<ToolItem> tools;
+  /// What the worker wrote ([AssistantItem], `streaming` while deltas may still
+  /// join it) and the tools it ran ([ToolItem]), in order. Growable.
+  final List<ChatItem> log;
+
+  /// The tool calls in [log]. A copy: add to [log].
+  List<ToolItem> get tools => List.unmodifiable(log.whereType<ToolItem>());
   String report;
+
+  /// How many characters the PC left out of [report].
+  int reportMissing = 0;
 
   /// Start time in epoch milliseconds (0 when unknown).
   int t0;

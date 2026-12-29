@@ -678,7 +678,8 @@
           var raw = String(e.text || '');
           var tx = el('div', 'agtxt');
           if (window.mdRender && raw) {
-            try { window.mdRender(raw, tx); } catch (er) { tx.textContent = raw; }
+            // a worker may repeat text from a hostile page: its remote images stay links
+            try { window.mdRender(raw, tx, String(id) !== 'main'); } catch (er) { tx.textContent = raw; }
           } else { tx.textContent = raw; }
           d.appendChild(tx);
           body.appendChild(d);

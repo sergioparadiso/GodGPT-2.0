@@ -265,7 +265,7 @@ def history_payload(ui, ctx, name: str = "") -> dict:
     if not name:
         mark_turns(ctx, rows, n)   # per-turn fork/cut buttons
     # worker groups to splice back in (see history_workers)
-    workers = history_workers(ui, ctx, name, len(rows))
+    workers = _fit_workers(history_workers(ui, ctx, name, len(rows), live.get("workers")))
     if i is not None and not live["text"] and not live["reasoning"]:
         text = shown_text(m, msgs[i + 1] if i + 1 < len(msgs) else None)
         if text.strip() and not any(r.get("role") == "assistant" and r.get("ts") == m.get("ts")
@@ -294,12 +294,73 @@ _NOT_USER_TEXT = ("(system)", "[background job finished]")
 # worker 'delta' text is aggregated per agent and flushed as one 'agent_text'
 _WLOG_EVENTS = frozenset(("tool_start", "tool_end", "info", "error", "diff", "agent_final", "media"))
 _WLOG_CAP = 2000
+# one worker message or report, live and in that log: far above an ordinary one;
+# a longer one says how much is missing (_wtext_entry, `len` of agent_final)
+_WTEXT_CAP = 100_000
+# /api/history: the workers part stays whole up to this many bytes, newest first;
+# older worker texts and reports are then sent with this many characters
+_WRESP_BUDGET = 2_000_000
+_WRESP_CUT = 2000
+
+
+def _wtext_more(more: int, why: str) -> str:
+    return f"\n\n[… {more} more characters, {why}]"
+
+
+def _wtext_entry(buf: dict) -> dict:
+    """agent_text payload of a worker's collected text ({text, len, agent}).
+    `len` (the real size) is only there when the text is not whole."""
+    d = {"text": buf["text"], "agent": dict(buf["agent"])}
+    more = buf["len"] - len(buf["text"])
+    if more > 0:
+        d.update(text=d["text"] + _wtext_more(more, "not kept"), len=buf["len"])
+    return d
+
+
+def _fit_workers(workers: list) -> list:
+    """Keep the `workers` of one /api/history answer near _WRESP_BUDGET: once
+    the newest entries have used it up, older agent_text/agent_final texts are
+    cut to _WRESP_CUT characters (`cut`: true, `len`: the real size). Changed
+    entries are copies: the log in memory and on disk keeps the whole text.
+    A text still being written (`live`) is never cut, deltas continue it."""
+    out, used = list(workers), 0
+    for i in range(len(out) - 1, -1, -1):
+        d = out[i].get("d")
+        if not isinstance(d, dict):
+            continue
+        if used <= _WRESP_BUDGET:
+            used += len(json.dumps(d, ensure_ascii=False, default=str).encode("utf-8", "replace"))
+            if used <= _WRESP_BUDGET:
+                continue
+        text = d.get("text")
+        if out[i].get("ev") not in ("agent_text", "agent_final") or d.get("live") \
+                or not isinstance(text, str) or len(text) <= _WRESP_CUT:
+            continue
+        size = int(d.get("len") or 0) or len(text)
+        short = text[:_WRESP_CUT]
+        if out[i]["ev"] == "agent_text":     # clients add the note to a report themselves
+            short += _wtext_more(size - _WRESP_CUT, "not loaded")
+        out[i] = dict(out[i], d=dict(d, text=short, len=size, cut=True))
+    return out
+
+
+def _same_report(text: str, final: dict) -> bool:
+    """Is this streamed text just the report agent_final carries? A long report
+    is cut there (`len` has its real size): then the text starts with it. A
+    worker that failed or was stopped ends with a marker, not its report: only
+    an equal text is the same one there."""
+    t, f = " ".join(text.split()), str(final.get("text") or "")
+    cut = int(final.get("len") or 0) > len(f)
+    f = " ".join(f.split())
+    if not final.get("ok", True):
+        return t == f
+    return t in f or (cut and bool(f) and t.startswith(f))
 
 
 def _wlog_payload(name: str, payload: dict) -> dict:
     """Compact copy of an SSE payload for the worker log: strings cut (diffs
-    4000, finals 2000, everything else 400), nested args shallow-capped."""
-    lim = 4000 if name == "diff" else (2000 if name == "agent_final" else 400)
+    4000, everything else 400; a report stays whole), nested args shallow-capped."""
+    lim = 4000 if name == "diff" else (_WTEXT_CAP if name == "agent_final" else 400)
 
     def cut(v, n):
         if isinstance(v, str):
@@ -422,59 +483,76 @@ class ServeUI:
         except Exception:
             return 0
 
-    def _wlog_note(self, name: str, payload: dict, ag: dict) -> None:
-        """Record one stamped worker event (never raises, never blocks long)."""
-        if self.ctx is None or (name != "delta" and name not in _WLOG_EVENTS):
-            return
+    def _wlog_media(self, payload: dict, ag: dict):
+        """The log keeps a reference to a picture; its bytes go beside the
+        session. None: not saved. Called before _wlock is taken (disk write)."""
         try:
-            if name == "media":
-                # the log keeps a reference; the bytes go beside the session
-                from .agent import _save_image, image_url
-                url = image_url(_save_image(str(payload.get("data_url") or ""),
-                                            self._wpath().parent / "images")[0])
-                if not url:
-                    return
-                payload = {"name": payload.get("name"), "url": url, "agent": dict(ag)}
-            aid = ag.get("id")
-            with self._wlock:
-                log = self._wload_locked()
-                if name == "delta":
-                    buf = self._wtext.get(aid, "")
-                    if len(buf) < 2000:
-                        self._wtext[aid] = (buf + str(payload.get("text") or ""))[:2000]
-                    return
-                buf = self._wtext.pop(aid, "")
-                items = []
-                # streamed text is flushed before the agent's next logged event;
-                # skipped when it is just the final report agent_final repeats
-                if buf.strip() and not (name == "agent_final" and " ".join(buf.split())
-                                        in " ".join(str(payload.get("text") or "").split())):
-                    items.append(("agent_text", {"text": buf, "agent": dict(ag)}))
-                items.append((name, _wlog_payload(name, payload)))
-                after, lines = self._main_len(), []
-                for ev, d in items:
-                    self._wseq += 1
-                    e = {"seq": self._wseq, "after": after,
-                         "ts": round(time.time(), 3), "ev": ev, "d": d}
-                    log.append(e)
-                    lines.append(json.dumps(e, ensure_ascii=False, default=str))
-                rewrite = len(log) > _WLOG_CAP + 200
-                if rewrite:
-                    del log[:-_WLOG_CAP]
-                wp = self._wpath()
-                wp.parent.mkdir(parents=True, exist_ok=True)
-                if rewrite:
-                    tmp = wp.with_name(wp.name + ".tmp")
-                    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-                        for e in log:
-                            f.write(json.dumps(e, ensure_ascii=False, default=str) + "\n")
-                    os.replace(str(tmp), str(wp))
-                else:
-                    with open(wp, "a", encoding="utf-8", newline="\n") as f:
-                        for ln in lines:
-                            f.write(ln + "\n")
+            from .agent import _save_image, image_url
+            url = image_url(_save_image(str(payload.get("data_url") or ""),
+                                        self._wpath().parent / "images")[0])
+            return {"name": payload.get("name"), "url": url, "agent": dict(ag)} if url else None
+        except Exception:
+            return None
+
+    def _wlog_note(self, name: str, payload: dict, ag: dict) -> None:
+        """Record one stamped worker event. Caller holds _wlock (_broadcast).
+        Never raises, never blocks long."""
+        try:
+            log = self._wload_locked()
+            key = ag.get("uid") or ag.get("id")
+            if name == "delta":
+                t = str(payload.get("text") or "")
+                buf = self._wtext.setdefault(key, {"text": "", "len": 0, "agent": dict(ag)})
+                buf["text"] += t[:max(0, _WTEXT_CAP - len(buf["text"]))]
+                buf["len"] += len(t)
+                return
+            buf = self._wtext.pop(key, None)
+            items = []
+            # streamed text is flushed before the agent's next logged event;
+            # skipped when it is just the final report agent_final repeats
+            if buf and buf["text"].strip() and not (
+                    name == "agent_final" and _same_report(buf["text"], payload)):
+                items.append(("agent_text", _wtext_entry(buf)))
+            items.append((name, _wlog_payload(name, payload)))
+            after, lines = self._main_len(), []
+            for ev, d in items:
+                self._wseq += 1
+                e = {"seq": self._wseq, "after": after,
+                     "ts": round(time.time(), 3), "ev": ev, "d": d}
+                log.append(e)
+                lines.append(json.dumps(e, ensure_ascii=False, default=str))
+            rewrite = len(log) > _WLOG_CAP + 200
+            if rewrite:
+                del log[:-_WLOG_CAP]
+            wp = self._wpath()
+            wp.parent.mkdir(parents=True, exist_ok=True)
+            if rewrite:
+                tmp = wp.with_name(wp.name + ".tmp")
+                with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                    for e in log:
+                        f.write(json.dumps(e, ensure_ascii=False, default=str) + "\n")
+                os.replace(str(tmp), str(wp))
+            else:
+                with open(wp, "a", encoding="utf-8", newline="\n") as f:
+                    for ln in lines:
+                        f.write(ln + "\n")
         except Exception:
             pass
+
+    def _wlog_now_locked(self):
+        """The log plus, per worker still writing, its text so far as one last
+        agent_text entry (`live`: later deltas continue it). Those entries are
+        only handed out: the next logged event writes the text to the log.
+        None without a ctx (history_workers then asks workers_log)."""
+        if self.ctx is None:
+            return None
+        out = list(self._wload_locked())
+        after, ts = self._main_len(), round(time.time(), 3)
+        for buf in self._wtext.values():
+            if buf["text"].strip():
+                out.append({"seq": self._wseq + 1 + len(out), "after": after, "ts": ts,
+                            "ev": "agent_text", "d": dict(_wtext_entry(buf), live=True)})
+        return out
 
     def workers_log(self) -> list:
         if self.ctx is None:
@@ -559,12 +637,18 @@ class ServeUI:
         return q, back, resync, cur
 
     def live_snapshot(self) -> dict:
-        """{seq, reasoning, text, ended}: the latest event id and the main
-        agent's unsaved step up to it, read together (GET /api/history). ended:
-        the message of the step before, which may not be saved yet either."""
-        with self._lock:
-            return {"seq": f"{self._epoch}:{self._seq}", "reasoning": self._live_think,
-                    "text": self._live_text, "ended": self._live_ended}
+        """{seq, reasoning, text, ended, workers}: the latest event id and the
+        main agent's unsaved step up to it, read together (GET /api/history).
+        ended: the message of the step before, which may not be saved yet
+        either. workers: the worker log up to that same event, with the text
+        running workers are writing: a client that resumes from seq gets the
+        rest and nothing twice (_broadcast holds _wlock over both)."""
+        with self._wlock:
+            workers = self._wlog_now_locked()
+            with self._lock:
+                return {"seq": f"{self._epoch}:{self._seq}", "reasoning": self._live_think,
+                        "text": self._live_text, "ended": self._live_ended,
+                        "workers": workers}
 
     def _last_reply(self):
         try:
@@ -622,7 +706,19 @@ class ServeUI:
         if ag is not None and isinstance(payload, dict) \
                 and name not in _UNSTAMPED and name not in _STATUS_EVENTS:
             payload.setdefault("agent", dict(ag))
-            self._wlog_note(name, payload, ag)
+            if self.ctx is not None and (name == "delta" or name in _WLOG_EVENTS):
+                note = self._wlog_media(payload, ag) if name == "media" else payload
+                # logged and numbered in one step: see live_snapshot.
+                # Lock order: _wlock, then _lock
+                with self._wlock:
+                    if note is not None:
+                        self._wlog_note(name, note, ag)
+                    self._emit(name, payload)
+                return
+        self._emit(name, payload)
+
+    def _emit(self, name: str, payload: dict) -> None:
+        """Number one event and hand it to every client (_broadcast only)."""
         # events after which main's step is in its message list. Not 'speed':
         # that one comes before the message does
         ends = (name in ("tool_start", "done", "error", "user_msg")
@@ -949,7 +1045,8 @@ class ServeUI:
             if not model:
                 model = self._served_model()
             # never self.last_served_by: that is main's chat-wide label
-            self._broadcast("agent_final", {"text": str(text or "")[:2000], "ok": True, "model": model or None})
+            self._broadcast("agent_final", {"text": str(text or "")[:_WTEXT_CAP], "ok": True,
+                                            "len": len(str(text or "")), "model": model or None})
             return
         payload = {"text": text or "", "streamed": bool(streamed)}
         _m = self._served_model()
@@ -982,7 +1079,8 @@ class ServeUI:
             return   # main's turn ends with done, not agent_final
         model = self._served_model() or None
         # a worker path: never self.last_served_by (main's chat-wide label)
-        self._broadcast("agent_final", {"text": str(text or "")[:2000], "ok": bool(ok), "model": model})
+        self._broadcast("agent_final", {"text": str(text or "")[:_WTEXT_CAP], "ok": bool(ok),
+                                        "len": len(str(text or "")), "model": model})
 
     def end_in_run(self):
         with self._lock:

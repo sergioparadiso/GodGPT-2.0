@@ -174,6 +174,15 @@ class ChatController extends ChangeNotifier {
   int _gen = 0;
   int _followGen = 0;
   int _reloadAttempts = 0;
+
+  /// Transcript downloads in a row that began but did not arrive in time.
+  int _slowLoads = 0;
+  static const int _slowLoadsMax = 3;
+
+  /// The transcript was too slow to load: no more tries until the user asks
+  /// (Retry, another chat) or the app comes back to the foreground.
+  bool get loadStopped => _loadStopped;
+  bool _loadStopped = false;
   int _resyncsInARow = 0;
   bool _afterLoad = false;
   bool _started = false;
@@ -894,6 +903,11 @@ class ChatController extends ChangeNotifier {
     _startPolling();
     unawaited(_poll());
     unawaited(refreshState());
+    if (_loadStopped) {
+      _setConn(ConnState.connecting);
+      unawaited(_load()); // one more try, maybe on a better network
+      return;
+    }
     final s = _stream;
     if (s == null || !historyLoaded) return; // the load in flight connects
     final away =
@@ -965,6 +979,8 @@ class ChatController extends ChangeNotifier {
     final gen = ++_gen;
     _reloadTimer?.cancel();
     _reloadTimer = null;
+    _loadStopped = false;
+    if (fresh) _slowLoads = 0;
     final stream = _ensureStream();
     stream.suspend(); // nothing live until the replay is in place
     if (fresh && conn != ConnState.unauthorized) _setConn(ConnState.connecting);
@@ -978,7 +994,7 @@ class ChatController extends ChangeNotifier {
     }
     if (gen != _gen || _disposed) return;
     _applyHistory(hist);
-    _reloadAttempts = 0;
+    _reloadAttempts = _slowLoads = 0;
     lastError = '';
     stream.resumeFrom(hist.seq);
     _notifyNow();
@@ -1004,6 +1020,13 @@ class ChatController extends ChangeNotifier {
     }
     lastError = 'Could not load the chat: $e';
     debugPrint('ChatController: $lastError');
+    // Every try downloads the whole transcript again.
+    if (e is SlowDownloadException && ++_slowLoads >= _slowLoadsMax) {
+      _loadStopped = true;
+      _setConn(ConnState.offline);
+      _notifyNow();
+      return;
+    }
     _reloadAttempts++;
     _setConn(_reloadAttempts >= 3 ? ConnState.offline : ConnState.reconnecting);
     _reloadTimer = Timer(_ensureStream().backoff(_reloadAttempts), () {
@@ -1038,6 +1061,79 @@ class ChatController extends ChangeNotifier {
           ..fullDone = o.fullDone;
       }
     }
+  }
+
+  /// The saved worker log cuts long texts and lacks the message being written:
+  /// takes both from what was on screen before the reload.
+  static void _keepTexts(WorkerState old, _Worker w) {
+    final s = w.state;
+    _fillReport(s, old.report);
+    final before = old.log.whereType<AssistantItem>().toList();
+    for (final t in s.log.whereType<AssistantItem>()) {
+      for (final o in before) {
+        final (text, missing) = _fuller(o.text, t.text, t.missing);
+        t.text = text;
+        t.missing = missing;
+      }
+    }
+    final last = old.log.isEmpty ? null : old.log.last;
+    if (!w.done &&
+        last is AssistantItem &&
+        last.streaming &&
+        _lacksOnlyLast(old.log, s.log)) {
+      _workerText(w, last.text);
+    }
+  }
+
+  /// [now] is [old] without its last entry: an older PC does not send the
+  /// message being written. A log that only has the same length (the PC drops
+  /// its oldest entries) may already contain that message.
+  static bool _lacksOnlyLast(List<ChatItem> old, List<ChatItem> now) {
+    if (now.length != old.length - 1) return false;
+    for (final (i, n) in now.indexed) {
+      final same = switch ((old[i], n)) {
+        (AssistantItem a, AssistantItem b) =>
+          a.text.startsWith(b.text) || b.text.startsWith(a.text),
+        (ToolItem a, ToolItem b) => a.id == b.id && a.name == b.name,
+        _ => false,
+      };
+      if (!same) return false;
+    }
+    return true;
+  }
+
+  /// [old] when [now] is only its beginning, cut by the PC; else [now]. With
+  /// the number of characters still missing, [missing] being those of [now].
+  static (String, int) _fuller(String old, String now, int missing) {
+    final cut = now.endsWith('…') ? now.substring(0, now.length - 1) : now;
+    if (cut.length < 1000 || old.length <= now.length || !old.startsWith(cut)) {
+      return (now, missing);
+    }
+    final more = old.runes.length - cut.runes.length;
+    return (old, missing > more ? missing - more : 0);
+  }
+
+  /// Takes [longer] as the report when the report is only its beginning.
+  static void _fillReport(WorkerState s, String longer) {
+    final (text, missing) = _fuller(longer, s.report, s.reportMissing);
+    s.report = text;
+    s.reportMissing = missing;
+  }
+
+  /// The PC's own note at the end of a worker text it cut.
+  static final RegExp _cutNote =
+      RegExp(r'\n\n\[… \d+ more characters, [^\]\n]*\]$');
+
+  /// The text of an `agent_text` or `agent_final` without the PC's note, and
+  /// how many characters are missing. `len` is the real size, in code points.
+  static (String, int) _cutText(Map<String, dynamic> d) {
+    final text = jStr(d['text']);
+    final len = jInt(d['len']);
+    if (len <= 0) return (text, 0);
+    final note = _cutNote.firstMatch(text);
+    final head = note == null ? text : text.substring(0, note.start);
+    final missing = len - head.runes.length;
+    return missing > 0 ? (head, missing) : (text, 0);
   }
 
   /// Where a saved worker's card goes, as a [WorkerState.homeKey]. [after] is
@@ -1090,7 +1186,9 @@ class ChatController extends ChangeNotifier {
     for (final o in oldWorkers) {
       // Known by its hub id only before the reload, by its uid now.
       final w = _workers[o.key] ?? _workerByHubId[o.key];
-      if (w != null) _keepOpen(o.tools, w.state.tools);
+      if (w == null) continue;
+      _keepOpen(o.tools, w.state.tools);
+      _keepTexts(o, w);
     }
     if (h.liveText.isNotEmpty || h.liveReasoning.isNotEmpty) {
       final a = AssistantItem(
@@ -1309,6 +1407,8 @@ class ChatController extends ChangeNotifier {
         if (d['servers'] is List) mcpServers = parseMcpServers(d['servers']);
       case ChatEventType.agentFinal:
         debugPrint('ChatController: agent_final without a worker ignored');
+      case ChatEventType.agentText:
+        debugPrint('ChatController: agent_text without a worker ignored');
       case ChatEventType.board || ChatEventType.unknown:
         break; // the task board is not part of this client
     }
@@ -1872,6 +1972,7 @@ class ChatController extends ChangeNotifier {
       return;
     }
     if (!w.done && type != ChatEventType.info) s.status = 'running';
+    if (_endsText.contains(type)) _closeWorkerText(s);
     switch (type) {
       case ChatEventType.info:
         {
@@ -1888,7 +1989,7 @@ class ChatController extends ChangeNotifier {
         {
           final t = _newTool(d);
           t.bgState = null;
-          s.tools.add(t);
+          s.log.add(t);
           w.raw = '';
           s.doing = '${t.name} ${t.argsSummary}'.trim();
         }
@@ -1928,8 +2029,14 @@ class ChatController extends ChangeNotifier {
           if (img != null) _attachShot(img, s.tools);
         }
       case ChatEventType.delta:
-        w.raw = _tail(w.raw + jStr(d['text']), 600);
-        s.doing = '✎ ${_tail(w.raw.replaceAll(RegExp(r'\s+'), ' '), 160)}';
+        _workerText(w, jStr(d['text']));
+      case ChatEventType.agentText:
+        {
+          final (text, missing) = _cutText(d);
+          _workerText(w, text, missing: missing);
+          // `live`: still being written, later deltas continue it.
+          if (d['live'] != true) _closeWorkerText(s);
+        }
       case ChatEventType.reasoning:
         s.doing = 'thinking…';
       case ChatEventType.toolDraft:
@@ -1941,17 +2048,81 @@ class ChatController extends ChangeNotifier {
       case ChatEventType.error:
         if (jStr(d['text']).isNotEmpty) s.doing = _head(jStr(d['text']), 140);
       case ChatEventType.agentFinal:
-        _endWorker(w, d['ok'] == false ? 'error' : 'done',
-            report: jStr(d['text']));
+        {
+          final (text, missing) = _cutText(d);
+          // The agents tree may have come first, with one line of this.
+          if (text.isNotEmpty) {
+            s.report = text;
+            s.reportMissing = missing;
+          }
+          _endWorker(w, d['ok'] == false ? 'error' : 'done', report: text);
+        }
       default:
         break; // usage, plan, diff, speed, done: nothing to show on the card
     }
+  }
+
+  /// These end the message a worker is writing; the PC saves it at the same
+  /// events, so a replay gives the same blocks.
+  static const Set<ChatEventType> _endsText = {
+    ChatEventType.toolStart,
+    ChatEventType.toolEnd,
+    ChatEventType.info,
+    ChatEventType.error,
+    ChatEventType.diff,
+    ChatEventType.media,
+    ChatEventType.agentText,
+    ChatEventType.agentFinal,
+  };
+
+  /// Adds [text] to the message the worker is writing, or starts a new one.
+  static void _workerText(_Worker w, String text, {int missing = 0}) {
+    if (text.isEmpty) return;
+    final s = w.state;
+    final last = s.log.isEmpty ? null : s.log.last;
+    if (last is AssistantItem && last.streaming) {
+      last.text += text;
+    } else {
+      s.log.add(AssistantItem(text: text, streaming: true)..missing = missing);
+      w.raw = '';
+    }
+    w.raw = _tail(w.raw + text, 600);
+    s.doing = '✎ ${_tail(_flat(w.raw), 160)}';
+  }
+
+  static void _closeWorkerText(WorkerState s) {
+    final last = s.log.isEmpty ? null : s.log.last;
+    if (last is! AssistantItem || !last.streaming) return;
+    last.streaming = false;
+    if (last.text.trim().isEmpty) s.log.removeLast();
+  }
+
+  static String _flat(String s) => s.replaceAll(RegExp(r'\s+'), ' ');
+
+  /// Is the streamed [text] the report itself? A worker that failed or was
+  /// stopped ends with a marker such as '[stopped by user]', which may contain
+  /// a short text by chance: there only an equal text is the same one.
+  static bool _isReport(String text, WorkerState s, {required bool ok}) {
+    final t = _flat(text).trim();
+    final r = _flat(s.report).trim();
+    if (!ok) return t == r;
+    return r.contains(t) ||
+        (s.reportMissing > 0 && r.isNotEmpty && t.startsWith(r));
   }
 
   void _endWorker(_Worker w, String status,
       {String report = '', int endedMs = 0}) {
     final s = w.state;
     if (s.report.isEmpty) s.report = report;
+    _closeWorkerText(s);
+    // The final answer streams as text too: show it once, as the report.
+    final last = s.log.isEmpty ? null : s.log.last;
+    if (last is AssistantItem &&
+        _isReport(last.text, s, ok: status == 'done')) {
+      // A very long report arrives cut: what streamed has more of it.
+      if (s.reportMissing > 0) _fillReport(s, last.text);
+      s.log.removeLast();
+    }
     _orderedCache = null;
     if (w.done) return;
     w.done = true;

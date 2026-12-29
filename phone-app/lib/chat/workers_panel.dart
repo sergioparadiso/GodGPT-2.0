@@ -64,6 +64,19 @@ String _tag(WorkerState w) => w.batchTag.isEmpty || w.batchTag.startsWith('B')
 String _toolCount(WorkerState w) =>
     '${w.tools.length} tool${w.tools.length == 1 ? '' : 's'}';
 
+/// A worker's text, with a note when the PC left out its end.
+Widget _workerMarkdown(String text, int missing, TextStyle? small) {
+  final body = MarkdownText(text, loadImages: false);
+  if (missing <= 0) return body;
+  return Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      body,
+      Text('[… $missing more characters not shown]', style: small),
+    ],
+  );
+}
+
 Widget _stateIcon(BuildContext context, WorkerState w) {
   final look = workerLook(context, w);
   return SizedBox(
@@ -453,7 +466,7 @@ class _WorkerSheetState extends State<WorkerSheet> {
           child: ListView.builder(
             controller: _scroll,
             padding: const EdgeInsets.all(Gg.s3),
-            itemCount: w.tools.length + 2,
+            itemCount: w.log.length + 2,
             itemBuilder: (context, i) {
               if (i == 0) {
                 return w.label.isEmpty
@@ -463,8 +476,23 @@ class _WorkerSheetState extends State<WorkerSheet> {
                         child: SelectableText(w.label, style: small),
                       );
               }
-              if (i <= w.tools.length) {
-                final t = w.tools[i - 1];
+              if (i <= w.log.length) {
+                final t = w.log[i - 1];
+                if (t is AssistantItem) {
+                  return RowGuard(
+                    key: ObjectKey(t),
+                    what: 'a message',
+                    resetToken: t.text.length,
+                    builder: (_) => t.text.trim().isEmpty
+                        ? const SizedBox.shrink()
+                        : Padding(
+                            padding:
+                                const EdgeInsets.symmetric(vertical: Gg.s2),
+                            child: _workerMarkdown(t.text, t.missing, small),
+                          ),
+                  );
+                }
+                if (t is! ToolItem) return const SizedBox.shrink();
                 return RowGuard(
                   key: ObjectKey(t),
                   what: 'a tool call',
@@ -493,7 +521,8 @@ class _WorkerSheetState extends State<WorkerSheet> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (w.doing.isNotEmpty)
+            // '✎' is the end of the message shown in full just above.
+            if (w.doing.isNotEmpty && !w.doing.startsWith('✎'))
               Text(w.doing,
                   style: small?.copyWith(fontStyle: FontStyle.italic)),
             if (!live) Text('This worker left no report.', style: small),
@@ -509,7 +538,10 @@ class _WorkerSheetState extends State<WorkerSheet> {
         padding: const EdgeInsets.only(top: Gg.s2),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
-          children: [Text('report', style: small), MarkdownText(w.report)],
+          children: [
+            Text('report', style: small),
+            _workerMarkdown(w.report, w.reportMissing, small),
+          ],
         ),
       ),
     );

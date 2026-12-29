@@ -1582,7 +1582,8 @@ body.vscode-high-contrast .hdr-mid .tab.on {
 /* where 'locate' landed (static outline: no motion) */
 .bdnode.bdhit { outline: 2px solid var(--vscode-focusBorder, #007fd4); outline-offset: 2px; }
 /* '⤓ Background' on a long foreground run_command row */
-.tbgbtn { margin-left: 8px; font-family: var(--vscode-font-family, sans-serif); }
+/* it appears after 8 s: the negative margins keep the row as high as it was */
+.tbgbtn { margin: -5px 0 -5px 8px; font-family: var(--vscode-font-family, sans-serif); }
 .tbgbtn:disabled { opacity: 0.55; cursor: default; }
 .agscope {
   font-size: var(--gg-fs-xs);
@@ -2589,6 +2590,7 @@ pre.mdcode-pre {
   border-radius: var(--gg-r-md);
 }
 table.mdtable {
+  overflow-wrap: break-word; word-break: normal;   /* its box scrolls sideways: never squeeze a word letter by letter */
   border-collapse: collapse;
   width: 100%;
   font-size: 0.95em;
@@ -2770,16 +2772,23 @@ table.mdtable {
 /* an open card scrolls with the chat: no second scroll box inside it, its
    sticky head is the way out of a long result */
 .aggroup .tres pre, .aggroup pre.tlive, .aggroup .targsfull pre.tfull { max-height: none; }
-/* a worker's streamed words: raw machine detail, gears only */
+/* a worker's words between its tool rows: a message, so full text colour and
+   its own hue on the edge. .agmd = markdown rendered (plain text before) */
 .agtext {
-  display: none;
   white-space: pre-wrap; overflow-wrap: anywhere;
-  font-size: var(--gg-fs-sm); color: var(--vscode-descriptionForeground);
-  border-left: 1px dotted var(--gg-line);
-  padding-left: 8px; margin: 3px 0;
+  color: var(--vscode-foreground);
+  border-left: 2px solid var(--ag, var(--gg-line));
+  padding-left: 8px; margin: 6px 0;
 }
-.agtext.agthink { font-style: italic; }
-.gears .agtext { display: block; }
+.agtext.agmd, .aggrestext.agmd { white-space: normal; }
+.agtextcut { font-size: var(--gg-fs-sm); color: var(--gg-wait); }
+/* its reasoning: raw machine detail, gears only */
+.agtext.agthink {
+  display: none;
+  font-size: var(--gg-fs-sm); font-style: italic; color: var(--vscode-descriptionForeground);
+  border-left: 1px dotted var(--gg-line); margin: 3px 0;
+}
+.gears .agtext.agthink { display: block; }
 /* the worker's full result leads the expanded body */
 .aggrestext {
   white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--gg-fs-sm);

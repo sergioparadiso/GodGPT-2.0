@@ -18,11 +18,15 @@ class ConnectionBanner extends StatelessWidget {
     super.key,
     required this.state,
     this.message = '',
+    this.loadStopped = false,
     required this.onRetry,
     required this.onBack,
   });
   final ConnState state;
   final String message;
+
+  /// The app gave up loading the chat: only Retry starts it again.
+  final bool loadStopped;
   final VoidCallback onRetry;
   final VoidCallback onBack;
 
@@ -39,7 +43,9 @@ class ConnectionBanner extends StatelessWidget {
       ConnState.reconnecting => (Icons.sync_problem, 'Reconnecting…'),
       ConnState.offline => (
           Icons.cloud_off,
-          'PC unreachable. Still retrying in the background.'
+          loadStopped
+              ? 'The chat did not load. Tap Retry to try again.'
+              : 'PC unreachable. Still retrying in the background.'
         ),
       ConnState.unauthorized => (
           Icons.lock_outline,

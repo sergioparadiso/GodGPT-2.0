@@ -257,6 +257,7 @@ white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .wk .wb .tool{background:var(--bg)}
 .wk .wb small{display:block;font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:8px 0 2px}
 .wk .wb .msg{font-size:14px}
+.wk .wb .wx{margin:8px 0}
 #others{display:none;margin:6px 14px 0;padding:6px 12px;border-radius:999px;background:var(--pill);font-size:12.5px;
 white-space:nowrap;overflow:hidden;text-overflow:ellipsis;width:calc(100% - 28px);text-align:left}
 #others b{color:var(--warn)}
@@ -1480,9 +1481,44 @@ function wkMeta(w) {
   if (w.tps && !w.done) { p.push(w.tps + ' t/s'); }
   w.mt.textContent = p.join(' \u00B7 ');
 }
-function wkEnd(w, ok, text, kind) {
+// what a worker writes between its tool calls: one block per step, in order with
+// its tool rows. Live deltas grow the open block; the saved log has it whole
+function wkText(w, text) {
+  if (!w.tx) {
+    if (!text.trim()) { return; }
+    w.tx = el('div', 'msg assistant wx'); w.txr = '';
+    w.tools.appendChild(w.tx);
+  }
+  w.txr += text;
+  if (w.txd) { return; }
+  // the whole text is rendered again each time: not on every delta
+  w.txd = setTimeout(function () { wkPaint(w); }, 400);
+}
+function wkPaint(w) {
+  clearTimeout(w.txd); w.txd = 0;
+  if (!w.tx) { return; }
+  var s = stick || nearEnd();
+  w.tx.innerHTML = md(w.txr); w.tx._raw = w.txr;
+  if (s) { toEnd(); }
+}
+function wkTextEnd(w) {
+  if (w.tx) { wkPaint(w); }
+  w.tx = null; w.txr = '';
+}
+function wkFlat(s) { return String(s || '').replace(/\s+/g, ' ').trim(); }
+// more: characters of the report the server did not send (agent_final is cut)
+function wkEnd(w, ok, text, kind, more) {
   if (w.done) { return; }
   w.done = true;
+  // the last block is the report itself: show it once, the longer of the two.
+  // Failed or stopped: the end is a marker, only an equal text is the same one
+  var a = wkFlat(w.txr), f = wkFlat(text);
+  if (w.tx && f && (ok ? f.indexOf(a) >= 0 || a.indexOf(f) === 0 : a === f)) {
+    if (a.length > f.length) { text = w.txr; more = 0; }
+    w.tx.remove(); w.tx = null;
+  }
+  wkTextEnd(w);
+  if (text && more > 0) { text += '\n\n[\u2026 ' + more + ' more characters]'; }
   w.t1 = Date.now();
   w.el.classList.remove('run');
   if (ok != null) { w.el.classList.add(ok ? 'ok' : 'fail'); }
@@ -1515,13 +1551,16 @@ function wkEvent(ev, d) {
   if (ev === 'info') {
     var m = /^#\d+ [^:]*started: ([\s\S]*)$/.exec(String(d.text || ''));
     if (m) { w.task.textContent = m[1]; } else { w.dn.textContent = short(d.text, 140); }
+    wkTextEnd(w);
   } else if (ev === 'tool_start') {
+    wkTextEnd(w);
     w.n++;
     t = addTool(d.name, d.args, null, null, null, w.tools);
     if (d.id != null) { w.tl[d.id] = t; }
     w.dn.textContent = friendlyText(d.name, d.args, true);
     w.raw = '';
   } else if (ev === 'tool_end') {
+    wkTextEnd(w);
     toolDone(w.tl[d.id], !!d.ok, d.result);
   } else if (ev === 'media') {
     mediaShot(d, w.tl);
@@ -1533,6 +1572,13 @@ function wkEvent(ev, d) {
   } else if (ev === 'delta') {
     w.raw = (w.raw + (d.text || '')).slice(-600);
     w.dn.textContent = '\u270E ' + w.raw.replace(/\s+/g, ' ').slice(-160);
+    wkText(w, String(d.text || ''));
+  } else if (ev === 'agent_text') {
+    // replayed from the log; `live`: still being written, deltas continue it
+    wkTextEnd(w);
+    wkText(w, String(d.text || ''));
+    if (!d.live) { wkTextEnd(w); }
+    else { w.raw = String(d.text || '').slice(-600); w.dn.textContent = '\u270E ' + w.raw.replace(/\s+/g, ' ').slice(-160); }
   } else if (ev === 'reasoning') {
     if (w.dn.textContent.indexOf('thinking') !== 0) { w.dn.textContent = 'thinking\u2026'; }
   } else if (ev === 'tool_draft') {
@@ -1540,7 +1586,8 @@ function wkEvent(ev, d) {
   } else if (ev === 'speed') {
     if (d.gen_tps) { w.tps = d.gen_tps; }
   } else if (ev === 'agent_final') {
-    wkEnd(w, d.ok !== false, String(d.text || ''));
+    var ft = String(d.text || '');
+    wkEnd(w, d.ok !== false, ft, '', (+d.len || 0) - ft.length);
   }
   wkMeta(w);
   stripSoon();

@@ -9,7 +9,8 @@
  * ~~strike~~, [text](url), ![alt](https-img), <autolinks>, bare URLs,
  * backslash escapes. Links are http/https/mailto only; images follow the
  * webview CSP (https: + data:image only, otherwise shown as a link).
- * Exposes window.mdRender(text, container) which replaces the content. */
+ * Exposes window.mdRender(text, container, noRemote) which replaces the
+ * content. noRemote: a remote image becomes a link, so nothing loads by itself. */
 (function () {
   'use strict';
 
@@ -38,9 +39,10 @@
 
   // CSP is "img-src data: https:" — an http image would be blocked, so a
   // non-https/data source degrades to a plain link instead of a broken icon.
+  var noRemoteImg = false;   // set by render() for the whole pass, nested inline too
   function imgNode(alt, src) {
     src = String(src || '').trim();
-    if (/^https:\/\//i.test(src) || /^data:image\//i.test(src)) {
+    if ((!noRemoteImg && /^https:\/\//i.test(src)) || /^data:image\//i.test(src)) {
       var im = document.createElement('img');
       im.src = src;
       im.alt = alt || '';
@@ -256,6 +258,7 @@
       var ind = indentOf(ln);
       if (m && ind < indent) { break; }                       // dedent: parent's turn
       if (m && ind <= indent + 1) {                           // sibling item
+        if (/^\d/.test(m[2]) !== ordered) { break; }          // bullets <-> numbers: a new list
         lastLi = n('li', 'mdli');
         var body = m[3];
         var task = /^\[([ xX])\][ \t]+/.exec(body);
@@ -394,9 +397,11 @@
     }
   }
 
-  function render(text, box) {
+  function render(text, box, noRemote) {
     box.textContent = '';
-    parseBlocks(String(text == null ? '' : text).split('\n'), box);
+    noRemoteImg = !!noRemote;
+    try { parseBlocks(String(text == null ? '' : text).split('\n'), box); }
+    finally { noRemoteImg = false; }
   }
 
   window.mdRender = render;

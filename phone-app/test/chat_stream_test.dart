@@ -14,7 +14,7 @@ const List<String> _serverEvents = [
   'info', 'error', 'plan', 'diff', 'usage', 'speed', 'done', 'agent_final',
   'approval_req', 'approval_closed', 'ask_req', 'ask_closed', 'agents',
   'board', 'batch', 'mcp', 'agents_reset', 'restarting', 'queue_return',
-  'folder', 'resync',
+  'folder', 'resync', 'agent_text', // agent_text: the saved worker log only
 ];
 
 String _frame(String event, Object data, {String? id}) =>

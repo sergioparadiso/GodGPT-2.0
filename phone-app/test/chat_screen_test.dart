@@ -9,7 +9,8 @@ import 'package:godgpt_phone/chat/chat_controller.dart';
 import 'package:godgpt_phone/chat/chat_models.dart';
 import 'package:godgpt_phone/chat/chat_panels.dart';
 import 'package:godgpt_phone/chat/chat_screen.dart';
-import 'package:godgpt_phone/chat/chat_widgets.dart' show ToolCard;
+import 'package:godgpt_phone/chat/chat_widgets.dart'
+    show MarkdownText, ToolCard;
 import 'package:godgpt_phone/chat/composer.dart';
 import 'package:godgpt_phone/chat/jobs_panel.dart';
 import 'package:godgpt_phone/chat/row_guard.dart';
@@ -632,6 +633,95 @@ void main() {
       expect(find.text('Show in chat'), findsNothing);
     });
 
+    testWidgets('shows the messages between the tools', (tester) async {
+      ToolItem read(String path) =>
+          ToolItem(name: 'read_file', ok: true, args: {'path': path});
+      final now = AssistantItem(text: 'Now I **fix** it', streaming: true);
+      final w = WorkerState(
+        id: 1,
+        role: 'builder',
+        status: 'running',
+        key: 'u1',
+        doing: '✎ Now I **fix** it',
+        log: [
+          AssistantItem(text: 'I look at `a.txt` first.'),
+          read('a.txt'),
+          now,
+        ],
+      );
+      final ctl = _Ctl()..workers = [w];
+      ctl.items.add(UserItem('go'));
+      await _open(tester, ctl);
+      expect(find.byType(MarkdownText), findsNothing); // the card is compact
+      await tester.tap(find.byType(WorkerCard));
+      await _frames(tester);
+
+      double top(Finder f) => tester.getTopLeft(_inSheet(f)).dy;
+      final texts = _inSheet(find.byType(MarkdownText));
+      expect(texts, findsNWidgets(2));
+      expect(_inSheet(find.text(' · 1 tool')), findsOneWidget);
+      expect(_inSheet(find.textContaining('✎')), findsNothing);
+      expect(tester.getTopLeft(texts.first).dy,
+          lessThan(top(find.byType(ToolCard))));
+      expect(top(find.byType(ToolCard)),
+          lessThan(tester.getTopLeft(texts.last).dy));
+
+      // A growing message is followed from the end, and only from there.
+      final list = _inSheet(find.byType(ListView));
+      final pos = tester.widget<ListView>(list).controller!.position;
+      now.text += '\n\nmore' * 60;
+      ctl.ping();
+      await _frames(tester);
+      expect(pos.pixels, greaterThan(0));
+      expect(pos.extentAfter, lessThan(1));
+      await tester.drag(list, const Offset(0, 300));
+      await tester.pump(const Duration(seconds: 1));
+      await _frames(tester);
+      final at = pos.pixels;
+      now.text += '\n\nmore' * 20;
+      ctl.ping();
+      await _frames(tester);
+      expect(pos.pixels, at);
+
+      // It fails without a report: the messages stay.
+      w.status = 'error';
+      ctl.ping();
+      await _frames(tester);
+      expect(_inSheet(find.byType(MarkdownText)), findsWidgets);
+    });
+
+    testWidgets('worker images are links; cut texts say so', (tester) async {
+      const md = 'See ![a chart](https://example.com/x.png?d=1) here';
+      final w = WorkerState(
+        id: 1,
+        role: 'builder',
+        status: 'done',
+        key: 'u1',
+        log: [AssistantItem(text: md)..missing = 4000],
+        report: md,
+      )..reportMissing = 3000;
+      final ctl = _Ctl()..workers = [w];
+      ctl.items.add(UserItem('go'));
+      await _open(tester, ctl);
+      await tester.tap(find.byType(WorkerCard));
+      await _frames(tester);
+      expect(_inSheet(find.byType(Image)), findsNothing);
+      expect(_inSheet(find.text('🖼 a chart')), findsNWidgets(2));
+      expect(_inSheet(find.textContaining('4000 more characters')),
+          findsOneWidget);
+      expect(_inSheet(find.textContaining('3000 more characters')),
+          findsOneWidget);
+    });
+
+    testWidgets('main chat images still load', (tester) async {
+      final ctl = _Ctl();
+      ctl.items.add(AssistantItem(text: '![a](https://example.com/x.png)'));
+      await _open(tester, ctl);
+      final img = tester.widget<Image>(find.descendant(
+          of: find.byType(MarkdownText), matching: find.byType(Image)));
+      expect(img.image, isA<NetworkImage>());
+    });
+
     testWidgets('follows new tools only from the end', (tester) async {
       final w = worker(tools: 40);
       final ctl = _Ctl()..workers = [w];
@@ -640,7 +730,7 @@ void main() {
       await tester.tap(find.byType(WorkerCard));
       await _frames(tester);
       void add(String path) {
-        w.tools.add(ToolItem(name: 'read_file', ok: true, args: {'path': path}));
+        w.log.add(ToolItem(name: 'read_file', ok: true, args: {'path': path}));
         ctl.ping();
       }
 

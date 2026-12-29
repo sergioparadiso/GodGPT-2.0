@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -21,6 +22,23 @@ const Duration kChatRequestTimeout = Duration(seconds: 20);
 /// For bodies that carry media and for transcription (the PC may load a
 /// speech model first).
 const Duration kChatUploadTimeout = Duration(minutes: 2);
+
+/// The whole transcript over a slow link. It also fails when no data arrives
+/// for [kChatRequestTimeout].
+const Duration kChatDownloadTimeout = Duration(minutes: 5);
+
+/// The PC answered, but the body stalled or took too long. Trying again starts
+/// the download from zero.
+class SlowDownloadException extends TimeoutException {
+  SlowDownloadException(int bytes, Duration after)
+      : super(
+            'the connection is too slow (${bytes ~/ 1024} KB in '
+            '${after.inSeconds} s)',
+            after);
+
+  @override
+  String toString() => message ?? 'the connection is too slow';
+}
 
 /// The PC's phone listener refuses this route (403, or the generic 404 of an
 /// unserved path). A 404 about a missing chat, job or image stays a plain
@@ -538,6 +556,7 @@ class ChatApi {
     this.requestTimeout = kChatRequestTimeout,
     this.connectTimeout = kChatConnectTimeout,
     this.uploadTimeout = kChatUploadTimeout,
+    this.downloadTimeout = kChatDownloadTimeout,
   }) : _factory = clientFactory;
 
   /// Production client: https only, pinned to the fingerprint saved at
@@ -572,7 +591,11 @@ class ChatApi {
   /// For messages with media.
   final Duration uploadTimeout;
 
+  /// For the body of [history].
+  final Duration downloadTimeout;
+
   HttpClient? _http;
+  int _downloads = 0;
   final Set<HttpClient> _streams = {};
   bool _closed = false;
   bool _unauthorizedSent = false;
@@ -594,9 +617,11 @@ class ChatApi {
       ChatServerState.fromJson(
           await _json('GET', '/api/state', query: {'session': session}));
 
+  /// A newer call replaces one still loading. Throws [SlowDownloadException]
+  /// when the reply began but did not arrive in time.
   Future<HistorySnapshot> history(String session) async =>
-      HistorySnapshot.fromJson(
-          await _json('GET', '/api/history', query: {'session': session}));
+      HistorySnapshot.fromJson(await _json('GET', '/api/history',
+          query: {'session': session}, download: true));
 
   Future<List<ChatInfo>> chats() async =>
       parseChats((await _json('GET', '/api/chats'))['chats']);
@@ -1019,6 +1044,41 @@ class ChatApi {
     return go().timeout(timeout ?? requestTimeout);
   }
 
+  /// GET for a large reply: may take [downloadTimeout] while data keeps
+  /// coming. Giving up drops the connection, so it does not load on unseen.
+  Future<(int, Uint8List)> _download(Uri target) async {
+    final id = ++_downloads;
+    final tok = _requireToken();
+    final client = _http ??= _factory();
+    final req = await client.openUrl('GET', target).timeout(requestTimeout);
+    req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+    _authorize(req, tok);
+    final HttpClientResponse res;
+    try {
+      res = await req.close().timeout(requestTimeout);
+    } on TimeoutException {
+      req.abort();
+      rethrow;
+    }
+    final clock = Stopwatch()..start();
+    final out = BytesBuilder(copy: false);
+    try {
+      // Leaving the loop early cancels the reply and closes its socket.
+      await for (final chunk in res.timeout(requestTimeout)) {
+        out.add(chunk);
+        if (id != _downloads) {
+          throw const HttpException('replaced by a newer load');
+        }
+        if (clock.elapsed > downloadTimeout) {
+          throw TimeoutException('too slow', downloadTimeout);
+        }
+      }
+    } on TimeoutException {
+      throw SlowDownloadException(out.length, clock.elapsed);
+    }
+    return (res.statusCode, out.takeBytes());
+  }
+
   /// Turns an error status into the exception the UI shows.
   Future<Never> _throwFor(int status, String path, String text) async {
     final error = _errorOf(decodeJsonMap(text), text);
@@ -1036,9 +1096,14 @@ class ChatApi {
   }
 
   Future<Map<String, dynamic>> _json(String method, String path,
-      {Map<String, String>? query, Object? body, Duration? timeout}) async {
-    final (status, bytes) =
-        await _send(method, uri(path, query), body: body, timeout: timeout);
+      {Map<String, String>? query,
+      Object? body,
+      Duration? timeout,
+      bool download = false}) async {
+    final target = uri(path, query);
+    final (status, bytes) = await (download
+        ? _download(target)
+        : _send(method, target, body: body, timeout: timeout));
     final text = _text(bytes);
     if (status >= 400) await _throwFor(status, path, text);
     return decodeJsonMap(text);

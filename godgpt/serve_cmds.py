@@ -2738,7 +2738,9 @@ def read_workers_log(path, cap: int = 2000) -> list:
     out = []
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
-            raw = f.read().splitlines()
+            # not splitlines(): it also cuts at U+2028 and U+0085, which JSON
+            # leaves inside a text, and that entry would be lost
+            raw = f.read().rstrip("\n").split("\n")
     except OSError:
         return out
     for ln in raw[-int(cap):]:
@@ -2774,19 +2776,20 @@ def _row_marks(msgs: list) -> tuple:
     return marks, n + len(pending)
 
 
-def history_workers(ui, ctx, name: str = "", shown: int = 0) -> list:
+def history_workers(ui, ctx, name: str = "", shown: int = 0, entries=None) -> list:
     """GET /api/history `workers`: the chat's worker-event log (or, with
     `name`, the archived session's sidecar) with `after` rewritten from a raw
     message count (len of main's msgs when the event fired) into an index into
     the `rows` the same response returns: render the entry after rows[after-1],
-    before rows[after]. `after_msg` keeps the raw count. Never raises."""
+    before rows[after]. `after_msg` keeps the raw count. `entries`: the log as
+    ServeUI.live_snapshot took it (an archive's is read here). Never raises."""
     try:
         from .agent import session_path, _load_file
         sp = session_path(ctx)
         if name:
             sp = sp.with_name(name)          # history_view validated the name
             entries = read_workers_log(workers_sidecar(sp))
-        else:
+        elif entries is None:
             fn = getattr(ui, "workers_log", None)
             entries = fn() if fn is not None else []
         if not entries:

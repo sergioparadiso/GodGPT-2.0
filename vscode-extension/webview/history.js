@@ -218,7 +218,7 @@
             if (groups[ag.key] && groups[ag.key] !== p.g) { agAbandon(groups[ag.key]); }
             p.frag = document.createDocumentFragment();
             while (p.g.body.firstChild) { p.frag.appendChild(p.g.body.firstChild); }
-            p.g.readGroup = null; p.g.text = null; p.g.think = null;
+            p.g.readGroup = null;
             groups[ag.key] = p.g;
           }
           var g0 = groups[ag.key], first = !!(p && p.frag && !p.placed), before = null;
@@ -244,8 +244,8 @@
             case 'error': agentInfo(ag, d.text || d.error || d.message || 'error', 'err'); break;
             case 'diff': agentDiff(ag, d.path || '?', d.diff || ''); break;
             case 'media': mediaShot(d, ag); break;
-            case 'agent_text': agentText(ag, d.text || '', false); break;
-            case 'agent_final': agentFinal(ag, d.text || '', d.ok !== false); break;
+            case 'agent_text': agentText(ag, d.text || '', false, d.cut ? d.len : 0); break;
+            case 'agent_final': agentFinal(ag, d.text || '', d.ok !== false, '', d.len); break;
           }
         } catch (e) {
           if (window.console) { console.log('worker replay entry skipped:', e); }
@@ -257,7 +257,17 @@
       state.runStart = rs;
       Object.keys(parked).forEach(function (k) {
         var p = parked[k];
-        if (p.frag) { p.g.body.appendChild(p.frag); }
+        if (p.frag) {
+          // a text in progress: its saved start and what arrived live are one block
+          var tx = agLastRow(p.g), nx = p.frag.firstChild;
+          while (nx && nx.classList.contains('agthink')) { nx = nx.nextSibling; }
+          if (tx && nx && tx.__raw !== undefined && !tx.__short && nx.__raw !== undefined) {
+            nx.__raw = liveMerge(tx.__raw, nx.__raw);
+            p.g.body.removeChild(tx);
+            agTextPaint(nx);
+          }
+          p.g.body.appendChild(p.frag);
+        }
         // the live group keeps the key; a replayed leftover on it is dead
         if (groups[k] && groups[k] !== p.g) { agAbandon(groups[k]); }
         groups[k] = p.g;
